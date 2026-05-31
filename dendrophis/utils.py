@@ -7,10 +7,10 @@ import re
 
 # def sanitize_tool_id(tool_id: str | None) -> str:
 #     """REMOVED - Tool call IDs are no longer hashed.
-#     
+#
 #     This function previously used SHA256 hashing to create 9-character IDs
 #     for provider compatibility, but this caused tool name corruption bugs.
-#     
+#
 #     Tool call IDs now use original provider IDs without modification.
 #     """
 #     raise NotImplementedError("Tool ID hashing has been removed")
