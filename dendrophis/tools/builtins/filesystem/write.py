@@ -52,13 +52,10 @@ class WriteTool(BaseTool):
                 return {"error": error_message}
 
             path = Path(file_path)
-            try:
-                resolved = path.resolve()
-                cwd = Path.cwd().resolve()
-                if not str(resolved).startswith(str(cwd)):
-                    return {"error": f"File path must be within working directory: {file_path}"}
-            except Exception:
-                pass
+            resolved = path.resolve()
+            cwd = Path.cwd().resolve()
+            if not resolved.is_relative_to(cwd):
+                return {"error": f"File path must be within working directory: {file_path}"}
 
             path.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(path.write_text, content, encoding="utf-8")
