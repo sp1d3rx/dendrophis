@@ -8,6 +8,7 @@ import getpass
 import json
 import signal
 import sys
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +57,7 @@ from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_ref
 from dendrophis.ui.ansi.styles import (
     BLUE,
     BOLD,
+    CLEAR_LINE,
     CYAN,
     DIM,
     GREEN,
@@ -64,9 +66,13 @@ from dendrophis.ui.ansi.styles import (
     RED,
     RESET,
     YELLOW,
+    AnsiMarkdownStreamer,
+    format_ansi_tool_result_meta,
     format_ansi_tool_summary,
     lexer_for_path,
     render_syntax_block,
+    terminal_width,
+    truncate_ansi_line,
 )
 from dendrophis.ui.screens.session_picker import _scan_session_files
 
@@ -200,6 +206,7 @@ class AnsiApp:
         input_fn: Callable[[str], str] | None = None,
         output_stream: TextIO | None = None,
         history_path: Path | None = None,
+        show_thoughts: bool = False,
     ) -> None:
         self._config_loader = config_loader
         self._session_path = session_path
@@ -209,6 +216,7 @@ class AnsiApp:
         self._web_port = web_port
         self._out: TextIO = output_stream or sys.stdout
         self._debug_enabled = False
+        self._show_thoughts = show_thoughts
 
         self._event_bus = EventBus(max_workers=8)
         set_event_bus(self._event_bus)
@@ -231,27 +239,65 @@ class AnsiApp:
         self._approval_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._tag_filter = _StreamTagFilter()
+        self._md_streamer = AnsiMarkdownStreamer(enabled=True)
 
         # Stream formatting state
         self._streaming = False
         self._stream_mode: str = "idle"  # "idle" | "reasoning" | "text"
         self._at_line_start: bool = True
+        self._transient_active: bool = False
+        self._had_activity_before_text: bool = False
+
+        # Reasoning burst state
+        self._thought_started_at: float = 0.0
+        self._thought_preview_chars: str = ""
+        self._last_thought_update_at: float = 0.0
+        self._pending_reasoning_newlines: int = 0
+
+        # Active in-flight tools for transient 1-line status
+        self._in_flight_tools: list[tuple[str, str]] = []
         self._should_exit = False
 
     # ── Output primitives ─────────────────────────────────────────────────────
 
+    def _is_tty(self) -> bool:
+        return bool(getattr(self._out, "isatty", lambda: False)())
+
+    def _clear_transient(self) -> None:
+        """Erase any in-place transient status line (thinking spinner or running tool line)."""
+        if self._transient_active:
+            if self._is_tty():
+                self._out.write(CLEAR_LINE)
+                self._out.flush()
+            self._transient_active = False
+            self._at_line_start = True
+
+    def _write_transient(self, status_text: str) -> None:
+        """Write a single-line status that can be overwritten in-place on TTYs."""
+        if not self._is_tty():
+            return
+        max_cols = terminal_width() - 2
+        compact_line = truncate_ansi_line(" ".join(status_text.splitlines()), max_cols)
+        self._out.write(f"{CLEAR_LINE}{compact_line}{RESET}")
+        self._out.flush()
+        self._transient_active = True
+        self._at_line_start = False
+
     def _write(self, text: str) -> None:
         if not text:
             return
+        self._clear_transient()
         self._out.write(text)
         self._out.flush()
         self._at_line_start = text.endswith("\n")
 
     def _ensure_newline(self) -> None:
+        self._clear_transient()
         if not self._at_line_start:
             self._write("\n")
 
     def _writeln(self, line: str = "") -> None:
+        self._clear_transient()
         self._write(f"{line}\n")
 
     def _info(self, message: str) -> None:
@@ -302,6 +348,8 @@ class AnsiApp:
         def _handle_sigint() -> None:
             if self._streaming or self._session.is_streaming():
                 self._session.cancel_streaming()
+                self._close_active_stream_block()
+                self._in_flight_tools.clear()
                 self._ensure_newline()
                 self._writeln(f"{YELLOW}^C Interrupted generation.{RESET}")
 
@@ -375,8 +423,8 @@ class AnsiApp:
     async def _prompt_api_key(self) -> None:
         async with self._approval_lock:
             self._writeln(f"{YELLOW}No API key configured for {self._session.config.llm.base_url}.{RESET}")
-            is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
-            if is_tty and self._reader._input_fn is input:
+            is_stdin_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+            if is_stdin_tty and self._reader._input_fn is input:
                 entered_key = (await asyncio.to_thread(getpass.getpass, "Enter API key (blank to skip): ")).strip()
             else:
                 entered_key = (await self._reader.read_line("Enter API key (blank to skip): ")).strip()
@@ -388,6 +436,7 @@ class AnsiApp:
                 self._info("API key saved to config.")
 
     async def _shutdown(self) -> None:
+        self._clear_transient()
         self._reader.save_history()
         for bg_task in list(self._background_tasks):
             if not bg_task.done():
@@ -413,8 +462,7 @@ class AnsiApp:
     def _build_prompt_label(self) -> str:
         context_pct = self._session.context.token_pct * 100.0
         pct_prefix = f"[{context_pct:.0f}%] " if context_pct >= 1.0 else ""
-        is_tty = bool(getattr(self._out, "isatty", lambda: False)())
-        if is_tty:
+        if self._is_tty():
             # \x01 / \x02 mark non-printing ANSI sequences so readline calculates cursor width accurately
             return f"\n\x01{DIM}\x02{pct_prefix}\x01{RESET}{BOLD}{BLUE}\x02>\x01{RESET}\x02 "
         return f"\n{pct_prefix}> "
@@ -446,6 +494,8 @@ class AnsiApp:
                 await self._session.send_message(stripped_input)
             except KeyboardInterrupt:
                 self._session.cancel_streaming()
+                self._close_active_stream_block()
+                self._in_flight_tools.clear()
                 self._ensure_newline()
                 self._writeln(f"{YELLOW}^C Interrupted.{RESET}")
 
@@ -470,6 +520,18 @@ class AnsiApp:
 
         if command_name == "status":
             self._print_status()
+            return
+
+        if command_name == "thoughts":
+            lower_arg = argument_text.lower()
+            if lower_arg in ("on", "full", "show", "true"):
+                self._show_thoughts = True
+            elif lower_arg in ("off", "collapse", "collapsed", "hide", "false"):
+                self._show_thoughts = False
+            else:
+                self._show_thoughts = not self._show_thoughts
+            mode_label = "full" if self._show_thoughts else "collapsed"
+            self._info(f"Thought output: {mode_label}.")
             return
 
         if command_name == "debug":
@@ -609,10 +671,12 @@ class AnsiApp:
         self._error(f"Unknown command: /{command_name} (try /help)")
 
     def _print_help(self) -> None:
+        thought_state = "full" if self._show_thoughts else "collapsed"
         help_lines = [
             f"{BOLD}Commands:{RESET}",
             "  /help                  Show this help message",
             "  /status                Show active model, context usage, tokens, cache, and cost",
+            f"  /thoughts [on|off]     Toggle reasoning output (currently: {thought_state})",
             "  /model [id_or_filter]  Switch to exact model ID or list matching text models",
             "  /sessions              List recent saved sessions",
             "  /memories [query]      List recent memories or search by query",
@@ -638,9 +702,11 @@ class AnsiApp:
         stats = self._session.stats
         ctx = self._session.context
         cache_pct = (stats.cached_tokens / stats.prompt_tokens * 100.0) if stats.prompt_tokens > 0 else 0.0
+        thought_mode = "full" if self._show_thoughts else "collapsed"
         lines = [
             f"{BOLD}Session:{RESET} {self._session.session_id[:8]}  "
-            f"{BOLD}Model:{RESET} {self._session.config.llm.model}",
+            f"{BOLD}Model:{RESET} {self._session.config.llm.model}  "
+            f"{BOLD}Thoughts:{RESET} {thought_mode}",
             f"{BOLD}Context:{RESET} {ctx.token_count:,} / {self._session.config.llm.context_limit:,} "
             f"({ctx.token_pct * 100.0:.1f}%) · {ctx.get_turn_count()} turns",
             f"{BOLD}Tokens:{RESET}  {stats.prompt_tokens:,} in / {stats.completion_tokens:,} out · "
@@ -762,22 +828,88 @@ class AnsiApp:
 
     # ── EventBus listeners (streaming, tools, stats, approvals) ──────────────
 
+    def _render_in_flight_tools_transient(self) -> None:
+        if not self._in_flight_tools or not self._is_tty():
+            return
+        if len(self._in_flight_tools) == 1:
+            tool_name, summary_str = self._in_flight_tools[0]
+            summary_part = f" {CYAN}{summary_str}{RESET}" if summary_str else ""
+            self._write_transient(f"  {DIM}⚙ {tool_name}{RESET}{summary_part}")
+            return
+        unique_names = list(dict.fromkeys(name for name, _ in self._in_flight_tools))
+        names_preview = ", ".join(unique_names[:3])
+        self._write_transient(f"  {DIM}⚙ Running {len(self._in_flight_tools)} tools ({names_preview})…{RESET}")
+
     def _close_active_stream_block(self) -> None:
-        if self._stream_mode in ("reasoning", "text"):
+        if self._stream_mode == "reasoning":
+            if self._show_thoughts:
+                self._write(RESET)
+                self._ensure_newline()
+            else:
+                elapsed = max(0.0, time.monotonic() - self._thought_started_at)
+                self._clear_transient()
+                if self._thought_preview_chars.strip():
+                    self._writeln(f"  {DIM}💭 Thought ({elapsed:.1f}s){RESET}")
+            self._pending_reasoning_newlines = 0
+            self._thought_preview_chars = ""
+            self._stream_mode = "idle"
+            self._had_activity_before_text = True
+        elif self._stream_mode == "text":
+            flushed_md = self._md_streamer.flush()
+            if flushed_md:
+                self._write(flushed_md)
+            self._md_streamer.reset()
             self._write(RESET)
             self._ensure_newline()
             self._stream_mode = "idle"
+            self._had_activity_before_text = True
 
     def _emit_reasoning_chunk(self, chunk: str) -> None:
         if not chunk:
             return
-        if self._stream_mode == "idle" and not chunk.strip():
-            return
         if self._stream_mode != "reasoning":
+            stripped_leading = chunk.lstrip("\r\n ")
+            if not stripped_leading:
+                return
             self._close_active_stream_block()
-            self._write(f"{DIM}{ITALIC}💭 ")
             self._stream_mode = "reasoning"
-        self._write(f"{DIM}{ITALIC}{chunk}{RESET}")
+            self._thought_started_at = time.monotonic()
+            self._thought_preview_chars = ""
+            self._last_thought_update_at = 0.0
+            self._pending_reasoning_newlines = 0
+            chunk = stripped_leading
+            if self._show_thoughts:
+                self._ensure_newline()
+                self._write(f"{DIM}{ITALIC}💭 ")
+
+        if not self._show_thoughts:
+            self._thought_preview_chars = (self._thought_preview_chars + " " + " ".join(chunk.split())).strip()
+            if len(self._thought_preview_chars) > 160:
+                self._thought_preview_chars = self._thought_preview_chars[-160:]
+            now = time.monotonic()
+            if now - self._last_thought_update_at >= 0.06:
+                self._last_thought_update_at = now
+                elapsed = now - self._thought_started_at
+                tail_snippet = self._thought_preview_chars[-64:]
+                self._write_transient(f"  {DIM}{ITALIC}💭 Thinking ({elapsed:.1f}s) — {tail_snippet}{RESET}")
+            return
+
+        # Full thoughts mode: buffer trailing newlines so closing </think> never leaves 5 blank lines
+        output_pieces: list[str] = []
+        for character in chunk:
+            if character == "\r":
+                continue
+            if character == "\n":
+                self._pending_reasoning_newlines += 1
+            else:
+                if self._pending_reasoning_newlines > 0:
+                    newline_count = min(self._pending_reasoning_newlines, 2)
+                    output_pieces.append("\n" * newline_count)
+                    self._pending_reasoning_newlines = 0
+                output_pieces.append(character)
+
+        if output_pieces:
+            self._write(f"{DIM}{ITALIC}{''.join(output_pieces)}{RESET}")
 
     def _emit_text_chunk(self, chunk: str) -> None:
         if not chunk:
@@ -785,14 +917,27 @@ class AnsiApp:
         if self._stream_mode == "reasoning":
             self._close_active_stream_block()
         if self._stream_mode != "text":
+            stripped_start = chunk.lstrip("\r\n")
+            if not stripped_start:
+                return
+            if self._had_activity_before_text:
+                self._writeln()
             self._stream_mode = "text"
-        self._write(chunk)
+            self._md_streamer.reset()
+            chunk = stripped_start
+
+        styled_output = self._md_streamer.feed(chunk)
+        if styled_output:
+            self._write(styled_output)
 
     @listen
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
         self._streaming = True
         self._stream_mode = "idle"
+        self._had_activity_before_text = False
+        self._in_flight_tools.clear()
         self._tag_filter.reset()
+        self._md_streamer.reset()
         self._ensure_newline()
 
     @listen
@@ -815,6 +960,8 @@ class AnsiApp:
             else:
                 self._emit_text_chunk(chunk_text)
         self._close_active_stream_block()
+        self._in_flight_tools.clear()
+        self._clear_transient()
         self._streaming = False
 
         stats = self._session.stats
@@ -830,14 +977,33 @@ class AnsiApp:
     @listen
     def _on_tool_execution_started(self, event: ToolExecutionStartedEvent) -> None:
         self._close_active_stream_block()
+        self._had_activity_before_text = True
         arg_summary = format_ansi_tool_summary(event.tool_name, event.arguments)
-        summary_part = f" {CYAN}{arg_summary}{RESET}" if arg_summary else ""
-        desc_part = f" {DIM}— {event.description}{RESET}" if event.description else ""
-        self._writeln(f"  {DIM}⚙ {event.tool_name}{RESET}{summary_part}{desc_part}")
+        self._in_flight_tools.append((event.tool_name, arg_summary))
+        if self._is_tty():
+            self._render_in_flight_tools_transient()
+        else:
+            summary_part = f" {CYAN}{arg_summary}{RESET}" if arg_summary else ""
+            desc_part = f" {DIM}— {event.description}{RESET}" if event.description else ""
+            self._writeln(f"  {DIM}⚙ {event.tool_name}{RESET}{summary_part}{desc_part}")
 
     @listen
     def _on_tool_result(self, event: ToolResultEvent) -> None:
         self._close_active_stream_block()
+        self._had_activity_before_text = True
+        self._clear_transient()
+
+        arg_summary = format_ansi_tool_summary(event.name, event.arguments)
+        for item_index, (running_name, running_summary) in enumerate(self._in_flight_tools):
+            if running_name == event.name and running_summary == arg_summary:
+                self._in_flight_tools.pop(item_index)
+                break
+        else:
+            for item_index, (running_name, _) in enumerate(self._in_flight_tools):
+                if running_name == event.name:
+                    self._in_flight_tools.pop(item_index)
+                    break
+
         is_failure = event.consecutive_failures > 0
         bash_exit: int | None = None
         bash_stderr = ""
@@ -851,14 +1017,15 @@ class AnsiApp:
                     bash_stderr = str(parsed_bash.get("stderr", "")).strip()
 
         icon = f"{RED}✗{RESET}" if is_failure else f"{GREEN}✓{RESET}"
-        arg_summary = format_ansi_tool_summary(event.name, event.arguments)
-        summary_part = f" {DIM}{arg_summary}{RESET}" if arg_summary else ""
+        summary_part = f" {CYAN}{arg_summary}{RESET}" if arg_summary else ""
+        meta_text = format_ansi_tool_result_meta(event.name, event.content)
+        meta_part = f" {DIM}{meta_text}{RESET}" if meta_text else ""
         exit_part = (
             f" {RED}(exit {bash_exit}){RESET}"
             if bash_exit not in (None, 0)
             else (f" {DIM}(exit 0){RESET}" if bash_exit == 0 else "")
         )
-        self._writeln(f"  {icon} {event.name}{summary_part}{exit_part}")
+        self._writeln(f"  {icon} {event.name}{summary_part}{meta_part}{exit_part}")
 
         if is_failure:
             detail_text = bash_stderr or event.content
@@ -867,9 +1034,13 @@ class AnsiApp:
                 for detail_line in preview_lines:
                     self._writeln(f"    {RED}{detail_line[:120]}{RESET}")
 
+        if self._in_flight_tools:
+            self._render_in_flight_tools_transient()
+
     @listen
     def _on_subagent_started(self, event: SubagentTaskStartedEvent) -> None:
         self._close_active_stream_block()
+        self._had_activity_before_text = True
         task_desc = ""
         if isinstance(event.payload, dict):
             task_desc = str(
@@ -881,6 +1052,7 @@ class AnsiApp:
     @listen
     def _on_subagent_finished(self, event: SubagentTaskFinishedEvent) -> None:
         self._close_active_stream_block()
+        self._had_activity_before_text = True
         icon = f"{GREEN}✓{RESET}" if event.success else f"{RED}✗{RESET}"
         self._writeln(f"  {icon} {MAGENTA}subagent:{event.agent_name}{RESET}")
 
@@ -940,6 +1112,7 @@ class AnsiApp:
     async def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             reason = event.reason or explain_confirmation(self._session.config, event.tool_name, event.arguments)
             self._writeln(f"\n{YELLOW}{BOLD}Tool Approval Required:{RESET} {CYAN}{event.tool_name}{RESET}")
             if reason:
@@ -957,48 +1130,58 @@ class AnsiApp:
 
             render_syntax_block(preview_body[:4000], lexer_name, self._out)
             approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(ToolConfirmationResponseEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_edit_proposal(self, event: EditProposalEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             self._writeln(f"\n{YELLOW}{BOLD}Edit Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
             render_syntax_block(event.diff, "diff", self._out)
             approved = await self._ask_yes_no(f"Apply edit to {event.file_path}? [y/N]: ")
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(EditApprovalEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_write_proposal(self, event: WriteProposalEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             self._writeln(f"\n{YELLOW}{BOLD}Write Proposal (new file):{RESET} {CYAN}{event.file_path}{RESET}")
             render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
             approved = await self._ask_yes_no(f"Write {event.file_path}? [y/N]: ")
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(WriteApprovalEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_append_proposal(self, event: AppendProposalEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             self._writeln(f"\n{YELLOW}{BOLD}Append Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
             render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
             approved = await self._ask_yes_no(f"Append to {event.file_path}? [y/N]: ")
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(AppendApprovalEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             self._writeln(f"\n{YELLOW}{BOLD}Python Execution Proposal:{RESET}")
             render_syntax_block(event.code, "python", self._out, line_numbers=True)
             approved = await self._ask_yes_no("Execute Python snippet? [y/N]: ")
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(PythonExecApprovalEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
         async with self._approval_lock:
             self._close_active_stream_block()
+            self._clear_transient()
             self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
             for option_index, option_text in enumerate(event.options, start=1):
                 self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
@@ -1014,6 +1197,7 @@ class AnsiApp:
             except (ValueError, EOFError, KeyboardInterrupt):
                 selected_option = None
 
+            self._render_in_flight_tools_transient()
             self._event_bus.publish(
                 MultipleChoiceResponseEvent(request_id=event.request_id, selected_option=selected_option)
             )
