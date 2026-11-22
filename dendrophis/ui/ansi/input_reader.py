@@ -18,6 +18,7 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "/help",
     "/hello",
     "/status",
+    "/thoughts",
     "/model",
     "/sessions",
     "/memories",

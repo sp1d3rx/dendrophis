@@ -1,9 +1,10 @@
-"""ANSI escape sequences and compact formatting helpers for the ANSI frontend."""
+"""ANSI escape sequences, Markdown stream styler, and tool summary helpers."""
 
 from __future__ import annotations
 
 import contextlib
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import TextIO
@@ -25,11 +26,44 @@ MAGENTA = "\x1b[35m"
 CYAN = "\x1b[36m"
 CLEAR_LINE = "\r\x1b[2K"
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_BULLET_RE = re.compile(r"^(\s*)[-*]\s+(.*)$")
+_ANSI_ESCAPE_RE = re.compile(r"(\x1b\[[0-9;]*m)")
+
 
 def terminal_width(default_width: int = 100) -> int:
     """Return current terminal column width bounded to a readable range."""
     columns = shutil.get_terminal_size((default_width, 24)).columns
     return max(60, min(columns, 140))
+
+
+def truncate_ansi_line(line_text: str, max_columns: int) -> str:
+    """Truncate a single-line string by visible character count without splitting ANSI escapes."""
+    if max_columns <= 1:
+        return ""
+    segments = _ANSI_ESCAPE_RE.split(line_text)
+    visible_total = sum(len(segment) for seg_idx, segment in enumerate(segments) if seg_idx % 2 == 0)
+    if visible_total <= max_columns:
+        return line_text
+
+    budget = max_columns - 1
+    result_parts: list[str] = []
+    for seg_idx, segment in enumerate(segments):
+        if seg_idx % 2 == 1:
+            result_parts.append(segment)
+            continue
+        if budget <= 0:
+            break
+        if len(segment) <= budget:
+            result_parts.append(segment)
+            budget -= len(segment)
+        else:
+            result_parts.append(segment[:budget] + "…")
+            budget = 0
+            break
+    if len(segments) > 1:
+        result_parts.append(RESET)
+    return "".join(result_parts)
 
 
 def render_syntax_block(
@@ -108,3 +142,270 @@ def format_ansi_tool_summary(tool_name: str, raw_arguments: str) -> str:
         if len(summary_parts) >= 3:
             break
     return ", ".join(summary_parts)
+
+
+def format_ansi_tool_result_meta(tool_name: str, raw_content: str) -> str:
+    """Extract compact result metadata (line ranges, match counts, diff stats) for tool output."""
+    if not raw_content:
+        return ""
+    try:
+        parsed = json.loads(raw_content)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+
+    if tool_name == "read":
+        showing = parsed.get("showing_lines")
+        total = parsed.get("total_lines")
+        if showing and total is not None:
+            return f"[{showing}] ({total} lines)"
+        if total is not None:
+            return f"({total} lines)"
+
+    if tool_name == "glob":
+        file_count = parsed.get("count")
+        if file_count is None and isinstance(parsed.get("files"), list):
+            file_count = len(parsed["files"])
+        if file_count is not None:
+            noun = "file" if int(file_count) == 1 else "files"
+            return f"({file_count} {noun})"
+
+    if tool_name == "ripgrep":
+        match_count = parsed.get("count")
+        if match_count is None and isinstance(parsed.get("matches"), list):
+            match_count = len(parsed["matches"])
+        if match_count is not None:
+            noun = "match" if int(match_count) == 1 else "matches"
+            return f"({match_count} {noun})"
+
+    if tool_name in ("edit", "edit_function"):
+        changes_text = parsed.get("changes")
+        if changes_text:
+            return f"({changes_text})"
+
+    if tool_name == "patch":
+        edit_count = parsed.get("applied_edits_count")
+        if edit_count is not None:
+            noun = "hunk" if int(edit_count) == 1 else "hunks"
+            return f"({edit_count} {noun})"
+
+    if tool_name == "write":
+        written_bytes = parsed.get("written_bytes")
+        if written_bytes is not None:
+            return f"({int(written_bytes):,} B)"
+
+    if tool_name == "append":
+        appended_lines = parsed.get("appended_lines")
+        if appended_lines is not None:
+            return f"(+{appended_lines} lines)"
+
+    if tool_name == "search_memory":
+        hit_count = parsed.get("count")
+        if hit_count is None and isinstance(parsed.get("results"), list):
+            hit_count = len(parsed["results"])
+        if hit_count is not None:
+            noun = "hit" if int(hit_count) == 1 else "hits"
+            return f"({hit_count} {noun})"
+
+    return ""
+
+
+def _style_inline_markdown(line_text: str) -> str:
+    """Convert inline `` `code` `` and ``**bold**`` spans to ANSI SGR sequences.
+
+    Single ``*`` characters (multiplication, globs, pointer syntax) are left untouched.
+    """
+    output_parts: list[str] = []
+    index = 0
+    length = len(line_text)
+
+    while index < length:
+        if line_text[index] == "`":
+            closing_tick = line_text.find("`", index + 1)
+            if closing_tick != -1:
+                code_span = line_text[index + 1 : closing_tick]
+                output_parts.append(f"{CYAN}{code_span}{RESET}")
+                index = closing_tick + 1
+                continue
+
+        if line_text.startswith("**", index):
+            closing_bold = line_text.find("**", index + 2)
+            if closing_bold != -1 and closing_bold > index + 2:
+                bold_inner = _style_inline_markdown(line_text[index + 2 : closing_bold])
+                output_parts.append(f"{BOLD}{bold_inner}{RESET}")
+                index = closing_bold + 2
+                continue
+
+        output_parts.append(line_text[index])
+        index += 1
+
+    return "".join(output_parts)
+
+
+class AnsiMarkdownStreamer:
+    """Append-only Markdown-to-ANSI streamer safe for arbitrary terminal widths and scrollback.
+
+    Streams normal prose spans immediately while buffering only incomplete inline ``**``/`` ` ``
+    spans, line-opening structural prefixes (headings, bullets, code fences), and code-fence lines.
+    """
+
+    def __init__(self, enabled: bool = True) -> None:
+        self._enabled = enabled
+        self._in_fence = False
+        self._fence_lang = ""
+        self._line_buf = ""
+        self._line_prefix_resolved = False
+        self._consecutive_blank_lines = 0
+
+    def reset(self) -> None:
+        self._in_fence = False
+        self._fence_lang = ""
+        self._line_buf = ""
+        self._line_prefix_resolved = False
+        self._consecutive_blank_lines = 0
+
+    def feed(self, chunk: str) -> str:
+        """Consume a streaming text chunk and return ANSI-formatted text ready to write."""
+        if not chunk:
+            return ""
+        if not self._enabled:
+            return chunk
+
+        rendered_parts: list[str] = []
+        for character in chunk:
+            self._line_buf += character
+            if character == "\n":
+                rendered_parts.append(self._flush_complete_line(self._line_buf[:-1]))
+                self._line_buf = ""
+                self._line_prefix_resolved = False
+                continue
+
+            if not self._in_fence:
+                emitted_prefix = self._try_stream_partial_prose()
+                if emitted_prefix:
+                    rendered_parts.append(emitted_prefix)
+
+        return "".join(rendered_parts)
+
+    def flush(self) -> str:
+        """Flush any remaining partial line at the end of a stream segment."""
+        if not self._line_buf:
+            return ""
+        if not self._enabled:
+            remainder = self._line_buf
+            self._line_buf = ""
+            return remainder
+
+        trailing_line = self._line_buf
+        self._line_buf = ""
+        if self._in_fence:
+            self._in_fence = False
+            if trailing_line.strip().startswith("```"):
+                return f"{DIM}  ──────────{RESET}"
+            return f"{CYAN}{trailing_line}{RESET}"
+
+        if not self._line_prefix_resolved:
+            self._line_prefix_resolved = True
+            return self._format_prose_line(trailing_line)
+        return _style_inline_markdown(trailing_line)
+
+    def _try_stream_partial_prose(self) -> str:
+        """Emit safe prefixes of an in-progress prose line so tokens appear live before newline."""
+        buf = self._line_buf
+        if not self._line_prefix_resolved:
+            stripped = buf.lstrip(" ")
+            # Wait if the line might still become a code fence, heading, or bullet
+            if not stripped:
+                return ""
+            if stripped.startswith(("`", "#")):
+                return ""
+            if stripped in ("-", "*") or (len(stripped) >= 2 and stripped[0] in "-*" and stripped[1] == " "):
+                if len(stripped) < 3:
+                    return ""
+                bullet_match = _BULLET_RE.match(buf)
+                if bullet_match:
+                    indent_str, rest = bullet_match.groups()
+                    self._line_prefix_resolved = True
+                    self._consecutive_blank_lines = 0
+                    self._line_buf = rest
+                    return f"{indent_str}{CYAN}•{RESET} "
+            self._line_prefix_resolved = True
+            self._consecutive_blank_lines = 0
+
+        # Once line prefix is resolved, stream everything up to any unclosed ` or *
+        buf = self._line_buf
+        open_tick = buf.find("`")
+        open_star = buf.find("*")
+
+        cut_index = len(buf)
+        if open_tick != -1:
+            second_tick = buf.find("`", open_tick + 1)
+            if second_tick != -1:
+                styled = _style_inline_markdown(buf[: second_tick + 1])
+                self._line_buf = buf[second_tick + 1 :]
+                return styled
+            cut_index = min(cut_index, open_tick)
+
+        if open_star != -1:
+            if buf.startswith("**", open_star):
+                closing_bold = buf.find("**", open_star + 2)
+                if closing_bold != -1 and (open_tick == -1 or closing_bold < open_tick):
+                    styled = _style_inline_markdown(buf[: closing_bold + 2])
+                    self._line_buf = buf[closing_bold + 2 :]
+                    return styled
+                cut_index = min(cut_index, open_star)
+            elif open_star == len(buf) - 1:
+                # Trailing single '*' might become '**' on next token
+                cut_index = min(cut_index, open_star)
+
+        if cut_index > 0:
+            safe_prefix = buf[:cut_index]
+            self._line_buf = buf[cut_index:]
+            return safe_prefix
+        return ""
+
+    def _flush_complete_line(self, line_content: str) -> str:
+        stripped = line_content.strip()
+
+        if self._in_fence:
+            if stripped.startswith("```"):
+                self._in_fence = False
+                self._fence_lang = ""
+                return f"{DIM}  ──────────{RESET}\n"
+            return f"{CYAN}{line_content}{RESET}\n"
+
+        if stripped.startswith("```"):
+            self._in_fence = True
+            self._fence_lang = stripped[3:].strip()
+            self._consecutive_blank_lines = 0
+            header_label = f" {self._fence_lang} " if self._fence_lang else ""
+            return f"{DIM}  ──{header_label}────────{RESET}\n"
+
+        if not stripped and not self._line_prefix_resolved:
+            self._consecutive_blank_lines += 1
+            if self._consecutive_blank_lines > 1:
+                return ""
+            return "\n"
+
+        self._consecutive_blank_lines = 0
+        if not self._line_prefix_resolved:
+            return self._format_prose_line(line_content) + "\n"
+        return _style_inline_markdown(line_content) + "\n"
+
+    @staticmethod
+    def _format_prose_line(line_content: str) -> str:
+        heading_match = _HEADING_RE.match(line_content)
+        if heading_match:
+            hashes, heading_title = heading_match.groups()
+            styled_title = _style_inline_markdown(heading_title.strip())
+            if len(hashes) <= 2:
+                return f"{BOLD}{CYAN}{styled_title}{RESET}"
+            return f"{BOLD}{styled_title}{RESET}"
+
+        bullet_match = _BULLET_RE.match(line_content)
+        if bullet_match:
+            indent_str, bullet_body = bullet_match.groups()
+            return f"{indent_str}{CYAN}•{RESET} {_style_inline_markdown(bullet_body)}"
+
+        return _style_inline_markdown(line_content)

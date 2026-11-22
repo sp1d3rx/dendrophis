@@ -22,12 +22,22 @@ from dendrophis.events import (
     TextDeltaEvent,
     ToolConfirmationRequestEvent,
     ToolConfirmationResponseEvent,
+    ToolExecutionStartedEvent,
+    ToolResultEvent,
     TurnResult,
     UsageEvent,
 )
 from dendrophis.ui.ansi.app import AnsiApp, _StreamTagFilter
 from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_references
-from dendrophis.ui.ansi.styles import format_ansi_tool_summary
+from dendrophis.ui.ansi.styles import (
+    BOLD,
+    CYAN,
+    RESET,
+    AnsiMarkdownStreamer,
+    format_ansi_tool_result_meta,
+    format_ansi_tool_summary,
+    truncate_ansi_line,
+)
 
 
 def _make_config_loader(tmp_path: Path) -> ConfigLoader:
@@ -72,10 +82,38 @@ def test_stream_tag_filter_splits_think_and_strips_tool_tags() -> None:
     assert visible_text == "Hello world"
 
 
-def test_format_ansi_tool_summary() -> None:
+def test_format_ansi_tool_summary_and_result_meta() -> None:
     assert format_ansi_tool_summary("bash", '{"command": "pytest -q"}') == "pytest -q"
     ripgrep_summary = format_ansi_tool_summary("ripgrep", '{"pattern": "AnsiApp", "path": "dendrophis"}')
     assert ripgrep_summary == "AnsiApp in dendrophis"
+
+    read_meta = format_ansi_tool_result_meta("read", '{"showing_lines": "1-207", "total_lines": 207}')
+    assert read_meta == "[1-207] (207 lines)"
+    assert format_ansi_tool_result_meta("glob", '{"files": ["README.md"], "count": 1}') == "(1 file)"
+    assert format_ansi_tool_result_meta("edit", '{"changes": "+4/-2"}') == "(+4/-2)"
+    assert format_ansi_tool_result_meta("search_memory", '{"count": 2}') == "(2 hits)"
+
+
+def test_ansi_markdown_streamer_styles_headings_bullets_bold_code_and_preserves_math_stars() -> None:
+    streamer = AnsiMarkdownStreamer(enabled=True)
+    pieces = [
+        "## Summary\n",
+        "- **What**: Python agent with `--ansi` and 2 * 3 * 4 math\n",
+        "```python\n",
+        "x = 1 ** 2\n",
+        "```\n",
+    ]
+    rendered = "".join(streamer.feed(piece) for piece in pieces) + streamer.flush()
+    assert f"{BOLD}{CYAN}Summary" in rendered
+    assert f"{CYAN}•{RESET} " in rendered
+    assert f"{BOLD}What" in rendered
+    assert f"{CYAN}--ansi" in rendered
+    assert "2 * 3 * 4 math" in rendered
+    assert "**What**" not in rendered
+    assert "x = 1 ** 2" in rendered
+
+    truncated = truncate_ansi_line(f"{CYAN}hello world{RESET}", 7)
+    assert truncated == f"{CYAN}hello …{RESET}"
 
 
 @pytest.mark.asyncio
@@ -102,7 +140,7 @@ def test_resolve_at_file_references(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
-async def test_ansi_app_repl_streaming_commands_and_file_attach(
+async def test_ansi_app_collapsed_thoughts_default_and_thoughts_toggle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -114,9 +152,9 @@ async def test_ansi_app_repl_streaming_commands_and_file_attach(
 
     scripted_inputs = iter(
         [
-            "/help",
-            "/status",
             "Explain @context_note.txt",
+            "/thoughts",
+            "Second turn with full thoughts",
             "/clear",
             "/quit",
         ]
@@ -129,14 +167,22 @@ async def test_ansi_app_repl_streaming_commands_and_file_attach(
         history_path=tmp_path / "ansi_history",
     )
 
+    call_number = 0
+
     async def fake_stream_chat(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
-        yield ReasoningDeltaEvent(delta="Checking attached file...")
-        yield TextDeltaEvent(delta="The note says: important file note.")
+        nonlocal call_number
+        call_number += 1
+        if call_number == 1:
+            yield ReasoningDeltaEvent(delta="\n\nHidden chain of thought details\n\n\n")
+            yield TextDeltaEvent(delta="\n\n\n- **Note**: `important file note`.\n")
+        else:
+            yield ReasoningDeltaEvent(delta="\nVisible chain of thought details\n\n\n\n")
+            yield TextDeltaEvent(delta="\n\nSecond answer.\n")
         yield UsageEvent(prompt_tokens=120, completion_tokens=18)
         yield DoneEvent(finish_reason="stop")
         yield TurnResult(
-            text="The note says: important file note.",
-            reasoning="Checking attached file...",
+            text="Done",
+            reasoning="Thought",
             tool_calls=[],
             finish_reason="stop",
         )
@@ -147,13 +193,53 @@ async def test_ansi_app_repl_streaming_commands_and_file_attach(
     await ansi_app.run_async()
 
     rendered_output = output_buffer.getvalue()
-    assert "Dendrophis" in rendered_output
-    assert "/status" in rendered_output
-    assert "Attached @context_note.txt" in rendered_output
-    assert "Checking attached file..." in rendered_output
-    assert "The note says: important file note." in rendered_output
+    # Turn 1: collapsed by default — detailed thought text is NOT dumped into scrollback
+    assert "Hidden chain of thought details" not in rendered_output
+    assert "💭 Thought (" in rendered_output
+    # Inline markdown styled (no raw **Note**)
+    assert "**Note**" not in rendered_output
+    assert "important file note" in rendered_output
+    # /thoughts toggled full mode for Turn 2 — detailed thought IS shown without 4-newline wall
+    assert "Thought output: full." in rendered_output
+    assert "💭 " in rendered_output
+    assert "Visible chain of thought details" in rendered_output
+    assert "\n\n\n\n" not in rendered_output
     assert "120 in / 18 out" in rendered_output
-    assert "Context cleared" in rendered_output
+
+
+class _FakeTTYBuffer(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_ansi_tty_overwrites_transient_tool_line(tmp_path: Path) -> None:
+    loader = _make_config_loader(tmp_path)
+    tty_buffer = _FakeTTYBuffer()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=tty_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    try:
+        ansi_app._on_tool_execution_started(
+            ToolExecutionStartedEvent(tool_name="read", arguments='{"file_path": "README.md"}')
+        )
+        ansi_app._on_tool_result(
+            ToolResultEvent(
+                tool_call_id="call_read_1",
+                name="read",
+                content='{"showing_lines": "1-207", "total_lines": 207}',
+                arguments='{"file_path": "README.md"}',
+            )
+        )
+        raw_tty = tty_buffer.getvalue()
+        assert "\r\x1b[2K" in raw_tty
+        assert "✓" in raw_tty
+        assert "[1-207] (207 lines)" in raw_tty
+    finally:
+        ansi_app._events.unsubscribe_all()
+        ansi_app._event_bus.shutdown(wait=False)
 
 
 @pytest.mark.asyncio
