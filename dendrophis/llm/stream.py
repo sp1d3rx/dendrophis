@@ -31,6 +31,7 @@ from dendrophis.events import (
     UsageEvent,
 )
 from dendrophis.llm.tag_parser import (
+    THOUGHT_CLOSE_TAGS,
     _emit_tool_call_events,
     _run_tag_state_machine,
     parse_text_tool_calls,
@@ -242,12 +243,87 @@ _FINISH_REASON_MAP: dict[str, str] = {
 }
 
 
+def _update_inline_backtick_depth(current_depth: int, delta_text: str) -> int:
+    """Track unclosed single-line inline backtick depth (``1`` or ``2``) across ``reasoning_content`` deltas."""
+    index = 0
+    length = len(delta_text)
+    while index < length:
+        character = delta_text[index]
+        if character == "\n":
+            current_depth = 0
+            index += 1
+            continue
+        if character == "`":
+            run_end = index
+            while run_end < length and delta_text[run_end] == "`":
+                run_end += 1
+            run_len = run_end - index
+            if run_len < 3:
+                if current_depth == 0:
+                    current_depth = run_len
+                elif current_depth == run_len:
+                    current_depth = 0
+            index = run_end
+            continue
+        index += 1
+    return current_depth
+
+
+def _consume_recovered_split_thought(
+    text_delta: str,
+    parsing_state: dict[str, Any],
+    events: list[StreamEvent],
+) -> str:
+    """Route ``delta.content`` back to ``ReasoningDeltaEvent`` after a server prematurely split on `` `</think>` ``.
+
+    Exits back to normal text mode when either an explicit close tag or the ``\\n\\n\\n``
+    boundary left by ``\\n<skipped </think>>\\n\\n`` arrives, returning any post-thought text.
+    """
+    combined = parsing_state.get("split_thought_tail", "") + text_delta
+    parsing_state.pop("split_thought_tail", None)
+
+    boundaries: list[tuple[int, int]] = []
+    triple_nl = combined.find("\n\n\n")
+    if triple_nl != -1:
+        end_nl = triple_nl + 3
+        while end_nl < len(combined) and combined[end_nl] == "\n":
+            end_nl += 1
+        boundaries.append((triple_nl, end_nl - triple_nl))
+
+    for close_tag in THOUGHT_CLOSE_TAGS:
+        tag_pos = combined.find(close_tag)
+        if tag_pos != -1:
+            boundaries.append((tag_pos, len(close_tag)))
+
+    if boundaries:
+        boundary_pos, boundary_len = min(boundaries, key=lambda pair: pair[0])
+        if boundary_pos > 0:
+            events.append(ReasoningDeltaEvent(delta=combined[:boundary_pos]))
+        parsing_state.pop("recovering_split_thought", None)
+        return combined[boundary_pos + boundary_len :]
+
+    # Hold trailing 1-2 newlines across chunk boundaries in case \n\n\n splits across SSE events
+    trailing_newlines = len(combined) - len(combined.rstrip("\n"))
+    if 0 < trailing_newlines < 3:
+        if len(combined) > trailing_newlines:
+            events.append(ReasoningDeltaEvent(delta=combined[:-trailing_newlines]))
+        parsing_state["split_thought_tail"] = combined[-trailing_newlines:]
+        return ""
+
+    if combined:
+        events.append(ReasoningDeltaEvent(delta=combined))
+    return ""
+
+
 def _flush_parsing_buffers(
     parsing_state: dict[str, Any],
     updated_calls: dict[int, ToolCall],
     events: list[StreamEvent],
 ) -> dict[int, ToolCall]:
     """Flush any pending tag fragments or in-progress tool calls at stream end."""
+    if parsing_state.get("split_thought_tail"):
+        events.append(ReasoningDeltaEvent(delta=parsing_state["split_thought_tail"]))
+
     if parsing_state["mode"] == "tool_calling" and parsing_state["buffer"]:
         events.extend(_emit_tool_call_events(parsing_state["buffer"]))
         parsing_state["buffer"] = ""
@@ -260,8 +336,16 @@ def _flush_parsing_buffers(
             events.append(TextDeltaEvent(delta=parsing_state["pending"]))
         parsing_state["pending"] = ""
 
-    parsing_state.pop("inline_code", None)
-    parsing_state.pop("expected_close", None)
+    for transient_key in (
+        "inline_code",
+        "expected_close",
+        "reasoning_open_ticks",
+        "reasoning_seen",
+        "had_visible_text",
+        "recovering_split_thought",
+        "split_thought_tail",
+    ):
+        parsing_state.pop(transient_key, None)
 
     if updated_calls:
         events.extend(ToolCallDoneEvent(tool_call=tool_call) for tool_call in updated_calls.values())
@@ -349,15 +433,46 @@ def parse_sse_event(
 
         reasoning_delta = _extract_delta_reasoning(delta)
         if reasoning_delta:
+            if "reasoning_seen" in parsing_state or not parsing_state.get("had_visible_text"):
+                open_ticks = _update_inline_backtick_depth(
+                    parsing_state.get("reasoning_open_ticks", 0),
+                    reasoning_delta,
+                )
+                if open_ticks > 0:
+                    parsing_state["reasoning_open_ticks"] = open_ticks
+                else:
+                    parsing_state.pop("reasoning_open_ticks", None)
+                parsing_state["reasoning_seen"] = parsing_state.get("reasoning_seen", "") + reasoning_delta
             events.append(ReasoningDeltaEvent(delta=reasoning_delta))
 
         text_delta = _extract_delta_text(delta)
         if text_delta:
-            remaining_content = parsing_state.get("pending", "") + text_delta
-            parsing_state["pending"] = ""
-            _run_tag_state_machine(remaining_content, parsing_state, events)
+            prior_reasoning = parsing_state.pop("reasoning_seen", "")
+            open_reasoning_ticks = parsing_state.pop("reasoning_open_ticks", 0)
+
+            # Guard 1: oMLX dumps accumulated reasoning_content verbatim into content if EOS hits before </think>
+            if len(prior_reasoning) >= 20 and text_delta.strip() == prior_reasoning.strip():
+                text_delta = ""
+
+            # Guard 2: Server-side reasoning parser split prematurely on literal `</think>` inside inline backticks
+            if text_delta and open_reasoning_ticks > 0:
+                events.append(ReasoningDeltaEvent(delta="</think>"))
+                parsing_state["recovering_split_thought"] = True
+
+            if text_delta and parsing_state.get("recovering_split_thought"):
+                text_delta = _consume_recovered_split_thought(text_delta, parsing_state, events)
+
+            if text_delta:
+                if prior_reasoning:
+                    parsing_state["had_visible_text"] = True
+                remaining_content = parsing_state.get("pending", "") + text_delta
+                parsing_state["pending"] = ""
+                _run_tag_state_machine(remaining_content, parsing_state, events)
 
         for tool_call_item in delta.get("tool_calls") or []:
+            if parsing_state.get("split_thought_tail"):
+                events.append(ReasoningDeltaEvent(delta=parsing_state.pop("split_thought_tail")))
+            parsing_state.pop("recovering_split_thought", None)
             tool_call_index, tool_call_id, tool_name, arguments_delta = _extract_tool_call_chunk(tool_call_item)
             if tool_call_index not in updated_calls:
                 final_tool_call_id = tool_call_id if tool_call_id else f"call_{tool_call_index}"

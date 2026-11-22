@@ -387,6 +387,7 @@ class AnsiApp:
         self._thought_preview_chars: str = ""
         self._last_thought_update_at: float = 0.0
         self._pending_reasoning_newlines: int = 0
+        self._deferred_midline_reasoning: list[str] = []
 
         # Active in-flight tools for transient 1-line status
         self._in_flight_tools: list[tuple[str, str]] = []
@@ -962,9 +963,20 @@ class AnsiApp:
             self._ensure_newline()
             self._stream_mode = "idle"
             self._had_activity_before_text = True
+            if self._deferred_midline_reasoning:
+                deferred_chunks = list(self._deferred_midline_reasoning)
+                self._deferred_midline_reasoning.clear()
+                if self._show_thoughts:
+                    for deferred_chunk in deferred_chunks:
+                        self._emit_reasoning_chunk(deferred_chunk)
 
     def _emit_reasoning_chunk(self, chunk: str) -> None:
         if not chunk:
+            return
+        # Protect active mid-line prose against out-of-order late reasoning_content flushes (e.g. oMLX)
+        if self._stream_mode == "text" and (self._md_streamer.has_pending_line or not self._at_line_start):
+            if self._show_thoughts:
+                self._deferred_midline_reasoning.append(chunk)
             return
         if self._stream_mode != "reasoning":
             stripped_leading = chunk.lstrip("\r\n ")

@@ -188,21 +188,56 @@ def _find_first_backtick_run(text: str) -> tuple[int, int]:
     return tick_index, end_index - tick_index
 
 
+def _find_matching_backtick_run(text: str, target_len: int) -> int:
+    """Return start index of the first exact ``target_len`` backtick run in ``text``, or ``-1``."""
+    search_pos = 0
+    text_len = len(text)
+    while search_pos < text_len:
+        found_pos = text.find("`", search_pos)
+        if found_pos == -1:
+            return -1
+        run_end = found_pos
+        while run_end < text_len and text[run_end] == "`":
+            run_end += 1
+        if run_end - found_pos == target_len:
+            return found_pos
+        search_pos = run_end
+    return -1
+
+
 def _consume_inline_code(
     remaining_content: str,
     parsing_state: dict[str, Any],
     events: list[StreamEvent],
 ) -> str:
-    """Emit literal content inside a single-line `` `code` `` span until closing `` ` `` or newline."""
+    """Emit literal content inside a single-line inline backtick span until matching closer or newline."""
+    opener = str(parsing_state.get("inline_code") or "`")
+    opener_len = len(opener)
     event_cls = ReasoningDeltaEvent if parsing_state["mode"] == "thinking" else TextDeltaEvent
-    close_tick = remaining_content.find("`")
+
     newline_pos = remaining_content.find("\n")
-    candidates = [pos for pos in (close_tick, newline_pos) if pos != -1]
-    if candidates:
-        end_pos = min(candidates)
-        events.append(event_cls(delta=remaining_content[: end_pos + 1]))
+    search_slice = remaining_content[:newline_pos] if newline_pos != -1 else remaining_content
+    close_tick = _find_matching_backtick_run(search_slice, opener_len)
+
+    if close_tick != -1:
+        end_offset = close_tick + opener_len
+        events.append(event_cls(delta=remaining_content[:end_offset]))
         parsing_state.pop("inline_code", None)
-        return remaining_content[end_pos + 1 :]
+        return remaining_content[end_offset:]
+
+    if newline_pos != -1:
+        events.append(event_cls(delta=remaining_content[: newline_pos + 1]))
+        parsing_state.pop("inline_code", None)
+        return remaining_content[newline_pos + 1 :]
+
+    # Hold trailing backticks shorter than opener_len across chunk boundaries
+    trailing_ticks = len(remaining_content) - len(remaining_content.rstrip("`"))
+    if 0 < trailing_ticks < opener_len:
+        if len(remaining_content) > trailing_ticks:
+            events.append(event_cls(delta=remaining_content[:-trailing_ticks]))
+        parsing_state["pending"] = remaining_content[-trailing_ticks:]
+        return ""
+
     events.append(event_cls(delta=remaining_content))
     return ""
 
@@ -241,8 +276,8 @@ def _scan_text_mode(
             parsing_state["pending"] = remaining_content[tick_pos:]
             return ""
         events.append(TextDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        if tick_len == 1:
-            parsing_state["inline_code"] = True
+        if tick_len < 3:
+            parsing_state["inline_code"] = "`" * tick_len
         return remaining_content[tick_pos + tick_len :]
 
     if mode_indices:
@@ -305,8 +340,8 @@ def _scan_thinking_mode(
             parsing_state["pending"] = remaining_content[tick_pos:]
             return ""
         events.append(ReasoningDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        if tick_len == 1:
-            parsing_state["inline_code"] = True
+        if tick_len < 3:
+            parsing_state["inline_code"] = "`" * tick_len
         return remaining_content[tick_pos + tick_len :]
 
     if found_end_indices:

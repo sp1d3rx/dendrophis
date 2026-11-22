@@ -5,6 +5,7 @@ import json
 from httpx_sse import ServerSentEvent
 
 from dendrophis.events import (
+    DoneEvent,
     ReasoningDeltaEvent,
     TextDeltaEvent,
     ToolCallDoneEvent,
@@ -574,3 +575,52 @@ def test_channel_thought_ignores_mismatched_close_tags_and_inline_backticks() ->
     assert "Reviewing </think> and `<channel|>` inside thoughts." in reasoning_text
     assert visible_text == "Visible prose mentioning `<think>` and `<tool_call>` safely."
     assert not any(isinstance(event, ToolCallStreamingEvent) for event in events)
+
+
+def test_omlx_premature_reasoning_split_inside_inline_backticks_is_recovered() -> None:
+    """When a server strips `</think>` inside backticks and flips reasoning_content -> content, recover cleanly."""
+    raw_chunks = [
+        {"choices": [{"delta": {"reasoning_content": "7. Prevents blank lines from `"}}]},
+        {"choices": [{"delta": {"content": "\\n\\n\\n\\n\\n` but might eat spacing.\n\nFinal check."}}]},
+        {"choices": [{"delta": {"content": "\n\n\nHere is the actual visible summary."}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+
+    all_events = []
+    in_progress: dict = {}
+    state = None
+    for idx, payload in enumerate(raw_chunks, start=1):
+        sse = ServerSentEvent(event="message", data=json.dumps(payload), id=str(idx))
+        chunk_events, in_progress, state = parse_sse_event(sse, in_progress, state)
+        all_events.extend(chunk_events)
+
+    assert state == {"mode": "text", "buffer": "", "pending": ""}
+    reasoning_text = "".join(evt.delta for evt in all_events if isinstance(evt, ReasoningDeltaEvent))
+    visible_text = "".join(evt.delta for evt in all_events if isinstance(evt, TextDeltaEvent))
+
+    assert "`</think>\\n\\n\\n\\n\\n` but might eat spacing." in reasoning_text
+    assert "Final check." in reasoning_text
+    assert visible_text == "Here is the actual visible summary."
+    assert any(isinstance(evt, DoneEvent) for evt in all_events)
+
+
+def test_omlx_duplicate_eos_reasoning_dump_into_content_is_suppressed() -> None:
+    """When oMLX hits EOS mid-thought and copies accumulated reasoning_content into content, suppress duplicate text."""
+    thought_body = "Long internal chain of thought that hit EOS before closing think tag."
+    raw_chunks = [
+        {"choices": [{"delta": {"reasoning_content": thought_body}}]},
+        {"choices": [{"delta": {"content": thought_body}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    all_events = []
+    in_progress: dict = {}
+    state = None
+    for idx, payload in enumerate(raw_chunks, start=1):
+        sse = ServerSentEvent(event="message", data=json.dumps(payload), id=str(idx))
+        chunk_events, in_progress, state = parse_sse_event(sse, in_progress, state)
+        all_events.extend(chunk_events)
+
+    reasoning_text = "".join(evt.delta for evt in all_events if isinstance(evt, ReasoningDeltaEvent))
+    visible_text = "".join(evt.delta for evt in all_events if isinstance(evt, TextDeltaEvent))
+    assert reasoning_text == thought_body
+    assert visible_text == ""
