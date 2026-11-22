@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import ClassVar
 
 from rich.markup import escape
@@ -13,48 +12,9 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from dendrophis.events import EventBus, WriteApprovalEvent, WriteProposalEvent
+from dendrophis.ui.common import lexer_for_path, truncate_preview
 
-MAX_PREVIEW_CHARS = 20_000
-
-_EXT_TO_LEXER: dict[str, str] = {
-    ".py": "python",
-    ".js": "javascript",
-    ".ts": "typescript",
-    ".tsx": "tsx",
-    ".jsx": "jsx",
-    ".json": "json",
-    ".yaml": "yaml",
-    ".yml": "yaml",
-    ".toml": "toml",
-    ".md": "markdown",
-    ".sh": "bash",
-    ".bash": "bash",
-    ".zsh": "bash",
-    ".html": "html",
-    ".css": "css",
-    ".rs": "rust",
-    ".go": "go",
-    ".rb": "ruby",
-    ".java": "java",
-    ".c": "c",
-    ".cpp": "cpp",
-    ".h": "c",
-    ".sql": "sql",
-    ".xml": "xml",
-}
-
-
-def _lexer_for(file_path: str) -> str:
-    extension = Path(file_path).suffix.lower()
-    return _EXT_TO_LEXER.get(extension, "text")
-
-
-def truncate_preview(text: str, limit: int = MAX_PREVIEW_CHARS) -> str:
-    """Bound large code/diff previews so syntax highlighting never freezes the UI."""
-    if len(text) <= limit:
-        return text
-    omitted_chars = len(text) - limit
-    return f"{text[:limit]}\n\n... [{omitted_chars:,} characters truncated for preview] ..."
+_lexer_for = lexer_for_path
 
 
 class WriteConfirmationScreen(ModalScreen[bool]):

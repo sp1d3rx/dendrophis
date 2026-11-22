@@ -12,7 +12,7 @@ from typing import TextIO
 from rich.console import Console
 from rich.syntax import Syntax
 
-from dendrophis.ui.screens.write_confirmation import _lexer_for, truncate_preview
+from dendrophis.ui.common import truncate_preview
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -92,18 +92,13 @@ def render_syntax_block(
     console.print(syntax)
 
 
-def lexer_for_path(file_path: str) -> str:
-    """Return Pygments lexer name for a file path."""
-    return _lexer_for(file_path)
-
-
 def format_ansi_tool_summary(tool_name: str, raw_arguments: str) -> str:
     """Return a short plain-text summary of key tool arguments for one-line display."""
     if not raw_arguments:
         return ""
     try:
         parsed_args = json.loads(raw_arguments)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         compact_raw = " ".join(raw_arguments.split())
         return compact_raw[:60] + ("…" if len(compact_raw) > 60 else "")
 
@@ -144,13 +139,29 @@ def format_ansi_tool_summary(tool_name: str, raw_arguments: str) -> str:
     return ", ".join(summary_parts)
 
 
+def parse_bash_tool_result(raw_content: str) -> tuple[int | None, str]:
+    """Extract ``(returncode, stderr)`` from serialized bash tool JSON output."""
+    if not raw_content:
+        return None, ""
+    try:
+        parsed_bash = json.loads(raw_content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, ""
+    if not isinstance(parsed_bash, dict):
+        return None, ""
+    raw_code = parsed_bash.get("returncode")
+    exit_code = int(raw_code) if isinstance(raw_code, int) else 0
+    stderr_text = str(parsed_bash.get("stderr", "")).strip()
+    return exit_code, stderr_text
+
+
 def format_ansi_tool_result_meta(tool_name: str, raw_content: str) -> str:
     """Extract compact result metadata (line ranges, match counts, diff stats) for tool output."""
     if not raw_content:
         return ""
     try:
         parsed = json.loads(raw_content)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         return ""
     if not isinstance(parsed, dict):
         return ""

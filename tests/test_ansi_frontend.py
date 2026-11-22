@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,9 @@ from dendrophis.events import (
     TurnResult,
     UsageEvent,
 )
-from dendrophis.ui.ansi.app import AnsiApp, _StreamTagFilter
+from dendrophis.tools.builtins.filesystem.glob import GlobTool
+from dendrophis.tools.builtins.filesystem.read import ReadTool
+from dendrophis.ui.ansi.app import SLASH_COMMAND_SPECS, AnsiApp, _StreamTagFilter
 from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_references
 from dendrophis.ui.ansi.styles import (
     BOLD,
@@ -36,6 +39,7 @@ from dendrophis.ui.ansi.styles import (
     AnsiMarkdownStreamer,
     format_ansi_tool_result_meta,
     format_ansi_tool_summary,
+    parse_bash_tool_result,
     truncate_ansi_line,
 )
 
@@ -80,6 +84,76 @@ def test_stream_tag_filter_splits_think_and_strips_tool_tags() -> None:
     visible_text = "".join(piece_text for kind, piece_text in chunks if kind == "text")
     assert reasoning_text == "plan step 1"
     assert visible_text == "Hello world"
+
+
+def test_stream_tag_filter_preserves_backtick_tags_and_unclosed_prose_tags() -> None:
+    # 1. Tags inside inline `code` and ```fenced``` blocks must never be stripped or treated as thinking
+    code_filter = _StreamTagFilter()
+    code_chunks: list[tuple[str, str]] = []
+    for delta_part in ("Mentions `<tool", "_call>` and `<think>not thought</think>`\n```xml\n<tool_call>\n```"):
+        code_chunks.extend(code_filter.feed(delta_part))
+    code_chunks.extend(code_filter.flush())
+    assert all(kind == "text" for kind, _ in code_chunks)
+    rendered_code_prose = "".join(piece_text for _, piece_text in code_chunks)
+    assert "`<tool_call>`" in rendered_code_prose
+    assert "`<think>not thought</think>`" in rendered_code_prose
+    assert "```xml\n<tool_call>\n```" in rendered_code_prose
+
+    # 2. Unclosed <tool_call> in plain prose must NOT silently drop trailing text on flush()
+    prose_filter = _StreamTagFilter()
+    prose_chunks = prose_filter.feed("If the model emits an unclosed <tool_call> in prose, keep this.")
+    prose_chunks.extend(prose_filter.flush())
+    assert "".join(piece_text for _, piece_text in prose_chunks) == (
+        "If the model emits an unclosed <tool_call> in prose, keep this."
+    )
+
+    # 3. Truncated actual JSON tool-call payload at stream end IS still suppressed
+    truncated_call_filter = _StreamTagFilter()
+    trunc_chunks = truncated_call_filter.feed('Let me read it.<tool_call>{"name": "read", "arguments": {')
+    trunc_chunks.extend(truncated_call_filter.flush())
+    assert "".join(piece_text for _, piece_text in trunc_chunks) == "Let me read it."
+
+
+def test_slash_command_registry_drives_dispatch_help_and_completion(tmp_path: Path) -> None:
+    loader = _make_config_loader(tmp_path)
+    help_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=help_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    try:
+        completions = set(ansi_app._slash_command_completions())
+        ansi_app._cmd_help("")
+        help_output = help_buffer.getvalue()
+
+        for spec in SLASH_COMMAND_SPECS:
+            assert hasattr(ansi_app, spec.handler_name)
+            assert f"/{spec.name}" in completions
+            assert spec.usage in help_output
+    finally:
+        ansi_app._events.unsubscribe_all()
+        ansi_app._event_bus.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_tool_result_meta_matches_real_builtin_tool_schemas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    target_file = tmp_path / "sample.txt"
+    target_file.write_text("line one\nline two\nline three\n", encoding="utf-8")
+
+    read_output = json.dumps(await ReadTool().execute(file_path="sample.txt"))
+    assert format_ansi_tool_result_meta("read", read_output) == "[1-3] (3 lines)"
+
+    glob_output = json.dumps(await GlobTool().execute(pattern="*.txt"))
+    assert format_ansi_tool_result_meta("glob", glob_output) == "(1 file)"
+
+    exit_code, stderr_text = parse_bash_tool_result('{"stdout": "ok", "stderr": "warn", "returncode": 2}')
+    assert exit_code == 2
+    assert stderr_text == "warn"
 
 
 def test_format_ansi_tool_summary_and_result_meta() -> None:

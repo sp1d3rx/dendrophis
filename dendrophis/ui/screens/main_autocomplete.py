@@ -3,64 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from typing import TYPE_CHECKING
 
+from dendrophis.ui.common import find_matching_files
 from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
 
 if TYPE_CHECKING:
     from dendrophis.session.session import Session
 
-_EXCLUDED_DIRS = frozenset(
-    {
-        ".git",
-        ".venv",
-        "venv",
-        "node_modules",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
-    }
-)
 _ARGUMENT_COMMANDS = frozenset({"/track", "/untrack", "/set", "/fork"})
-
-
-def _find_matching_files(prefix: str, limit: int = 15) -> list[str]:
-    """Walk the workspace pruning ignored directories and return matching relative paths."""
-    normalized_prefix = prefix.lstrip("./")
-    lower_prefix = normalized_prefix.lower()
-    has_path_sep = "/" in normalized_prefix or os.sep in normalized_prefix
-
-    candidates: list[str] = []
-    max_candidates = limit * 6
-    try:
-        for root_dir, dir_names, file_names in os.walk("."):
-            dir_names[:] = [
-                directory_name
-                for directory_name in dir_names
-                if directory_name not in _EXCLUDED_DIRS and not directory_name.startswith(".git")
-            ]
-            rel_root = "" if root_dir == "." else root_dir.removeprefix("./").removeprefix(".\\")
-            for file_name in file_names:
-                rel_path = f"{rel_root}/{file_name}" if rel_root else file_name
-                target_to_match = rel_path.lower() if has_path_sep else file_name.lower()
-                if target_to_match.startswith(lower_prefix) or (lower_prefix and lower_prefix in rel_path.lower()):
-                    candidates.append(rel_path)
-                    if len(candidates) >= max_candidates:
-                        break
-            if len(candidates) >= max_candidates:
-                break
-    except OSError:
-        return []
-
-    candidates.sort(
-        key=lambda candidate_path: (not candidate_path.lower().startswith(lower_prefix), len(candidate_path))
-    )
-    return candidates[:limit]
+_find_matching_files = find_matching_files
 
 
 class MainScreenAutocomplete:

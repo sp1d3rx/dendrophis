@@ -12,7 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from dendrophis.events import AppendApprovalEvent, AppendProposalEvent, EventBus
-from dendrophis.ui.screens.write_confirmation import _lexer_for, truncate_preview
+from dendrophis.ui.common import lexer_for_path, truncate_preview
 
 
 class AppendConfirmationScreen(ModalScreen[bool]):
@@ -75,7 +75,7 @@ class AppendConfirmationScreen(ModalScreen[bool]):
         self.event_bus = event_bus
 
     def compose(self) -> ComposeResult:
-        lexer = _lexer_for(self.file_path)
+        lexer = lexer_for_path(self.file_path)
         preview_content = truncate_preview(self.content)
         with Vertical(id="dialog"):
             yield Label("[bold]Append Approval Required[/bold]")

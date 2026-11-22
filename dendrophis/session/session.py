@@ -170,6 +170,11 @@ class Session:
         """Public accessor for the memory store used by UI and tools."""
         return self._memory_store
 
+    @property
+    def skill_manager(self) -> SkillManager | None:
+        """Public accessor for the skill manager used by UI frontends."""
+        return self._skill_manager
+
     def _emit(self, event: Any) -> None:
         """Publish an event to the event bus."""
         if self._event_bus:
@@ -216,14 +221,19 @@ class Session:
         if self._chat:
             self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
 
+    def set_api_key(self, api_key: str) -> None:
+        """Update and persist the LLM API key across config and active client."""
+        self.config_loader.set_llm_value("api_key", api_key)
+        self.config.llm.api_key = api_key
+        self.llm._config.api_key = api_key
+
     def switch_model(self, model_id: str) -> None:
         """Switch the active model and persist the change to config."""
         self.config.llm.model = model_id
         self.llm._config = self.config.llm
         # Persist to config.yaml
         if "llm" in self.config_loader._raw:
-            self.config_loader._raw["llm"]["model"] = model_id
-            self.config_loader.save()
+            self.config_loader.set_llm_value("model", model_id)
 
         active = self.models_by_id.get(model_id)
         if active and active.context_window > 0:

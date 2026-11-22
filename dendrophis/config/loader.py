@@ -136,6 +136,12 @@ class ConfigLoader:
         effective_raw, self.system_prompt_source = _build_effective_dict(disk_raw)
         self.config = DendrophisConfig.from_dict(effective_raw)
 
+    def set_llm_value(self, key: str, value: Any) -> None:
+        """Update a single key under ``llm`` in the on-disk YAML config and save."""
+        llm_map = self._raw.setdefault("llm", {})
+        llm_map[key] = value
+        self.save()
+
     @property
     def raw_yaml(self) -> str:
         """Return current config serialised as a YAML string."""

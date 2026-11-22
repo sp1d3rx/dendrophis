@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import lzma
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -20,59 +18,12 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
+from dendrophis.session.persister import scan_session_files
+
 if TYPE_CHECKING:
     from dendrophis.session.session import Session
 
-
-def _scan_session_files(sessions_directory: Path) -> list[dict]:
-    """Read and parse up to 50 recent session files off the UI thread."""
-    session_files = sorted(
-        sessions_directory.glob("session-*.json*"),
-        key=lambda session_file: session_file.stat().st_mtime,
-        reverse=True,
-    )
-    recent_files = session_files[:50]
-    loaded_sessions: list[dict] = []
-
-    for session_file in recent_files:
-        try:
-            if session_file.suffix == ".xz":
-                with lzma.open(session_file, "rb") as file_handle:
-                    session_data = json.loads(file_handle.read().decode("utf-8"))
-            else:
-                session_data = json.loads(session_file.read_text(encoding="utf-8"))
-
-            session_id = session_data.get("session_id", "unknown")
-            fork_name = session_data.get("fork_name")
-            timestamp = session_data.get("timestamp", "")
-            model = session_data.get("model", "unknown")
-            messages = session_data.get("messages", [])
-
-            first_user_prompt = ""
-            for message in messages:
-                if message.get("role") == "user":
-                    content = message.get("content", "")
-                    if isinstance(content, list):
-                        content = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
-                    first_user_prompt = content.strip().replace("\n", " ")
-                    break
-
-            message_count = sum(1 for message in messages if message.get("role") != "system")
-            loaded_sessions.append(
-                {
-                    "path": str(session_file),
-                    "session_id": session_id,
-                    "fork_name": fork_name,
-                    "timestamp": timestamp,
-                    "model": model,
-                    "message_count": message_count,
-                    "preview": first_user_prompt,
-                }
-            )
-        except Exception:
-            continue
-
-    return loaded_sessions
+_scan_session_files = scan_session_files
 
 
 class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):

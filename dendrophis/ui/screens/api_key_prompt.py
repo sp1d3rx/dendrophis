@@ -62,8 +62,5 @@ class ApiKeyPromptScreen(ModalScreen[str]):
         if not key:
             self.query_one("#error-label", Label).update("[red]API key cannot be empty.[/red]")
             return
-        self._session.config_loader._raw.setdefault("llm", {})["api_key"] = key
-        self._session.config_loader.save()
-        self._session.config.llm.api_key = key
-        self._session.llm._config.api_key = key
+        self._session.set_api_key(key)
         self.dismiss(key)

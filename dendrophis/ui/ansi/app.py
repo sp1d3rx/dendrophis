@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import getpass
+import inspect
 import json
 import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -49,10 +51,12 @@ from dendrophis.events import (
     set_event_bus,
     shutdown_global_event_bus,
 )
+from dendrophis.llm.tag_parser import _decode_tool_call_payload
 from dendrophis.memory.association import MemoryAssociationGenerator
 from dendrophis.memory.search import MemorySearcher
 from dendrophis.permissions import explain_confirmation
 from dendrophis.session.factory import SessionFactory
+from dendrophis.session.persister import scan_session_files
 from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_references
 from dendrophis.ui.ansi.styles import (
     BLUE,
@@ -69,35 +73,99 @@ from dendrophis.ui.ansi.styles import (
     AnsiMarkdownStreamer,
     format_ansi_tool_result_meta,
     format_ansi_tool_summary,
-    lexer_for_path,
+    parse_bash_tool_result,
     render_syntax_block,
     terminal_width,
     truncate_ansi_line,
 )
-from dendrophis.ui.screens.session_picker import _scan_session_files
+from dendrophis.ui.common import lexer_for_path
 
 _THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<|channel>thought\n", "<channel|>"),
     ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<reflection>", "</reflection>"),
+    ("<reasoning>", "</reasoning>"),
 )
 _TOOL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<tool_call>", "</tool_call>"),
     ("<tool_call|>", "</tool_call|>"),
 )
-_ALL_TAG_PREFIXES: tuple[str, ...] = tuple(
+_ALL_TAG_TOKENS: tuple[str, ...] = tuple(
     tag_text for pair in (*_THINK_TAG_PAIRS, *_TOOL_TAG_PAIRS) for tag_text in pair
 )
 
 
+@dataclass(frozen=True, slots=True)
+class SlashCommandSpec:
+    """Single source of truth for an ANSI slash command (dispatch, /help, completion)."""
+
+    name: str
+    usage: str
+    description: str
+    handler_name: str
+    aliases: tuple[str, ...] = ()
+
+
+SLASH_COMMAND_SPECS: tuple[SlashCommandSpec, ...] = (
+    SlashCommandSpec("help", "/help", "Show this help message", "_cmd_help"),
+    SlashCommandSpec(
+        "status",
+        "/status",
+        "Show active model, context usage, tokens, cache, and cost",
+        "_cmd_status",
+    ),
+    SlashCommandSpec("thoughts", "/thoughts [on|off]", "Toggle reasoning output", "_cmd_thoughts"),
+    SlashCommandSpec(
+        "model",
+        "/model [id_or_filter]",
+        "Switch to exact model ID or list matching text models",
+        "_cmd_model",
+    ),
+    SlashCommandSpec("sessions", "/sessions", "List recent saved sessions", "_cmd_sessions"),
+    SlashCommandSpec("memories", "/memories [query]", "List recent memories or search by query", "_cmd_memories"),
+    SlashCommandSpec("clear", "/clear", "Clear chat and reset context (re-injects primer)", "_cmd_clear"),
+    SlashCommandSpec("fresh", "/fresh", "Clear chat without primer", "_cmd_fresh"),
+    SlashCommandSpec("compact", "/compact", "Compact older conversation history", "_cmd_compact"),
+    SlashCommandSpec("fork", "/fork [name]", "Fork current context into a new session branch", "_cmd_fork"),
+    SlashCommandSpec("export", "/export", "Export conversation to a Markdown file", "_cmd_export"),
+    SlashCommandSpec("save-primer", "/save-primer", "Save project primer for future sessions", "_cmd_save_primer"),
+    SlashCommandSpec("load-primer", "/load-primer", "Load project primer into context", "_cmd_load_primer"),
+    SlashCommandSpec("track", "/track <file>", "Add a file to the project primer", "_cmd_track"),
+    SlashCommandSpec("untrack", "/untrack <file>", "Remove a file from the project primer", "_cmd_untrack"),
+    SlashCommandSpec("set", "/set <text>", "Override the last assistant response", "_cmd_set"),
+    SlashCommandSpec("normal", "/normal", "Deactivate active skills", "_cmd_normal", aliases=("stop",)),
+    SlashCommandSpec("hello", "/hello", "Greeting from Dendrophis", "_cmd_hello"),
+    SlashCommandSpec("debug", "/debug", "Toggle debug log lines", "_cmd_debug"),
+    SlashCommandSpec("quit", "/quit", "Save session and exit (or Ctrl+D)", "_cmd_quit", aliases=("exit", "q")),
+)
+
+_COMMAND_LOOKUP: dict[str, SlashCommandSpec] = {
+    alias_or_name: spec for spec in SLASH_COMMAND_SPECS for alias_or_name in (spec.name, *spec.aliases)
+}
+
+
+def _looks_like_tool_payload(raw_body: str) -> bool:
+    """Return True if ``raw_body`` inside ``<tool_call>`` is structured XML/JSON rather than prose."""
+    stripped_body = raw_body.lstrip()
+    if not stripped_body:
+        return True
+    if _decode_tool_call_payload(stripped_body) is not None:
+        return True
+    return stripped_body.startswith(("{", "<function="))
+
+
 class _StreamTagFilter:
-    """Lightweight streaming filter splitting inline think/tool tags for ANSI output."""
+    """Backtick-aware streaming filter splitting inline think/tool tags without dropping prose."""
 
     def __init__(self) -> None:
         self.in_think: bool = False
+        self.code_fence: str | None = None  # None | "`" | "```"
         self.pending: str = ""
 
     def reset(self) -> None:
         self.in_think = False
+        self.code_fence = None
         self.pending = ""
 
     def feed(self, delta: str) -> list[tuple[str, str]]:
@@ -124,8 +192,61 @@ class _StreamTagFilter:
                     emitted.append(("reasoning", buffer_text))
                 break
 
+            if self.code_fence == "```":
+                close_fence_pos = buffer_text.find("```")
+                if close_fence_pos != -1:
+                    emitted.append(("text", buffer_text[: close_fence_pos + 3]))
+                    self.code_fence = None
+                    buffer_text = buffer_text[close_fence_pos + 3 :]
+                    continue
+                trailing_ticks = 2 if buffer_text.endswith("``") else (1 if buffer_text.endswith("`") else 0)
+                if trailing_ticks:
+                    if len(buffer_text) > trailing_ticks:
+                        emitted.append(("text", buffer_text[:-trailing_ticks]))
+                    self.pending = buffer_text[-trailing_ticks:]
+                else:
+                    emitted.append(("text", buffer_text))
+                break
+
+            if self.code_fence == "`":
+                close_tick_pos = buffer_text.find("`")
+                newline_pos = buffer_text.find("\n")
+                # Inline code spans do not cross newlines; reset on either closing ` or \n
+                end_candidates = [pos for pos in (close_tick_pos, newline_pos) if pos != -1]
+                if end_candidates:
+                    end_pos = min(end_candidates)
+                    emitted.append(("text", buffer_text[: end_pos + 1]))
+                    self.code_fence = None
+                    buffer_text = buffer_text[end_pos + 1 :]
+                    continue
+                emitted.append(("text", buffer_text))
+                break
+
+            backtick_pos = buffer_text.find("`")
             think_pos, think_open = self._earliest(buffer_text, [pair[0] for pair in _THINK_TAG_PAIRS])
             tool_pos, tool_open = self._earliest(buffer_text, [pair[0] for pair in _TOOL_TAG_PAIRS])
+
+            earliest_tag_pos = min(
+                think_pos if think_open else len(buffer_text),
+                tool_pos if tool_open else len(buffer_text),
+            )
+
+            if backtick_pos != -1 and backtick_pos < earliest_tag_pos:
+                if backtick_pos > 0:
+                    emitted.append(("text", buffer_text[:backtick_pos]))
+                tail_from_tick = buffer_text[backtick_pos:]
+                if tail_from_tick in ("`", "``"):
+                    self.pending = tail_from_tick
+                    break
+                if tail_from_tick.startswith("```"):
+                    self.code_fence = "```"
+                    emitted.append(("text", "```"))
+                    buffer_text = tail_from_tick[3:]
+                else:
+                    self.code_fence = "`"
+                    emitted.append(("text", "`"))
+                    buffer_text = tail_from_tick[1:]
+                continue
 
             if not think_open and not tool_open:
                 open_tags = [pair[0] for pair in (*_THINK_TAG_PAIRS, *_TOOL_TAG_PAIRS)]
@@ -152,20 +273,30 @@ class _StreamTagFilter:
             if close_index == -1:
                 self.pending = buffer_text[tool_pos:]
                 break
+            inner_payload = buffer_text[tool_pos + len(tool_open) : close_index]
+            if not _looks_like_tool_payload(inner_payload):
+                emitted.append(("text", buffer_text[tool_pos : close_index + len(matching_close)]))
             buffer_text = buffer_text[close_index + len(matching_close) :]
 
         return emitted
 
     def flush(self) -> list[tuple[str, str]]:
-        """Flush trailing non-tag text at end of stream."""
+        """Flush trailing text at end of stream without dropping non-payload prose."""
         emitted: list[tuple[str, str]] = []
         if self.pending:
-            is_partial_tag = self.pending.startswith(("<tool_call>", "<tool_call|>")) or any(
-                known_tag.startswith(self.pending) for known_tag in _ALL_TAG_PREFIXES
+            matched_tool_open = next(
+                (open_t for open_t, _ in _TOOL_TAG_PAIRS if self.pending.startswith(open_t)),
+                "",
             )
-            if not is_partial_tag:
-                kind = "reasoning" if self.in_think else "text"
-                emitted.append((kind, self.pending))
+            if matched_tool_open:
+                trailing_body = self.pending[len(matched_tool_open) :]
+                if not _looks_like_tool_payload(trailing_body):
+                    emitted.append(("text", self.pending))
+            else:
+                is_incomplete_tag_prefix = any(known_tag.startswith(self.pending) for known_tag in _ALL_TAG_TOKENS)
+                if not is_incomplete_tag_prefix:
+                    kind = "reasoning" if self.in_think else "text"
+                    emitted.append((kind, self.pending))
         self.reset()
         return emitted
 
@@ -231,6 +362,7 @@ class AnsiApp:
         self._web_server: Any = None
 
         self._reader = AnsiInputReader(
+            commands_provider=self._slash_command_completions,
             skill_names_provider=self._skill_names,
             input_fn=input_fn,
             history_path=history_path,
@@ -313,11 +445,17 @@ class AnsiApp:
             self._ensure_newline()
             self._writeln(f"{DIM}[debug] {message.rstrip()}{RESET}")
 
+    @staticmethod
+    def _slash_command_completions() -> list[str]:
+        completions: list[str] = []
+        for spec in SLASH_COMMAND_SPECS:
+            completions.append(f"/{spec.name}")
+            completions.extend(f"/{alias_name}" for alias_name in spec.aliases if len(alias_name) > 1)
+        return completions
+
     def _skill_names(self) -> list[str]:
-        skill_mgr = getattr(self._session, "_skill_manager", None)
-        if skill_mgr and getattr(skill_mgr, "_all_skills", None):
-            return sorted(skill_mgr._all_skills.keys())
-        return []
+        skill_mgr = self._session.skill_manager
+        return skill_mgr.list_skills() if skill_mgr is not None else []
 
     def _spawn_task(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -429,10 +567,7 @@ class AnsiApp:
             else:
                 entered_key = (await self._reader.read_line("Enter API key (blank to skip): ")).strip()
             if entered_key:
-                self._session.config_loader._raw.setdefault("llm", {})["api_key"] = entered_key
-                self._session.config_loader.save()
-                self._session.config.llm.api_key = entered_key
-                self._session.llm._config.api_key = entered_key
+                self._session.set_api_key(entered_key)
                 self._info("API key saved to config.")
 
     async def _shutdown(self) -> None:
@@ -499,206 +634,60 @@ class AnsiApp:
                 self._ensure_newline()
                 self._writeln(f"{YELLOW}^C Interrupted.{RESET}")
 
-    # ── Slash commands ────────────────────────────────────────────────────────
+    # ── Slash commands (driven by SLASH_COMMAND_SPECS) ───────────────────────
 
     async def _handle_slash_command(self, raw_command: str) -> None:
         parts = raw_command[1:].split(maxsplit=1)
         command_name = parts[0].lower() if parts else ""
         argument_text = parts[1].strip() if len(parts) > 1 else ""
 
-        if command_name in ("quit", "exit", "q"):
-            self._should_exit = True
+        matched_spec = _COMMAND_LOOKUP.get(command_name)
+        if matched_spec is not None:
+            handler = getattr(self, matched_spec.handler_name)
+            outcome = handler(argument_text)
+            if inspect.isawaitable(outcome):
+                await outcome
             return
 
-        if command_name == "help":
-            self._print_help()
-            return
-
-        if command_name == "hello":
-            self._info("Hello! I'm Dendrophis, your coding assistant.")
-            return
-
-        if command_name == "status":
-            self._print_status()
-            return
-
-        if command_name == "thoughts":
-            lower_arg = argument_text.lower()
-            if lower_arg in ("on", "full", "show", "true"):
-                self._show_thoughts = True
-            elif lower_arg in ("off", "collapse", "collapsed", "hide", "false"):
-                self._show_thoughts = False
-            else:
-                self._show_thoughts = not self._show_thoughts
-            mode_label = "full" if self._show_thoughts else "collapsed"
-            self._info(f"Thought output: {mode_label}.")
-            return
-
-        if command_name == "debug":
-            self._debug_enabled = not self._debug_enabled
-            state_str = "enabled" if self._debug_enabled else "disabled"
-            self._info(f"Debug output {state_str}.")
-            return
-
-        if command_name == "clear":
-            self._session.reset()
-            injection_result = self._session.inject_primer_files()
-            injected_count = injection_result.get("injected", 0)
-            suffix = f" ({injected_count} primer file(s) re-injected)" if injected_count else ""
-            self._info(f"Context cleared{suffix}.")
-            return
-
-        if command_name == "fresh":
-            self._session.reset()
-            self._info("Context reset (fresh start without primer).")
-            return
-
-        if command_name == "compact":
-            before_tokens = self._session.context.token_count
-            self._info(f"Compacting context ({before_tokens:,} tokens)...")
-            await self._session.compact()
-            return
-
-        if command_name == "fork":
-            if not self._session.context.messages:
-                self._error("Context is empty — send a message before forking.")
-                return
-            fork_name = argument_text or None
-            new_id = self._session.fork(name=fork_name)
-            label = f" ({fork_name})" if fork_name else ""
-            self._info(f"Forked into new session branch {new_id[:8]}{label}.")
-            return
-
-        if command_name == "export":
-            self._export_markdown()
-            return
-
-        if command_name == "save-primer":
-            if not self._session.config.caching.pr_enabled:
-                self._error("Project primer is disabled in config (caching.pr_enabled).")
-                return
-            saved_project = self._session.save_project_primer()
-            if saved_project:
-                self._info(f"Project primer saved: {saved_project}")
-            else:
-                self._error("Failed to save project primer.")
-            return
-
-        if command_name == "load-primer":
-            if not self._session.config.caching.pr_enabled:
-                self._error("Project primer is disabled in config (caching.pr_enabled).")
-                return
-            primer_info = self._session.load_project_primer()
-            if primer_info:
-                injection_result = self._session.inject_primer_files()
-                self._info(
-                    f"Loaded primer {primer_info['project_name']} "
-                    f"({injection_result.get('injected', 0)}/{primer_info['file_count']} files injected)"
-                )
-            else:
-                self._info("No project primer found for this directory.")
-            return
-
-        if command_name == "track":
-            if not argument_text:
-                self._info("Usage: /track <file_path>")
-                return
-            if not self._session.config.caching.pr_enabled:
-                self._error("Primer feature is disabled in config.")
-                return
-            if self._session.track_file(argument_text):
-                self._info(f"Now tracking: {argument_text}")
-            else:
-                self._error(f"Failed to track: {argument_text}")
-            return
-
-        if command_name == "untrack":
-            if not argument_text:
-                self._info("Usage: /untrack <file_path>")
-                return
-            if not self._session.config.caching.pr_enabled:
-                self._error("Primer feature is disabled in config.")
-                return
-            if self._session.untrack_file(argument_text):
-                self._info(f"Stopped tracking: {argument_text}")
-            else:
-                self._error(f"Failed to untrack: {argument_text}")
-            return
-
-        if command_name == "set":
-            if not argument_text:
-                self._info("Usage: /set <replacement_text>")
-                return
-            if self._session.context.replace_last_assistant(argument_text):
-                self._info("Last assistant response overridden.")
-            else:
-                self._error("No assistant message to override.")
-            return
-
-        if command_name == "model":
-            await self._handle_model_command(argument_text)
-            return
-
-        if command_name == "sessions":
-            await self._handle_sessions_command()
-            return
-
-        if command_name == "memories":
-            await self._handle_memories_command(argument_text)
-            return
-
-        # Skill activation / deactivation
-        skill_mgr = getattr(self._session, "_skill_manager", None)
+        skill_mgr = self._session.skill_manager
         if skill_mgr is not None:
-            if command_name in ("normal", "stop"):
-                skill_mgr.active_skills.clear()
-                self._session.context.append_user("[System: Skills deactivated. Returning to normal mode.]")
-                self._info("Skills deactivated.")
-                return
-            canonical = skill_mgr._resolve_name(command_name)
-            if canonical in skill_mgr._all_skills:
-                skill_obj = skill_mgr._all_skills[canonical]
+            skill_obj = skill_mgr.get_skill(command_name)
+            if skill_obj is not None:
                 skill_args = argument_text.split() if argument_text else []
                 skill_mgr.activate(command_name, args=skill_args)
                 instructions = skill_mgr.get_instructions()
                 intensity_note = f" (intensity: {' '.join(skill_args)})" if skill_args else ""
                 self._session.context.append_user(
-                    f"[System: Skill '{canonical}' activated{intensity_note}]\n{instructions}"
+                    f"[System: Skill '{skill_obj.name}' activated{intensity_note}]\n{instructions}"
                 )
-                self._info(f"Skill activated: /{skill_obj.name} — {skill_obj.description.splitlines()[0]}")
+                first_desc_line = skill_obj.description.splitlines()[0] if skill_obj.description else ""
+                self._info(f"Skill activated: /{skill_obj.name} — {first_desc_line}")
                 return
 
         self._error(f"Unknown command: /{command_name} (try /help)")
 
-    def _print_help(self) -> None:
+    def _cmd_quit(self, _argument_text: str) -> None:
+        self._should_exit = True
+
+    def _cmd_help(self, _argument_text: str) -> None:
         thought_state = "full" if self._show_thoughts else "collapsed"
-        help_lines = [
-            f"{BOLD}Commands:{RESET}",
-            "  /help                  Show this help message",
-            "  /status                Show active model, context usage, tokens, cache, and cost",
-            f"  /thoughts [on|off]     Toggle reasoning output (currently: {thought_state})",
-            "  /model [id_or_filter]  Switch to exact model ID or list matching text models",
-            "  /sessions              List recent saved sessions",
-            "  /memories [query]      List recent memories or search by query",
-            "  /clear                 Clear chat and reset context (re-injects primer)",
-            "  /fresh                 Clear chat without primer",
-            "  /compact               Compact older conversation history",
-            "  /fork [name]           Fork current context into a new session branch",
-            "  /export                Export conversation to a Markdown file",
-            "  /save-primer           Save project primer for future sessions",
-            "  /load-primer           Load project primer into context",
-            "  /track <file>          Add a file to the project primer",
-            "  /untrack <file>        Remove a file from the project primer",
-            "  /set <text>            Override the last assistant response",
-            "  /debug                 Toggle debug log lines",
-            "  /quit                  Save session and exit (or Ctrl+D)",
+        help_lines = [f"{BOLD}Commands:{RESET}"]
+        for spec in SLASH_COMMAND_SPECS:
+            desc_text = (
+                f"{spec.description} (currently: {thought_state})" if spec.name == "thoughts" else spec.description
+            )
+            help_lines.append(f"  {spec.usage:<22} {desc_text}")
+        help_lines.append(
             f'{DIM}Tips: @path/to/file attaches file content; trailing \\ or """ starts multi-line input; '
-            f"Ctrl+C interrupts streaming.{RESET}",
-        ]
+            f"Ctrl+C interrupts streaming.{RESET}"
+        )
         self._ensure_newline()
         self._writeln("\n".join(help_lines))
 
-    def _print_status(self) -> None:
+    def _cmd_hello(self, _argument_text: str) -> None:
+        self._info("Hello! I'm Dendrophis, your coding assistant.")
+
+    def _cmd_status(self, _argument_text: str) -> None:
         stats = self._session.stats
         ctx = self._session.context
         cache_pct = (stats.cached_tokens / stats.prompt_tokens * 100.0) if stats.prompt_tokens > 0 else 0.0
@@ -716,7 +705,115 @@ class AnsiApp:
         self._ensure_newline()
         self._writeln("\n".join(lines))
 
-    async def _handle_model_command(self, argument_text: str) -> None:
+    def _cmd_thoughts(self, argument_text: str) -> None:
+        lower_arg = argument_text.lower()
+        if lower_arg in ("on", "full", "show", "true"):
+            self._show_thoughts = True
+        elif lower_arg in ("off", "collapse", "collapsed", "hide", "false"):
+            self._show_thoughts = False
+        else:
+            self._show_thoughts = not self._show_thoughts
+        mode_label = "full" if self._show_thoughts else "collapsed"
+        self._info(f"Thought output: {mode_label}.")
+
+    def _cmd_debug(self, _argument_text: str) -> None:
+        self._debug_enabled = not self._debug_enabled
+        state_str = "enabled" if self._debug_enabled else "disabled"
+        self._info(f"Debug output {state_str}.")
+
+    def _cmd_clear(self, _argument_text: str) -> None:
+        self._session.reset()
+        injection_result = self._session.inject_primer_files()
+        injected_count = injection_result.get("injected", 0)
+        suffix = f" ({injected_count} primer file(s) re-injected)" if injected_count else ""
+        self._info(f"Context cleared{suffix}.")
+
+    def _cmd_fresh(self, _argument_text: str) -> None:
+        self._session.reset()
+        self._info("Context reset (fresh start without primer).")
+
+    async def _cmd_compact(self, _argument_text: str) -> None:
+        before_tokens = self._session.context.token_count
+        self._info(f"Compacting context ({before_tokens:,} tokens)...")
+        await self._session.compact()
+
+    def _cmd_fork(self, argument_text: str) -> None:
+        if not self._session.context.messages:
+            self._error("Context is empty — send a message before forking.")
+            return
+        fork_name = argument_text or None
+        new_id = self._session.fork(name=fork_name)
+        label = f" ({fork_name})" if fork_name else ""
+        self._info(f"Forked into new session branch {new_id[:8]}{label}.")
+
+    def _cmd_export(self, _argument_text: str) -> None:
+        self._export_markdown()
+
+    def _cmd_save_primer(self, _argument_text: str) -> None:
+        if not self._session.config.caching.pr_enabled:
+            self._error("Project primer is disabled in config (caching.pr_enabled).")
+            return
+        saved_project = self._session.save_project_primer()
+        if saved_project:
+            self._info(f"Project primer saved: {saved_project}")
+        else:
+            self._error("Failed to save project primer.")
+
+    def _cmd_load_primer(self, _argument_text: str) -> None:
+        if not self._session.config.caching.pr_enabled:
+            self._error("Project primer is disabled in config (caching.pr_enabled).")
+            return
+        primer_info = self._session.load_project_primer()
+        if primer_info:
+            injection_result = self._session.inject_primer_files()
+            self._info(
+                f"Loaded primer {primer_info['project_name']} "
+                f"({injection_result.get('injected', 0)}/{primer_info['file_count']} files injected)"
+            )
+        else:
+            self._info("No project primer found for this directory.")
+
+    def _cmd_track(self, argument_text: str) -> None:
+        if not argument_text:
+            self._info("Usage: /track <file_path>")
+            return
+        if not self._session.config.caching.pr_enabled:
+            self._error("Primer feature is disabled in config.")
+            return
+        if self._session.track_file(argument_text):
+            self._info(f"Now tracking: {argument_text}")
+        else:
+            self._error(f"Failed to track: {argument_text}")
+
+    def _cmd_untrack(self, argument_text: str) -> None:
+        if not argument_text:
+            self._info("Usage: /untrack <file_path>")
+            return
+        if not self._session.config.caching.pr_enabled:
+            self._error("Primer feature is disabled in config.")
+            return
+        if self._session.untrack_file(argument_text):
+            self._info(f"Stopped tracking: {argument_text}")
+        else:
+            self._error(f"Failed to untrack: {argument_text}")
+
+    def _cmd_set(self, argument_text: str) -> None:
+        if not argument_text:
+            self._info("Usage: /set <replacement_text>")
+            return
+        if self._session.context.replace_last_assistant(argument_text):
+            self._info("Last assistant response overridden.")
+        else:
+            self._error("No assistant message to override.")
+
+    def _cmd_normal(self, _argument_text: str) -> None:
+        skill_mgr = self._session.skill_manager
+        if skill_mgr is not None:
+            skill_mgr.clear_active()
+        self._session.context.append_user("[System: Skills deactivated. Returning to normal mode.]")
+        self._info("Skills deactivated.")
+
+    async def _cmd_model(self, argument_text: str) -> None:
         if not self._session.models:
             await self._safe_fetch_models()
 
@@ -749,12 +846,12 @@ class AnsiApp:
         for model_item in matches[:25]:
             self._writeln(f"  - {model_item.id}")
 
-    async def _handle_sessions_command(self) -> None:
+    async def _cmd_sessions(self, _argument_text: str) -> None:
         sessions_dir = Path.home() / ".config" / "dendrophis" / "sessions"
         if not sessions_dir.exists():
             self._info("No saved sessions directory found.")
             return
-        recent_sessions = await asyncio.to_thread(_scan_session_files, sessions_dir)
+        recent_sessions = await asyncio.to_thread(scan_session_files, sessions_dir)
         if not recent_sessions:
             self._info("No saved sessions found.")
             return
@@ -765,7 +862,7 @@ class AnsiApp:
             preview_str = (session_entry["preview"] or "(empty)")[:55]
             self._writeln(f"  {CYAN}{short_id}{RESET}  {msg_count:>3} msgs  {DIM}{preview_str}{RESET}")
 
-    async def _handle_memories_command(self, query_text: str) -> None:
+    async def _cmd_memories(self, query_text: str) -> None:
         memory_store = self._session.memory_store
         if not memory_store:
             self._error("Memory store is not available.")
@@ -1008,13 +1105,9 @@ class AnsiApp:
         bash_exit: int | None = None
         bash_stderr = ""
         if event.name == "bash" and event.content:
-            with contextlib.suppress(Exception):
-                parsed_bash = json.loads(event.content)
-                if isinstance(parsed_bash, dict):
-                    bash_exit = parsed_bash.get("returncode", 0)
-                    if bash_exit != 0:
-                        is_failure = True
-                    bash_stderr = str(parsed_bash.get("stderr", "")).strip()
+            bash_exit, bash_stderr = parse_bash_tool_result(event.content)
+            if bash_exit not in (None, 0):
+                is_failure = True
 
         icon = f"{RED}✗{RESET}" if is_failure else f"{GREEN}✓{RESET}"
         summary_part = f" {CYAN}{arg_summary}{RESET}" if arg_summary else ""
