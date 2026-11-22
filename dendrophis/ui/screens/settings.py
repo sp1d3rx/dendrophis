@@ -720,6 +720,12 @@ class SettingsScreen(Screen):
                         yield Label("General UI Layout", classes="settings-group-title")
                         with Horizontal(classes="column-layout"):
                             with Vertical():
+                                ui_mode_options = [("Textual TUI", "tui"), ("ANSI Scrollback", "ansi")]
+                                yield Horizontal(
+                                    Label("Interface Mode", classes="settings-label"),
+                                    Select(ui_mode_options, value=self._cfg.ui.mode, id="ui_mode"),
+                                    classes="settings-row",
+                                )
                                 yield self._make_input("ui.theme", "Theme", self._cfg.ui.theme)
                                 yield self._make_input(
                                     "ui.scrollback_limit", "Scrollback Limit", str(self._cfg.ui.scrollback_limit)
@@ -1167,6 +1173,7 @@ class SettingsScreen(Screen):
         set_nested(raw, ["llm", "continuation_nudge"], self._get_val("llm_continuation_nudge", "True") == "True")
 
         # Save UI Config Settings
+        set_nested(raw, ["ui", "mode"], self._get_val("ui_mode", "tui"))
         set_nested(raw, ["ui", "theme"], self._get_val("ui_theme"))
         set_nested(raw, ["ui", "scrollback_limit"], scrollback_limit)
         set_nested(raw, ["ui", "sidebar", "position"], self._get_val("ui_sidebar_position", "right"))

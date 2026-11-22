@@ -61,6 +61,8 @@ llm:
   visual_threshold_chars: 1000
 
 ui:
+  # Terminal interface mode: "tui" (full-screen Textual) or "ansi" (scrollback-native ANSI)
+  mode: tui
   theme: monokai
   colors:
     primary: "#3B82F6"

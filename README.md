@@ -46,6 +46,7 @@ Step into the canopy. Let Dendrophis help you code with clarity, speed, and a to
 - **Category-based bash permissions**: deny, require-confirmation, or auto-approve bash by operation category (e.g. always approve read-only filesystem ops)
 - **Configurable sidebar**: live panels for model, status, primer, tokens, speed, context, temperature, cache, cost, sysinfo, reasoning effort, and MCP server state
 - **Reasoning effort**: click the panel to cycle through reasoning levels for supported models; `preserve_reasoning` controls whether thoughts persist in context
+- **Two terminal interfaces**: full-screen Textual TUI (default) or a lightweight, scrollback-native ANSI mode (`--ansi` or `ui.mode: ansi`) with native terminal selection, history, and zero alt-screen flicker
 - **Web observability**: optional `--web` mode exposes a FastAPI dashboard on localhost (install with the `web` extra)
 - **Visual VLM mode** (opt-in): render the system prompt, compacted history, large tool outputs, or user prompts as 1-bit binary images for vision-language models
 - **Event-driven architecture**: decoupled event bus with Subscription classes for clean lifecycle management
@@ -178,7 +179,9 @@ dendrophis --model-info MODEL         # show calibrated capabilities
 dendrophis --model-config MODEL       # show recommended config
 dendrophis --calibrate MODEL --force  # re-calibrate
 
-# Misc
+# Interface modes & observability
+dendrophis --ansi                     # lightweight scrollback-native ANSI REPL
+dendrophis --tui                      # force full-screen Textual TUI
 dendrophis --debug                    # verbose tool execution logging
 dendrophis --no-parallel-tools        # run tools sequentially
 dendrophis --web --web-port 9320      # launch with web observability (needs web extra)
