@@ -293,7 +293,9 @@ class _StreamTagFilter:
                 if not _looks_like_tool_payload(trailing_body):
                     emitted.append(("text", self.pending))
             else:
-                is_incomplete_tag_prefix = any(known_tag.startswith(self.pending) for known_tag in _ALL_TAG_TOKENS)
+                is_incomplete_tag_prefix = len(self.pending) >= 2 and any(
+                    known_tag.startswith(self.pending) for known_tag in _ALL_TAG_TOKENS
+                )
                 if not is_incomplete_tag_prefix:
                     kind = "reasoning" if self.in_think else "text"
                     emitted.append((kind, self.pending))

@@ -150,7 +150,15 @@ def parse_bash_tool_result(raw_content: str) -> tuple[int | None, str]:
     if not isinstance(parsed_bash, dict):
         return None, ""
     raw_code = parsed_bash.get("returncode")
-    exit_code = int(raw_code) if isinstance(raw_code, int) else 0
+    if isinstance(raw_code, bool) or raw_code is None:
+        exit_code = 0
+    elif isinstance(raw_code, int):
+        exit_code = raw_code
+    else:
+        try:
+            exit_code = int(str(raw_code).strip())
+        except ValueError:
+            exit_code = 1
     stderr_text = str(parsed_bash.get("stderr", "")).strip()
     return exit_code, stderr_text
 

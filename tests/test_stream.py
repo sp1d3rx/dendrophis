@@ -541,3 +541,36 @@ def test_dual_boundary_tag_opens_and_closes_streaming() -> None:
     assert json.loads(dones[0].tool_call.arguments) == {"command": "ls"}
     # Back in text mode after the closing boundary tag.
     assert state["mode"] == "text"
+
+
+def test_channel_thought_ignores_mismatched_close_tags_and_inline_backticks() -> None:
+    """Gemma <|channel>thought blocks must not exit early on </think> or backticked `<channel|>`."""
+    sse_chunk = ServerSentEvent(
+        event="message",
+        data=json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": (
+                                "<|channel>thought\n"
+                                "Reviewing </think> and `<channel|>` inside thoughts.\n"
+                                "<channel|>"
+                                "Visible prose mentioning `<think>` and `<tool_call>` safely."
+                            )
+                        }
+                    }
+                ]
+            }
+        ),
+        id="1",
+    )
+    events, in_progress_calls, parsing_state = parse_sse_event(sse_chunk, {}, None)
+    assert in_progress_calls == {}
+    assert parsing_state == {"mode": "text", "buffer": "", "pending": ""}
+
+    reasoning_text = "".join(event.delta for event in events if isinstance(event, ReasoningDeltaEvent))
+    visible_text = "".join(event.delta for event in events if isinstance(event, TextDeltaEvent))
+    assert "Reviewing </think> and `<channel|>` inside thoughts." in reasoning_text
+    assert visible_text == "Visible prose mentioning `<think>` and `<tool_call>` safely."
+    assert not any(isinstance(event, ToolCallStreamingEvent) for event in events)
