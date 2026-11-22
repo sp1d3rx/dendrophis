@@ -93,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Execute tools sequentially instead of in parallel",
     )
+    ui_mode_group = parser.add_mutually_exclusive_group()
+    ui_mode_group.add_argument(
+        "--ansi",
+        action="store_true",
+        help="Use minimal scrollback-native ANSI terminal interface instead of full-screen TUI",
+    )
+    ui_mode_group.add_argument(
+        "--tui",
+        action="store_true",
+        help="Use full-screen Textual TUI interface (overrides ui.mode: ansi in config)",
+    )
     parser.add_argument(
         "--web",
         action="store_true",
@@ -348,7 +359,6 @@ def main() -> None:
         sys.exit(0)
 
     from dendrophis.config.loader import ConfigLoader
-    from dendrophis.ui.app import DendrophisApp
 
     try:
         loader = ConfigLoader.load(config_path=args.config)
@@ -377,14 +387,29 @@ def main() -> None:
         session_path = _resolve_session(args.fork)
         as_fork = True
 
-    app = DendrophisApp(
-        config_loader=loader,
-        session_path=session_path,
-        as_fork=as_fork,
-        system_prompt_source=loader.system_prompt_source,
-        enable_web=args.web,
-        web_port=args.web_port,
-    )
+    use_ansi = args.ansi or (loader.config.ui.mode == "ansi" and not args.tui)
+    if use_ansi:
+        from dendrophis.ui.ansi import AnsiApp
+
+        app: Any = AnsiApp(
+            config_loader=loader,
+            session_path=session_path,
+            as_fork=as_fork,
+            system_prompt_source=loader.system_prompt_source,
+            enable_web=args.web,
+            web_port=args.web_port,
+        )
+    else:
+        from dendrophis.ui.app import DendrophisApp
+
+        app = DendrophisApp(
+            config_loader=loader,
+            session_path=session_path,
+            as_fork=as_fork,
+            system_prompt_source=loader.system_prompt_source,
+            enable_web=args.web,
+            web_port=args.web_port,
+        )
     app.run()
 
     saved = app._session.save_session()

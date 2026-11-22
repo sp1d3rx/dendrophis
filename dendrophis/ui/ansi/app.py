@@ -1,0 +1,1019 @@
+"""AnsiApp — lightweight scrollback-native ANSI terminal interface for Dendrophis."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import getpass
+import json
+import signal
+import sys
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+from dendrophis.config.loader import ConfigLoader
+from dendrophis.events import (
+    AppendApprovalEvent,
+    AppendProposalEvent,
+    AuthFailedEvent,
+    CompactionCompletedEvent,
+    CompactionFailedEvent,
+    CompactionStartedEvent,
+    EditApprovalEvent,
+    EditProposalEvent,
+    ErrorEvent,
+    EventBus,
+    MemoryAssociationEvent,
+    ModelSwitchedEvent,
+    MultipleChoiceRequestEvent,
+    MultipleChoiceResponseEvent,
+    PythonExecApprovalEvent,
+    PythonExecProposalEvent,
+    ReasoningDeltaEvent,
+    RetryEvent,
+    StreamingFinishedEvent,
+    StreamingStartedEvent,
+    SubagentTaskFinishedEvent,
+    SubagentTaskStartedEvent,
+    TextDeltaEvent,
+    ToolConfirmationRequestEvent,
+    ToolConfirmationResponseEvent,
+    ToolExecutionStartedEvent,
+    ToolResultEvent,
+    WriteApprovalEvent,
+    WriteProposalEvent,
+    listen,
+    set_event_bus,
+    shutdown_global_event_bus,
+)
+from dendrophis.memory.association import MemoryAssociationGenerator
+from dendrophis.memory.search import MemorySearcher
+from dendrophis.permissions import explain_confirmation
+from dendrophis.session.factory import SessionFactory
+from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_references
+from dendrophis.ui.ansi.styles import (
+    BLUE,
+    BOLD,
+    CYAN,
+    DIM,
+    GREEN,
+    ITALIC,
+    MAGENTA,
+    RED,
+    RESET,
+    YELLOW,
+    format_ansi_tool_summary,
+    lexer_for_path,
+    render_syntax_block,
+)
+from dendrophis.ui.screens.session_picker import _scan_session_files
+
+_THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<|channel>thought\n", "<channel|>"),
+    ("<think>", "</think>"),
+)
+_TOOL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<tool_call>", "</tool_call>"),
+    ("<tool_call|>", "</tool_call|>"),
+)
+_ALL_TAG_PREFIXES: tuple[str, ...] = tuple(
+    tag_text for pair in (*_THINK_TAG_PAIRS, *_TOOL_TAG_PAIRS) for tag_text in pair
+)
+
+
+class _StreamTagFilter:
+    """Lightweight streaming filter splitting inline think/tool tags for ANSI output."""
+
+    def __init__(self) -> None:
+        self.in_think: bool = False
+        self.pending: str = ""
+
+    def reset(self) -> None:
+        self.in_think = False
+        self.pending = ""
+
+    def feed(self, delta: str) -> list[tuple[str, str]]:
+        """Return ordered ``(kind, text)`` chunks where kind is ``'text'`` or ``'reasoning'``."""
+        buffer_text = self.pending + delta
+        self.pending = ""
+        emitted: list[tuple[str, str]] = []
+
+        while buffer_text:
+            if self.in_think:
+                close_pos, close_tag = self._earliest(buffer_text, [pair[1] for pair in _THINK_TAG_PAIRS])
+                if close_tag:
+                    if close_pos > 0:
+                        emitted.append(("reasoning", buffer_text[:close_pos]))
+                    self.in_think = False
+                    buffer_text = buffer_text[close_pos + len(close_tag) :]
+                    continue
+                partial_len = self._trailing_prefix_len(buffer_text, [pair[1] for pair in _THINK_TAG_PAIRS])
+                if partial_len:
+                    if len(buffer_text) > partial_len:
+                        emitted.append(("reasoning", buffer_text[:-partial_len]))
+                    self.pending = buffer_text[-partial_len:]
+                else:
+                    emitted.append(("reasoning", buffer_text))
+                break
+
+            think_pos, think_open = self._earliest(buffer_text, [pair[0] for pair in _THINK_TAG_PAIRS])
+            tool_pos, tool_open = self._earliest(buffer_text, [pair[0] for pair in _TOOL_TAG_PAIRS])
+
+            if not think_open and not tool_open:
+                open_tags = [pair[0] for pair in (*_THINK_TAG_PAIRS, *_TOOL_TAG_PAIRS)]
+                partial_len = self._trailing_prefix_len(buffer_text, open_tags)
+                if partial_len:
+                    if len(buffer_text) > partial_len:
+                        emitted.append(("text", buffer_text[:-partial_len]))
+                    self.pending = buffer_text[-partial_len:]
+                else:
+                    emitted.append(("text", buffer_text))
+                break
+
+            if think_open and (not tool_open or think_pos <= tool_pos):
+                if think_pos > 0:
+                    emitted.append(("text", buffer_text[:think_pos]))
+                self.in_think = True
+                buffer_text = buffer_text[think_pos + len(think_open) :]
+                continue
+
+            if tool_pos > 0:
+                emitted.append(("text", buffer_text[:tool_pos]))
+            matching_close = next(close_t for open_t, close_t in _TOOL_TAG_PAIRS if open_t == tool_open)
+            close_index = buffer_text.find(matching_close, tool_pos + len(tool_open))
+            if close_index == -1:
+                self.pending = buffer_text[tool_pos:]
+                break
+            buffer_text = buffer_text[close_index + len(matching_close) :]
+
+        return emitted
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush trailing non-tag text at end of stream."""
+        emitted: list[tuple[str, str]] = []
+        if self.pending:
+            is_partial_tag = self.pending.startswith(("<tool_call>", "<tool_call|>")) or any(
+                known_tag.startswith(self.pending) for known_tag in _ALL_TAG_PREFIXES
+            )
+            if not is_partial_tag:
+                kind = "reasoning" if self.in_think else "text"
+                emitted.append((kind, self.pending))
+        self.reset()
+        return emitted
+
+    @staticmethod
+    def _earliest(haystack: str, needles: list[str]) -> tuple[int, str]:
+        best_index = len(haystack)
+        best_needle = ""
+        for needle in needles:
+            found_index = haystack.find(needle)
+            if 0 <= found_index < best_index:
+                best_index = found_index
+                best_needle = needle
+        return best_index, best_needle
+
+    @staticmethod
+    def _trailing_prefix_len(text: str, tags: list[str]) -> int:
+        best_len = 0
+        for tag_text in tags:
+            max_check = min(len(tag_text) - 1, len(text))
+            for length in range(max_check, best_len, -1):
+                if text.endswith(tag_text[:length]):
+                    best_len = length
+                    break
+        return best_len
+
+
+class AnsiApp:
+    """Scrollback-native ANSI REPL frontend connected to ``Session`` over ``EventBus``."""
+
+    def __init__(
+        self,
+        config_loader: ConfigLoader,
+        session_path: str | None = None,
+        as_fork: bool = False,
+        system_prompt_source: str | None = None,
+        enable_web: bool = False,
+        web_port: int = 9320,
+        input_fn: Callable[[str], str] | None = None,
+        output_stream: TextIO | None = None,
+        history_path: Path | None = None,
+    ) -> None:
+        self._config_loader = config_loader
+        self._session_path = session_path
+        self._as_fork = as_fork
+        self._system_prompt_source = system_prompt_source
+        self._enable_web = enable_web
+        self._web_port = web_port
+        self._out: TextIO = output_stream or sys.stdout
+        self._debug_enabled = False
+
+        self._event_bus = EventBus(max_workers=8)
+        set_event_bus(self._event_bus)
+
+        self._session = SessionFactory.create_session(
+            config_loader=self._config_loader,
+            event_bus=self._event_bus,
+            debug_logger=self._on_debug_log,
+        )
+        self._events = self._event_bus.bind(self)
+        self._web_bridge: Any = None
+        self._web_server: Any = None
+
+        self._reader = AnsiInputReader(
+            skill_names_provider=self._skill_names,
+            input_fn=input_fn,
+            history_path=history_path,
+        )
+
+        self._approval_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._tag_filter = _StreamTagFilter()
+
+        # Stream formatting state
+        self._streaming = False
+        self._stream_mode: str = "idle"  # "idle" | "reasoning" | "text"
+        self._at_line_start: bool = True
+        self._should_exit = False
+
+    # ── Output primitives ─────────────────────────────────────────────────────
+
+    def _write(self, text: str) -> None:
+        if not text:
+            return
+        self._out.write(text)
+        self._out.flush()
+        self._at_line_start = text.endswith("\n")
+
+    def _ensure_newline(self) -> None:
+        if not self._at_line_start:
+            self._write("\n")
+
+    def _writeln(self, line: str = "") -> None:
+        self._write(f"{line}\n")
+
+    def _info(self, message: str) -> None:
+        self._ensure_newline()
+        self._writeln(f"{DIM}⚙ {message}{RESET}")
+
+    def _error(self, message: str) -> None:
+        self._ensure_newline()
+        self._writeln(f"{RED}{BOLD}⚠ {message}{RESET}")
+
+    def _on_debug_log(self, message: str) -> None:
+        if self._debug_enabled:
+            self._ensure_newline()
+            self._writeln(f"{DIM}[debug] {message.rstrip()}{RESET}")
+
+    def _skill_names(self) -> list[str]:
+        skill_mgr = getattr(self._session, "_skill_manager", None)
+        if skill_mgr and getattr(skill_mgr, "_all_skills", None):
+            return sorted(skill_mgr._all_skills.keys())
+        return []
+
+    def _spawn_task(self, coroutine: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coroutine)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────────
+
+    def run(self) -> None:
+        """Run the interactive ANSI session until exit."""
+        asyncio.run(self.run_async())
+
+    async def run_async(self) -> None:
+        """Async entry point for the ANSI REPL (also used directly in unit tests)."""
+        running_loop = asyncio.get_running_loop()
+        self._event_bus.set_event_loop(running_loop)
+
+        self._install_sigint_handler(running_loop)
+        try:
+            await self._startup()
+            await self._repl_loop()
+        finally:
+            self._remove_sigint_handler(running_loop)
+            await self._shutdown()
+
+    def _install_sigint_handler(self, running_loop: asyncio.AbstractEventLoop) -> None:
+        def _handle_sigint() -> None:
+            if self._streaming or self._session.is_streaming():
+                self._session.cancel_streaming()
+                self._ensure_newline()
+                self._writeln(f"{YELLOW}^C Interrupted generation.{RESET}")
+
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            running_loop.add_signal_handler(signal.SIGINT, _handle_sigint)
+
+    @staticmethod
+    def _remove_sigint_handler(running_loop: asyncio.AbstractEventLoop) -> None:
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            running_loop.remove_signal_handler(signal.SIGINT)
+
+    async def _startup(self) -> None:
+        model_short = self._session.config.llm.model.split("/")[-1]
+        short_id = self._session.session_id[:8]
+        prompt_source = self._system_prompt_source or "default"
+        self._writeln(
+            f"{BOLD}{CYAN}Dendrophis{RESET} {DIM}[{short_id}] · {model_short} · prompt:{prompt_source} · "
+            f"/help for commands{RESET}"
+        )
+
+        if self._enable_web:
+            try:
+                from dendrophis.web import EventBridge, WebObservabilityServer
+
+                self._web_bridge = EventBridge(
+                    history_size=200,
+                    initial_model=self._session.config.llm.model,
+                    context_limit=self._session.config.llm.context_limit,
+                )
+                self._web_bridge.attach_event_bus(self._event_bus)
+                self._web_server = WebObservabilityServer(
+                    bridge=self._web_bridge,
+                    host="127.0.0.1",
+                    port=self._web_port,
+                )
+                self._web_server.start_background()
+                self._info(f"Web observability running at http://localhost:{self._web_port}")
+            except Exception as web_error:
+                self._error(f"Failed to start web observability server: {web_error}")
+
+        if not self._session.config.llm.api_key:
+            await self._prompt_api_key()
+
+        self._spawn_task(self._safe_fetch_models())
+        if getattr(self._session, "mcp_manager", None):
+            self._spawn_task(self._session.mcp_manager.initialize_servers())
+
+        if self._session_path:
+            loaded_info = self._session.load_session(self._session_path, fork=self._as_fork)
+            if loaded_info:
+                verb = "Forked" if self._as_fork else "Resumed"
+                self._info(
+                    f"{verb} session [{self._session.session_id[:8]}] ({loaded_info.get('message_count', 0)} messages)"
+                )
+            else:
+                self._error(f"Failed to load session: {self._session_path}")
+        else:
+            primer_info = self._session.load_project_primer()
+            if primer_info:
+                injection_result = self._session.inject_primer_files()
+                injected_count = injection_result.get("injected", 0)
+                self._info(
+                    f"Primer loaded: {primer_info['project_name']} "
+                    f"({injected_count}/{primer_info['file_count']} file(s) injected)"
+                )
+
+    async def _safe_fetch_models(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._session.fetch_models()
+
+    async def _prompt_api_key(self) -> None:
+        async with self._approval_lock:
+            self._writeln(f"{YELLOW}No API key configured for {self._session.config.llm.base_url}.{RESET}")
+            is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+            if is_tty and self._reader._input_fn is input:
+                entered_key = (await asyncio.to_thread(getpass.getpass, "Enter API key (blank to skip): ")).strip()
+            else:
+                entered_key = (await self._reader.read_line("Enter API key (blank to skip): ")).strip()
+            if entered_key:
+                self._session.config_loader._raw.setdefault("llm", {})["api_key"] = entered_key
+                self._session.config_loader.save()
+                self._session.config.llm.api_key = entered_key
+                self._session.llm._config.api_key = entered_key
+                self._info("API key saved to config.")
+
+    async def _shutdown(self) -> None:
+        self._reader.save_history()
+        for bg_task in list(self._background_tasks):
+            if not bg_task.done():
+                bg_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await bg_task
+        self._background_tasks.clear()
+
+        if self._web_bridge is not None:
+            with contextlib.suppress(Exception):
+                self._web_bridge.detach_event_bus()
+        if self._web_server is not None:
+            with contextlib.suppress(Exception):
+                await self._web_server.stop()
+
+        self._events.unsubscribe_all()
+        await self._session.aclose()
+        self._event_bus.shutdown(wait=False)
+        shutdown_global_event_bus()
+
+    # ── Main REPL loop ────────────────────────────────────────────────────────
+
+    def _build_prompt_label(self) -> str:
+        context_pct = self._session.context.token_pct * 100.0
+        pct_prefix = f"[{context_pct:.0f}%] " if context_pct >= 1.0 else ""
+        is_tty = bool(getattr(self._out, "isatty", lambda: False)())
+        if is_tty:
+            # \x01 / \x02 mark non-printing ANSI sequences so readline calculates cursor width accurately
+            return f"\n\x01{DIM}\x02{pct_prefix}\x01{RESET}{BOLD}{BLUE}\x02>\x01{RESET}\x02 "
+        return f"\n{pct_prefix}> "
+
+    async def _repl_loop(self) -> None:
+        while not self._should_exit:
+            try:
+                raw_input = await self._reader.read_prompt(self._build_prompt_label())
+            except (EOFError, KeyboardInterrupt):
+                self._ensure_newline()
+                break
+
+            stripped_input = raw_input.strip()
+            if not stripped_input:
+                continue
+
+            if stripped_input.startswith("/"):
+                await self._handle_slash_command(stripped_input)
+                continue
+
+            referenced_files = resolve_at_file_references(stripped_input)
+            for file_path in referenced_files:
+                with contextlib.suppress(OSError):
+                    file_text = await asyncio.to_thread(file_path.read_text, errors="replace")
+                    self._session.context.append_file(str(file_path), file_text)
+                    self._info(f"Attached @{file_path}")
+
+            try:
+                await self._session.send_message(stripped_input)
+            except KeyboardInterrupt:
+                self._session.cancel_streaming()
+                self._ensure_newline()
+                self._writeln(f"{YELLOW}^C Interrupted.{RESET}")
+
+    # ── Slash commands ────────────────────────────────────────────────────────
+
+    async def _handle_slash_command(self, raw_command: str) -> None:
+        parts = raw_command[1:].split(maxsplit=1)
+        command_name = parts[0].lower() if parts else ""
+        argument_text = parts[1].strip() if len(parts) > 1 else ""
+
+        if command_name in ("quit", "exit", "q"):
+            self._should_exit = True
+            return
+
+        if command_name == "help":
+            self._print_help()
+            return
+
+        if command_name == "hello":
+            self._info("Hello! I'm Dendrophis, your coding assistant.")
+            return
+
+        if command_name == "status":
+            self._print_status()
+            return
+
+        if command_name == "debug":
+            self._debug_enabled = not self._debug_enabled
+            state_str = "enabled" if self._debug_enabled else "disabled"
+            self._info(f"Debug output {state_str}.")
+            return
+
+        if command_name == "clear":
+            self._session.reset()
+            injection_result = self._session.inject_primer_files()
+            injected_count = injection_result.get("injected", 0)
+            suffix = f" ({injected_count} primer file(s) re-injected)" if injected_count else ""
+            self._info(f"Context cleared{suffix}.")
+            return
+
+        if command_name == "fresh":
+            self._session.reset()
+            self._info("Context reset (fresh start without primer).")
+            return
+
+        if command_name == "compact":
+            before_tokens = self._session.context.token_count
+            self._info(f"Compacting context ({before_tokens:,} tokens)...")
+            await self._session.compact()
+            return
+
+        if command_name == "fork":
+            if not self._session.context.messages:
+                self._error("Context is empty — send a message before forking.")
+                return
+            fork_name = argument_text or None
+            new_id = self._session.fork(name=fork_name)
+            label = f" ({fork_name})" if fork_name else ""
+            self._info(f"Forked into new session branch {new_id[:8]}{label}.")
+            return
+
+        if command_name == "export":
+            self._export_markdown()
+            return
+
+        if command_name == "save-primer":
+            if not self._session.config.caching.pr_enabled:
+                self._error("Project primer is disabled in config (caching.pr_enabled).")
+                return
+            saved_project = self._session.save_project_primer()
+            if saved_project:
+                self._info(f"Project primer saved: {saved_project}")
+            else:
+                self._error("Failed to save project primer.")
+            return
+
+        if command_name == "load-primer":
+            if not self._session.config.caching.pr_enabled:
+                self._error("Project primer is disabled in config (caching.pr_enabled).")
+                return
+            primer_info = self._session.load_project_primer()
+            if primer_info:
+                injection_result = self._session.inject_primer_files()
+                self._info(
+                    f"Loaded primer {primer_info['project_name']} "
+                    f"({injection_result.get('injected', 0)}/{primer_info['file_count']} files injected)"
+                )
+            else:
+                self._info("No project primer found for this directory.")
+            return
+
+        if command_name == "track":
+            if not argument_text:
+                self._info("Usage: /track <file_path>")
+                return
+            if not self._session.config.caching.pr_enabled:
+                self._error("Primer feature is disabled in config.")
+                return
+            if self._session.track_file(argument_text):
+                self._info(f"Now tracking: {argument_text}")
+            else:
+                self._error(f"Failed to track: {argument_text}")
+            return
+
+        if command_name == "untrack":
+            if not argument_text:
+                self._info("Usage: /untrack <file_path>")
+                return
+            if not self._session.config.caching.pr_enabled:
+                self._error("Primer feature is disabled in config.")
+                return
+            if self._session.untrack_file(argument_text):
+                self._info(f"Stopped tracking: {argument_text}")
+            else:
+                self._error(f"Failed to untrack: {argument_text}")
+            return
+
+        if command_name == "set":
+            if not argument_text:
+                self._info("Usage: /set <replacement_text>")
+                return
+            if self._session.context.replace_last_assistant(argument_text):
+                self._info("Last assistant response overridden.")
+            else:
+                self._error("No assistant message to override.")
+            return
+
+        if command_name == "model":
+            await self._handle_model_command(argument_text)
+            return
+
+        if command_name == "sessions":
+            await self._handle_sessions_command()
+            return
+
+        if command_name == "memories":
+            await self._handle_memories_command(argument_text)
+            return
+
+        # Skill activation / deactivation
+        skill_mgr = getattr(self._session, "_skill_manager", None)
+        if skill_mgr is not None:
+            if command_name in ("normal", "stop"):
+                skill_mgr.active_skills.clear()
+                self._session.context.append_user("[System: Skills deactivated. Returning to normal mode.]")
+                self._info("Skills deactivated.")
+                return
+            canonical = skill_mgr._resolve_name(command_name)
+            if canonical in skill_mgr._all_skills:
+                skill_obj = skill_mgr._all_skills[canonical]
+                skill_args = argument_text.split() if argument_text else []
+                skill_mgr.activate(command_name, args=skill_args)
+                instructions = skill_mgr.get_instructions()
+                intensity_note = f" (intensity: {' '.join(skill_args)})" if skill_args else ""
+                self._session.context.append_user(
+                    f"[System: Skill '{canonical}' activated{intensity_note}]\n{instructions}"
+                )
+                self._info(f"Skill activated: /{skill_obj.name} — {skill_obj.description.splitlines()[0]}")
+                return
+
+        self._error(f"Unknown command: /{command_name} (try /help)")
+
+    def _print_help(self) -> None:
+        help_lines = [
+            f"{BOLD}Commands:{RESET}",
+            "  /help                  Show this help message",
+            "  /status                Show active model, context usage, tokens, cache, and cost",
+            "  /model [id_or_filter]  Switch to exact model ID or list matching text models",
+            "  /sessions              List recent saved sessions",
+            "  /memories [query]      List recent memories or search by query",
+            "  /clear                 Clear chat and reset context (re-injects primer)",
+            "  /fresh                 Clear chat without primer",
+            "  /compact               Compact older conversation history",
+            "  /fork [name]           Fork current context into a new session branch",
+            "  /export                Export conversation to a Markdown file",
+            "  /save-primer           Save project primer for future sessions",
+            "  /load-primer           Load project primer into context",
+            "  /track <file>          Add a file to the project primer",
+            "  /untrack <file>        Remove a file from the project primer",
+            "  /set <text>            Override the last assistant response",
+            "  /debug                 Toggle debug log lines",
+            "  /quit                  Save session and exit (or Ctrl+D)",
+            f'{DIM}Tips: @path/to/file attaches file content; trailing \\ or """ starts multi-line input; '
+            f"Ctrl+C interrupts streaming.{RESET}",
+        ]
+        self._ensure_newline()
+        self._writeln("\n".join(help_lines))
+
+    def _print_status(self) -> None:
+        stats = self._session.stats
+        ctx = self._session.context
+        cache_pct = (stats.cached_tokens / stats.prompt_tokens * 100.0) if stats.prompt_tokens > 0 else 0.0
+        lines = [
+            f"{BOLD}Session:{RESET} {self._session.session_id[:8]}  "
+            f"{BOLD}Model:{RESET} {self._session.config.llm.model}",
+            f"{BOLD}Context:{RESET} {ctx.token_count:,} / {self._session.config.llm.context_limit:,} "
+            f"({ctx.token_pct * 100.0:.1f}%) · {ctx.get_turn_count()} turns",
+            f"{BOLD}Tokens:{RESET}  {stats.prompt_tokens:,} in / {stats.completion_tokens:,} out · "
+            f"cache {stats.cached_tokens:,} ({cache_pct:.1f}%) · "
+            f"{stats.tokens_per_sec:.1f} tok/s · ${stats.total_cost_usd:.4f}",
+        ]
+        self._ensure_newline()
+        self._writeln("\n".join(lines))
+
+    async def _handle_model_command(self, argument_text: str) -> None:
+        if not self._session.models:
+            await self._safe_fetch_models()
+
+        text_models = [model_item for model_item in self._session.models if model_item.is_text_generation]
+        if not argument_text:
+            self._writeln(f"{BOLD}Active model:{RESET} {CYAN}{self._session.config.llm.model}{RESET}")
+            for model_item in text_models[:20]:
+                marker = "*" if model_item.id == self._session.config.llm.model else " "
+                ctx_label = f"{model_item.context_window // 1024}k" if model_item.context_window > 0 else "?"
+                self._writeln(f"  {marker} {model_item.id} {DIM}({ctx_label} ctx){RESET}")
+            if len(text_models) > 20:
+                self._writeln(f"  {DIM}... {len(text_models) - 20} more (use /model <filter>){RESET}")
+            return
+
+        exact_match = next((model_item for model_item in text_models if model_item.id == argument_text), None)
+        if exact_match is not None or "/" in argument_text or not text_models:
+            self._session.switch_model(argument_text)
+            return
+
+        lower_filter = argument_text.lower()
+        matches = [model_item for model_item in text_models if lower_filter in model_item.id.lower()]
+        if len(matches) == 1:
+            self._session.switch_model(matches[0].id)
+            return
+        if not matches:
+            self._session.switch_model(argument_text)
+            return
+
+        self._writeln(f"{BOLD}Matching models ({len(matches)}):{RESET}")
+        for model_item in matches[:25]:
+            self._writeln(f"  - {model_item.id}")
+
+    async def _handle_sessions_command(self) -> None:
+        sessions_dir = Path.home() / ".config" / "dendrophis" / "sessions"
+        if not sessions_dir.exists():
+            self._info("No saved sessions directory found.")
+            return
+        recent_sessions = await asyncio.to_thread(_scan_session_files, sessions_dir)
+        if not recent_sessions:
+            self._info("No saved sessions found.")
+            return
+        self._writeln(f"{BOLD}Recent sessions:{RESET}")
+        for session_entry in recent_sessions[:12]:
+            short_id = session_entry["session_id"][:8]
+            msg_count = session_entry["message_count"]
+            preview_str = (session_entry["preview"] or "(empty)")[:55]
+            self._writeln(f"  {CYAN}{short_id}{RESET}  {msg_count:>3} msgs  {DIM}{preview_str}{RESET}")
+
+    async def _handle_memories_command(self, query_text: str) -> None:
+        memory_store = self._session.memory_store
+        if not memory_store:
+            self._error("Memory store is not available.")
+            return
+        if not query_text:
+            entries = await asyncio.to_thread(memory_store.list_memories, 10)
+            if not entries:
+                self._info("No memories stored yet.")
+                return
+            self._writeln(f"{BOLD}Recent memories ({len(entries)}):{RESET}")
+            for memory_entry in entries:
+                snippet = " ".join(memory_entry.content.split())[:80]
+                tags_str = f" [{', '.join(memory_entry.tags)}]" if memory_entry.tags else ""
+                self._writeln(f"  {CYAN}{memory_entry.id[:8]}{RESET}{DIM}{tags_str}{RESET} {snippet}")
+            return
+
+        searcher = MemorySearcher(memory_store)
+        results = await asyncio.to_thread(searcher.search, query_text, 10)
+        if not results:
+            self._info(f"No memories matching '{query_text}'.")
+            return
+        self._writeln(f"{BOLD}Memory matches ({len(results)}):{RESET}")
+        for match_result in results:
+            snippet = " ".join(match_result.memory.content.split())[:80]
+            self._writeln(
+                f"  {CYAN}{match_result.memory.id[:8]}{RESET} {YELLOW}({match_result.score:.2f}){RESET} {snippet}"
+            )
+
+    def _export_markdown(self) -> None:
+        short_id = self._session.session_id[:8]
+        timestamp_str = datetime.now().strftime("%Y-%m-%d.%H%M%S")
+        export_path = Path(f"session-{short_id}.{timestamp_str}.md")
+        markdown_parts = [
+            f"# Dendrophis Session Export - {short_id}\n",
+            f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+            f"**Model:** {self._session.config.llm.model}\n",
+            "---\n",
+        ]
+        for message in self._session.context.messages:
+            role_title = message.get("role", "unknown").capitalize()
+            content_value = message.get("content", "")
+            if isinstance(content_value, list):
+                content_value = "\n".join(
+                    part.get("text", "") for part in content_value if isinstance(part, dict) and part.get("text")
+                )
+            markdown_parts.append(f"### {role_title}\n")
+            if content_value:
+                markdown_parts.append(f"{content_value}\n")
+            for tool_call in message.get("tool_calls", []):
+                function_dict = tool_call.get("function", {})
+                markdown_parts.append(f"> **Tool Call:** `{function_dict.get('name')}`\n")
+                markdown_parts.append(f"> ```json\n> {function_dict.get('arguments')}\n> ```\n")
+            markdown_parts.append("\n")
+
+        try:
+            export_path.write_text("\n".join(markdown_parts), encoding="utf-8")
+            self._info(f"Session exported to {export_path}")
+        except OSError as write_error:
+            self._error(f"Export failed: {write_error}")
+
+    # ── EventBus listeners (streaming, tools, stats, approvals) ──────────────
+
+    def _close_active_stream_block(self) -> None:
+        if self._stream_mode in ("reasoning", "text"):
+            self._write(RESET)
+            self._ensure_newline()
+            self._stream_mode = "idle"
+
+    def _emit_reasoning_chunk(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self._stream_mode == "idle" and not chunk.strip():
+            return
+        if self._stream_mode != "reasoning":
+            self._close_active_stream_block()
+            self._write(f"{DIM}{ITALIC}💭 ")
+            self._stream_mode = "reasoning"
+        self._write(f"{DIM}{ITALIC}{chunk}{RESET}")
+
+    def _emit_text_chunk(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self._stream_mode == "reasoning":
+            self._close_active_stream_block()
+        if self._stream_mode != "text":
+            self._stream_mode = "text"
+        self._write(chunk)
+
+    @listen
+    def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
+        self._streaming = True
+        self._stream_mode = "idle"
+        self._tag_filter.reset()
+        self._ensure_newline()
+
+    @listen
+    def _on_reasoning_delta(self, event: ReasoningDeltaEvent) -> None:
+        self._emit_reasoning_chunk(event.delta)
+
+    @listen
+    def _on_text_delta(self, event: TextDeltaEvent) -> None:
+        for chunk_kind, chunk_text in self._tag_filter.feed(event.delta):
+            if chunk_kind == "reasoning":
+                self._emit_reasoning_chunk(chunk_text)
+            else:
+                self._emit_text_chunk(chunk_text)
+
+    @listen
+    def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
+        for chunk_kind, chunk_text in self._tag_filter.flush():
+            if chunk_kind == "reasoning":
+                self._emit_reasoning_chunk(chunk_text)
+            else:
+                self._emit_text_chunk(chunk_text)
+        self._close_active_stream_block()
+        self._streaming = False
+
+        stats = self._session.stats
+        if stats.prompt_tokens > 0 or stats.completion_tokens > 0:
+            ctx_pct = self._session.context.token_pct * 100.0
+            tps_part = f" · {stats.tokens_per_sec:.1f} tok/s" if stats.tokens_per_sec > 0 else ""
+            cost_part = f" · ${stats.total_cost_usd:.4f}" if stats.total_cost_usd > 0 else ""
+            self._writeln(
+                f"{DIM}[{stats.prompt_tokens:,} in / {stats.completion_tokens:,} out"
+                f"{tps_part} · ctx {ctx_pct:.1f}%{cost_part}]{RESET}"
+            )
+
+    @listen
+    def _on_tool_execution_started(self, event: ToolExecutionStartedEvent) -> None:
+        self._close_active_stream_block()
+        arg_summary = format_ansi_tool_summary(event.tool_name, event.arguments)
+        summary_part = f" {CYAN}{arg_summary}{RESET}" if arg_summary else ""
+        desc_part = f" {DIM}— {event.description}{RESET}" if event.description else ""
+        self._writeln(f"  {DIM}⚙ {event.tool_name}{RESET}{summary_part}{desc_part}")
+
+    @listen
+    def _on_tool_result(self, event: ToolResultEvent) -> None:
+        self._close_active_stream_block()
+        is_failure = event.consecutive_failures > 0
+        bash_exit: int | None = None
+        bash_stderr = ""
+        if event.name == "bash" and event.content:
+            with contextlib.suppress(Exception):
+                parsed_bash = json.loads(event.content)
+                if isinstance(parsed_bash, dict):
+                    bash_exit = parsed_bash.get("returncode", 0)
+                    if bash_exit != 0:
+                        is_failure = True
+                    bash_stderr = str(parsed_bash.get("stderr", "")).strip()
+
+        icon = f"{RED}✗{RESET}" if is_failure else f"{GREEN}✓{RESET}"
+        arg_summary = format_ansi_tool_summary(event.name, event.arguments)
+        summary_part = f" {DIM}{arg_summary}{RESET}" if arg_summary else ""
+        exit_part = (
+            f" {RED}(exit {bash_exit}){RESET}"
+            if bash_exit not in (None, 0)
+            else (f" {DIM}(exit 0){RESET}" if bash_exit == 0 else "")
+        )
+        self._writeln(f"  {icon} {event.name}{summary_part}{exit_part}")
+
+        if is_failure:
+            detail_text = bash_stderr or event.content
+            if detail_text:
+                preview_lines = detail_text.strip().splitlines()[:6]
+                for detail_line in preview_lines:
+                    self._writeln(f"    {RED}{detail_line[:120]}{RESET}")
+
+    @listen
+    def _on_subagent_started(self, event: SubagentTaskStartedEvent) -> None:
+        self._close_active_stream_block()
+        task_desc = ""
+        if isinstance(event.payload, dict):
+            task_desc = str(
+                event.payload.get("task") or event.payload.get("question") or event.payload.get("prompt") or ""
+            )[:72]
+        suffix = f": {task_desc}" if task_desc else ""
+        self._writeln(f"  {MAGENTA}🤖 subagent:{event.agent_name}{RESET}{DIM}{suffix}{RESET}")
+
+    @listen
+    def _on_subagent_finished(self, event: SubagentTaskFinishedEvent) -> None:
+        self._close_active_stream_block()
+        icon = f"{GREEN}✓{RESET}" if event.success else f"{RED}✗{RESET}"
+        self._writeln(f"  {icon} {MAGENTA}subagent:{event.agent_name}{RESET}")
+
+    @listen
+    def _on_compaction_started(self, event: CompactionStartedEvent) -> None:
+        self._close_active_stream_block()
+        self._info(f"Compacting context ({event.original_token_count:,} tokens)...")
+
+    @listen
+    def _on_compaction_completed(self, event: CompactionCompletedEvent) -> None:
+        self._info(
+            f"Context compacted: {event.previous_token_count:,} → {event.new_token_count:,} "
+            f"(-{event.tokens_reclaimed:,} reclaimed)"
+        )
+
+    @listen
+    def _on_compaction_failed(self, event: CompactionFailedEvent) -> None:
+        self._info(f"Compaction skipped: {event.reason}")
+
+    @listen
+    def _on_memory_association(self, event: MemoryAssociationEvent) -> None:
+        self._close_active_stream_block()
+        formatted = MemoryAssociationGenerator.format_association(event)
+        self._writeln(f"  {DIM}{ITALIC}💡 {formatted}{RESET}")
+
+    @listen
+    def _on_model_switched(self, event: ModelSwitchedEvent) -> None:
+        self._info(f"Active model: {event.model_id} ({event.context_window:,} ctx)")
+
+    @listen
+    def _on_retry(self, event: RetryEvent) -> None:
+        self._close_active_stream_block()
+        self._writeln(f"{YELLOW}🔄 {event.message} (retrying in {event.delay:.1f}s){RESET}")
+
+    @listen
+    def _on_error(self, event: ErrorEvent) -> None:
+        self._close_active_stream_block()
+        self._error(event.message)
+
+    @listen
+    def _on_auth_failed(self, event: AuthFailedEvent) -> None:
+        self._close_active_stream_block()
+        self._error(f"Authentication failed for {event.url}")
+        self._spawn_task(self._prompt_api_key())
+
+    # ── Interactive approval handlers (serialized on _approval_lock) ─────────
+
+    async def _ask_yes_no(self, prompt_label: str) -> bool:
+        try:
+            answer = (await self._reader.read_line(prompt_label)).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            self._ensure_newline()
+            return False
+        return answer in ("y", "yes")
+
+    @listen
+    async def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            reason = event.reason or explain_confirmation(self._session.config, event.tool_name, event.arguments)
+            self._writeln(f"\n{YELLOW}{BOLD}Tool Approval Required:{RESET} {CYAN}{event.tool_name}{RESET}")
+            if reason:
+                self._writeln(f"{DIM}Why: {reason}{RESET}")
+
+            lexer_name = "json"
+            preview_body = event.arguments
+            with contextlib.suppress(Exception):
+                loaded = json.loads(event.arguments)
+                if event.tool_name == "bash" and isinstance(loaded, dict) and loaded.get("command"):
+                    preview_body = str(loaded["command"])
+                    lexer_name = "bash"
+                else:
+                    preview_body = json.dumps(loaded, indent=2)
+
+            render_syntax_block(preview_body[:4000], lexer_name, self._out)
+            approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
+            self._event_bus.publish(ToolConfirmationResponseEvent(request_id=event.request_id, approved=approved))
+
+    @listen
+    async def _on_edit_proposal(self, event: EditProposalEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._writeln(f"\n{YELLOW}{BOLD}Edit Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
+            render_syntax_block(event.diff, "diff", self._out)
+            approved = await self._ask_yes_no(f"Apply edit to {event.file_path}? [y/N]: ")
+            self._event_bus.publish(EditApprovalEvent(request_id=event.request_id, approved=approved))
+
+    @listen
+    async def _on_write_proposal(self, event: WriteProposalEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._writeln(f"\n{YELLOW}{BOLD}Write Proposal (new file):{RESET} {CYAN}{event.file_path}{RESET}")
+            render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
+            approved = await self._ask_yes_no(f"Write {event.file_path}? [y/N]: ")
+            self._event_bus.publish(WriteApprovalEvent(request_id=event.request_id, approved=approved))
+
+    @listen
+    async def _on_append_proposal(self, event: AppendProposalEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._writeln(f"\n{YELLOW}{BOLD}Append Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
+            render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
+            approved = await self._ask_yes_no(f"Append to {event.file_path}? [y/N]: ")
+            self._event_bus.publish(AppendApprovalEvent(request_id=event.request_id, approved=approved))
+
+    @listen
+    async def _on_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._writeln(f"\n{YELLOW}{BOLD}Python Execution Proposal:{RESET}")
+            render_syntax_block(event.code, "python", self._out, line_numbers=True)
+            approved = await self._ask_yes_no("Execute Python snippet? [y/N]: ")
+            self._event_bus.publish(PythonExecApprovalEvent(request_id=event.request_id, approved=approved))
+
+    @listen
+    async def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
+            for option_index, option_text in enumerate(event.options, start=1):
+                self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
+            self._writeln(f"  {DIM}0. Cancel{RESET}")
+
+            selected_option: str | None = None
+            try:
+                raw_choice = (await self._reader.read_line(f"Select [1-{len(event.options)}, 0=cancel]: ")).strip()
+                if raw_choice and raw_choice != "0":
+                    choice_number = int(raw_choice)
+                    if 1 <= choice_number <= len(event.options):
+                        selected_option = event.options[choice_number - 1]
+            except (ValueError, EOFError, KeyboardInterrupt):
+                selected_option = None
+
+            self._event_bus.publish(
+                MultipleChoiceResponseEvent(request_id=event.request_id, selected_option=selected_option)
+            )

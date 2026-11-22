@@ -251,8 +251,9 @@ class UIColors(ConfigModel):
 
 @dataclass
 class UIConfig(ConfigModel):
-    """Configuration for the Textual TUI."""
+    """Configuration for the terminal interface."""
 
+    mode: Literal["tui", "ansi"] = "tui"
     theme: str = "monokai"
     colors: UIColors = field(default_factory=UIColors)
     sidebar: SidebarConfig = field(default_factory=SidebarConfig)
