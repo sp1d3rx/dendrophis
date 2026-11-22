@@ -8,34 +8,11 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from dendrophis.ui.screens.main_autocomplete import _find_matching_files
+from dendrophis.ui.common import find_matching_files
 from dendrophis.utils import ensure_secure_dir, ensure_secure_file
 
 _AT_FILE_PATTERN = re.compile(r"@(\S+)")
 _HISTORY_LIMIT = 1000
-
-SLASH_COMMANDS: tuple[str, ...] = (
-    "/help",
-    "/hello",
-    "/status",
-    "/thoughts",
-    "/model",
-    "/sessions",
-    "/memories",
-    "/clear",
-    "/fresh",
-    "/compact",
-    "/fork",
-    "/export",
-    "/save-primer",
-    "/load-primer",
-    "/track",
-    "/untrack",
-    "/set",
-    "/normal",
-    "/quit",
-    "/exit",
-)
 
 
 def resolve_at_file_references(raw_text: str) -> list[Path]:
@@ -53,10 +30,12 @@ class AnsiInputReader:
 
     def __init__(
         self,
+        commands_provider: Callable[[], list[str]] | None = None,
         skill_names_provider: Callable[[], list[str]] | None = None,
         input_fn: Callable[[str], str] | None = None,
         history_path: Path | None = None,
     ) -> None:
+        self._commands_provider = commands_provider
         self._skill_names_provider = skill_names_provider
         self._input_fn = input_fn or input
         self._history_path = history_path or (Path.home() / ".config" / "dendrophis" / "ansi_history")
@@ -99,7 +78,7 @@ class AnsiInputReader:
             line_buffer = self._readline_module.get_line_buffer() if self._readline_module else text
             stripped_buffer = line_buffer.lstrip()
             if text.startswith("/") or (stripped_buffer.startswith("/") and " " not in stripped_buffer):
-                all_commands = list(SLASH_COMMANDS)
+                all_commands = list(self._commands_provider()) if self._commands_provider is not None else []
                 if self._skill_names_provider is not None:
                     for skill_name in self._skill_names_provider():
                         slash_skill = f"/{skill_name}"
@@ -110,7 +89,7 @@ class AnsiInputReader:
                 ]
             elif text.startswith("@"):
                 file_prefix = text[1:]
-                matched_files = _find_matching_files(file_prefix, limit=20)
+                matched_files = find_matching_files(file_prefix, limit=20)
                 self._completion_matches = [f"@{matched_path} " for matched_path in matched_files]
             else:
                 self._completion_matches = []

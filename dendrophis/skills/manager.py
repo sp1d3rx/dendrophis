@@ -152,5 +152,14 @@ class SkillManager:
         """Return names of all discovered skills."""
         return sorted(self._all_skills.keys())
 
+    def get_skill(self, name: str) -> Skill | None:
+        """Resolve ``name`` (or an alias) to its loaded ``Skill``, or ``None``."""
+        canonical = self._resolve_name(name)
+        return self._all_skills.get(canonical)
+
+    def clear_active(self) -> None:
+        """Deactivate all currently active skills."""
+        self.active_skills.clear()
+
     def is_active(self, name: str) -> bool:
         return self._resolve_name(name) in self.active_skills

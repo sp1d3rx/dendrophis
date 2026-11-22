@@ -9,6 +9,7 @@ Responsibilities:
 from __future__ import annotations
 
 import json
+import logging
 import lzma
 import uuid
 from collections.abc import Callable
@@ -23,6 +24,63 @@ if TYPE_CHECKING:
     from dendrophis.config.schema import DendrophisConfig
     from dendrophis.context.manager import ContextManager
     from dendrophis.session.session import SessionStats
+
+logger = logging.getLogger(__name__)
+
+
+def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """Read and summarize up to ``limit`` recent saved session files."""
+    target_dir = sessions_directory or (Path.home() / ".config" / "dendrophis" / "sessions")
+    if not target_dir.exists():
+        return []
+
+    session_files = sorted(
+        target_dir.glob("session-*.json*"),
+        key=lambda session_file: session_file.stat().st_mtime,
+        reverse=True,
+    )
+    loaded_sessions: list[dict[str, Any]] = []
+
+    for session_file in session_files[:limit]:
+        try:
+            if session_file.suffix == ".xz":
+                with lzma.open(session_file, "rb") as file_handle:
+                    session_payload = json.loads(file_handle.read().decode("utf-8"))
+            else:
+                session_payload = json.loads(session_file.read_text(encoding="utf-8"))
+
+            session_id = session_payload.get("session_id", "unknown")
+            fork_name = session_payload.get("fork_name")
+            timestamp = session_payload.get("timestamp", "")
+            model_name = session_payload.get("model", "unknown")
+            messages = session_payload.get("messages", [])
+
+            first_user_prompt = ""
+            for message in messages:
+                if message.get("role") == "user":
+                    content = message.get("content", "")
+                    if isinstance(content, list):
+                        content = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+                    first_user_prompt = str(content).strip().replace("\n", " ")
+                    break
+
+            message_count = sum(1 for message in messages if message.get("role") != "system")
+            loaded_sessions.append(
+                {
+                    "path": str(session_file),
+                    "session_id": session_id,
+                    "fork_name": fork_name,
+                    "timestamp": timestamp,
+                    "model": model_name,
+                    "message_count": message_count,
+                    "preview": first_user_prompt,
+                }
+            )
+        except (OSError, lzma.LZMAError, UnicodeDecodeError, json.JSONDecodeError, TypeError, AttributeError) as err:
+            logger.debug("Skipping unreadable session file %s: %s", session_file, err)
+            continue
+
+    return loaded_sessions
 
 
 def _sanitize_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
