@@ -284,6 +284,11 @@ class AnsiMarkdownStreamer:
         self._line_prefix_resolved = False
         self._consecutive_blank_lines = 0
 
+    @property
+    def has_pending_line(self) -> bool:
+        """Return True if an incomplete prose/code line is currently buffered."""
+        return bool(self._line_buf)
+
     def feed(self, chunk: str) -> str:
         """Consume a streaming text chunk and return ANSI-formatted text ready to write."""
         if not chunk:
