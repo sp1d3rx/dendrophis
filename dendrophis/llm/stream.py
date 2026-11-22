@@ -260,6 +260,9 @@ def _flush_parsing_buffers(
             events.append(TextDeltaEvent(delta=parsing_state["pending"]))
         parsing_state["pending"] = ""
 
+    parsing_state.pop("inline_code", None)
+    parsing_state.pop("expected_close", None)
+
     if updated_calls:
         events.extend(ToolCallDoneEvent(tool_call=tool_call) for tool_call in updated_calls.values())
         updated_calls = {}

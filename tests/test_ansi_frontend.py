@@ -113,6 +113,11 @@ def test_stream_tag_filter_preserves_backtick_tags_and_unclosed_prose_tags() -> 
     trunc_chunks.extend(truncated_call_filter.flush())
     assert "".join(piece_text for _, piece_text in trunc_chunks) == "Let me read it."
 
+    # 4. Lone trailing '<' is preserved while multi-char partial tag prefix '<thi' is stripped
+    lt_filter = _StreamTagFilter()
+    lt_chunks = lt_filter.feed("x <") + lt_filter.flush()
+    assert "".join(piece_text for _, piece_text in lt_chunks) == "x <"
+
 
 def test_slash_command_registry_drives_dispatch_help_and_completion(tmp_path: Path) -> None:
     loader = _make_config_loader(tmp_path)
@@ -154,6 +159,8 @@ async def test_tool_result_meta_matches_real_builtin_tool_schemas(
     exit_code, stderr_text = parse_bash_tool_result('{"stdout": "ok", "stderr": "warn", "returncode": 2}')
     assert exit_code == 2
     assert stderr_text == "warn"
+    assert parse_bash_tool_result('{"returncode": "1"}')[0] == 1
+    assert parse_bash_tool_result('{"returncode": true}')[0] == 0
 
 
 def test_format_ansi_tool_summary_and_result_meta() -> None:

@@ -58,14 +58,16 @@ _JSON_FENCE = re.compile(r"```(?:json)?\s*")
 # Tag tables
 # ---------------------------------------------------------------------------
 
-THINK_START_TAGS = (
-    "<think>",
-    "<thought>",
-    "<|channel>thought\n",
-    "<|channel>thought",
-    "<reflection>",
-    "<reasoning>",
+THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<|channel>thought\n", "<channel|>"),
+    ("<|channel>thought", "<channel|>"),
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<reflection>", "</reflection>"),
+    ("<reasoning>", "</reasoning>"),
 )
+
+THINK_START_TAGS = tuple(open_tag for open_tag, _ in THINK_TAG_PAIRS)
 
 THOUGHT_CLOSE_TAGS = (
     "</think>",
@@ -74,6 +76,8 @@ THOUGHT_CLOSE_TAGS = (
     "</reflection>",
     "</reasoning>",
 )
+
+_THINK_CLOSE_BY_OPEN: dict[str, tuple[str, ...]] = {open_tag: (close_tag,) for open_tag, close_tag in THINK_TAG_PAIRS}
 
 TOOL_START_TAGS = (
     "<tool_call>",
@@ -173,26 +177,77 @@ def _emit_tool_call_events(call_content: str) -> list[StreamEvent]:
 # ---------------------------------------------------------------------------
 
 
+def _find_first_backtick_run(text: str) -> tuple[int, int]:
+    """Return ``(index, run_length)`` of the earliest backtick sequence in ``text``, or ``(-1, 0)``."""
+    tick_index = text.find("`")
+    if tick_index == -1:
+        return -1, 0
+    end_index = tick_index
+    while end_index < len(text) and text[end_index] == "`":
+        end_index += 1
+    return tick_index, end_index - tick_index
+
+
+def _consume_inline_code(
+    remaining_content: str,
+    parsing_state: dict[str, Any],
+    events: list[StreamEvent],
+) -> str:
+    """Emit literal content inside a single-line `` `code` `` span until closing `` ` `` or newline."""
+    event_cls = ReasoningDeltaEvent if parsing_state["mode"] == "thinking" else TextDeltaEvent
+    close_tick = remaining_content.find("`")
+    newline_pos = remaining_content.find("\n")
+    candidates = [pos for pos in (close_tick, newline_pos) if pos != -1]
+    if candidates:
+        end_pos = min(candidates)
+        events.append(event_cls(delta=remaining_content[: end_pos + 1]))
+        parsing_state.pop("inline_code", None)
+        return remaining_content[end_pos + 1 :]
+    events.append(event_cls(delta=remaining_content))
+    return ""
+
+
 def _scan_text_mode(
     remaining_content: str,
     parsing_state: dict[str, Any],
     events: list[StreamEvent],
 ) -> str:
-    """Scan text mode for tag starts. Returns unconsumed content."""
-    mode_indices: list[tuple[int, str, int]] = []
+    """Scan text mode for tag starts (ignoring tags inside inline `` `code` ``). Returns unconsumed content."""
+    if parsing_state.get("inline_code"):
+        return _consume_inline_code(remaining_content, parsing_state, events)
+
+    mode_indices: list[tuple[int, str, int, str]] = []
     for think_tag in THINK_START_TAGS:
         think_index = remaining_content.find(think_tag)
         if think_index != -1:
-            mode_indices.append((think_index, "thinking", len(think_tag)))
+            mode_indices.append((think_index, "thinking", len(think_tag), think_tag))
 
     for tool_tag in TOOL_START_TAGS:
         tool_index = remaining_content.find(tool_tag)
         if tool_index != -1:
-            mode_indices.append((tool_index, "tool_calling", len(tool_tag)))
+            mode_indices.append((tool_index, "tool_calling", len(tool_tag), tool_tag))
+
+    earliest_tag_index = (
+        min(mode_indices, key=lambda mode_pair: (mode_pair[0], -mode_pair[2]))[0]
+        if mode_indices
+        else len(remaining_content)
+    )
+
+    tick_pos, tick_len = _find_first_backtick_run(remaining_content)
+    if 0 <= tick_pos < earliest_tag_index:
+        if tick_pos + tick_len == len(remaining_content) and tick_len < 3:
+            if tick_pos > 0:
+                events.append(TextDeltaEvent(delta=remaining_content[:tick_pos]))
+            parsing_state["pending"] = remaining_content[tick_pos:]
+            return ""
+        events.append(TextDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
+        if tick_len == 1:
+            parsing_state["inline_code"] = True
+        return remaining_content[tick_pos + tick_len :]
 
     if mode_indices:
         # Select earliest opening tag; break ties in favor of longer match (e.g. "<|channel>thought\n")
-        first_index, next_mode, tag_length = min(
+        first_index, next_mode, tag_length, matched_tag = min(
             mode_indices,
             key=lambda mode_pair: (mode_pair[0], -mode_pair[2]),
         )
@@ -201,6 +256,8 @@ def _scan_text_mode(
 
         if next_mode == "tool_calling":
             events.append(ToolCallStreamingEvent())
+        elif next_mode == "thinking":
+            parsing_state["expected_close"] = _THINK_CLOSE_BY_OPEN.get(matched_tag, THOUGHT_CLOSE_TAGS)
 
         parsing_state["mode"] = next_mode
         return remaining_content[first_index + tag_length :]
@@ -224,23 +281,45 @@ def _scan_thinking_mode(
     parsing_state: dict[str, Any],
     events: list[StreamEvent],
 ) -> str:
-    """Scan thinking mode for tag ends. Returns unconsumed content."""
+    """Scan thinking mode for matching close tag (ignoring inline `` `code` ``). Returns unconsumed content."""
+    if parsing_state.get("inline_code"):
+        return _consume_inline_code(remaining_content, parsing_state, events)
+
+    valid_close_tags: tuple[str, ...] = parsing_state.get("expected_close") or THOUGHT_CLOSE_TAGS
+
     found_end_indices: list[tuple[int, int]] = []
-    for close_tag in THOUGHT_CLOSE_TAGS:
+    for close_tag in valid_close_tags:
         tag_index = remaining_content.find(close_tag)
         if tag_index != -1:
             found_end_indices.append((tag_index, len(close_tag)))
+
+    earliest_close_index = (
+        min(found_end_indices, key=lambda tag_pair: tag_pair[0])[0] if found_end_indices else len(remaining_content)
+    )
+
+    tick_pos, tick_len = _find_first_backtick_run(remaining_content)
+    if 0 <= tick_pos < earliest_close_index:
+        if tick_pos + tick_len == len(remaining_content) and tick_len < 3:
+            if tick_pos > 0:
+                events.append(ReasoningDeltaEvent(delta=remaining_content[:tick_pos]))
+            parsing_state["pending"] = remaining_content[tick_pos:]
+            return ""
+        events.append(ReasoningDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
+        if tick_len == 1:
+            parsing_state["inline_code"] = True
+        return remaining_content[tick_pos + tick_len :]
 
     if found_end_indices:
         first_index, tag_length = min(found_end_indices, key=lambda tag_pair: tag_pair[0])
         if first_index > 0:
             events.append(ReasoningDeltaEvent(delta=remaining_content[:first_index]))
         parsing_state["mode"] = "text"
+        parsing_state.pop("expected_close", None)
         return remaining_content[first_index + tag_length :]
 
     for candidate_length in range(min(len(remaining_content), _MAX_THOUGHT_CLOSE_LEN - 1), 0, -1):
         candidate_suffix = remaining_content[-candidate_length:]
-        if any(close_tag.startswith(candidate_suffix) for close_tag in THOUGHT_CLOSE_TAGS):
+        if any(close_tag.startswith(candidate_suffix) for close_tag in valid_close_tags):
             prefix_index = len(remaining_content) - candidate_length
             if prefix_index > 0:
                 events.append(ReasoningDeltaEvent(delta=remaining_content[:prefix_index]))
