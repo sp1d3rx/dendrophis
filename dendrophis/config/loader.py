@@ -31,6 +31,11 @@ class ConfigLoadResult(NamedTuple):
         return getattr(self.loader, name)
 
 
+PROFILE_CONFIG_DIR = Path.home() / ".config" / "dendrophis" / "configs"
+"""User-profile directory for named config files (survives `uv tool` installs, which
+lack the repo's configs/ directory)."""
+
+
 def _config_search_paths() -> list[Path]:
     """Return candidate config file paths in priority order."""
     env_config_path = os.environ.get("DENDROPHIS_CONFIG")
@@ -41,6 +46,37 @@ def _config_search_paths() -> list[Path]:
         Path("configs/dendrophis.yaml"),
         Path.home() / ".config" / "dendrophis" / "config.yaml",
     ]
+
+
+def _expand_explicit_candidate(candidate: Path) -> list[Path]:
+    """Let bare names like 'omlx' resolve against local configs/ and the profile dir."""
+    if candidate.exists():
+        return [candidate]
+    name = candidate.name
+    if not name.endswith((".yaml", ".yml")):
+        name += ".yaml"
+    return [candidate, Path("configs") / name, PROFILE_CONFIG_DIR / name]
+
+
+def discover_config_files() -> list[Path]:
+    """List available config files: search-path defaults, local configs/, profile configs/."""
+    files: list[Path] = [
+        Path("dendrophis.yaml"),
+        Path.home() / ".config" / "dendrophis" / "config.yaml",
+    ]
+    for directory in (Path("configs"), PROFILE_CONFIG_DIR):
+        if directory.is_dir():
+            files.extend(sorted(directory.glob("*.yaml")))
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in files:
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(candidate)
+    return unique
 
 
 def _build_effective_dict(disk_raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -85,6 +121,11 @@ class ConfigLoader:
     def load(cls, config_path: str | None = None) -> ConfigLoadResult:
         is_explicit_config = config_path is not None or "DENDROPHIS_CONFIG" in os.environ
         candidate_paths = [Path(config_path)] if config_path else _config_search_paths()
+        if is_explicit_config:
+            expanded: list[Path] = []
+            for candidate in candidate_paths:
+                expanded.extend(_expand_explicit_candidate(candidate))
+            candidate_paths = expanded
 
         resolved_path: Path | None = None
         for candidate_path in candidate_paths:
