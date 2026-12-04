@@ -131,5 +131,16 @@ caching:
   # ──────────────────────────────────────────────────────────────────────
   pr_enabled: true  # Enable/disable primer saving/loading entirely
 
+memory:
+  # --- Memory Embedding Model (OpenAI-compatible embeddings API) ---
+  # Base URL of the embeddings endpoint (e.g. omlx serve, LM Studio, OpenAI)
+  base_url: "http://localhost:8000/v1"
+  # API key for the embeddings endpoint (empty = fall back to llm.api_key; local servers accept any dummy string)
+  api_key: ""
+  # Embedding model served at base_url
+  model: "Qwen3-Embedding-0.6B-8bit"
+  # Output vector dimension of the configured model (1024 for Qwen3-Embedding-0.6B)
+  dimension: 1024
+
 memory_db: "~/.config/dendrophis/memory.db"
 """

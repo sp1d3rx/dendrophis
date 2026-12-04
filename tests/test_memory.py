@@ -338,6 +338,24 @@ class TestMemoryEmbedders:
         embedder_failing = OpenAIEmbedder(FakeFailingClient(), model="text-embedding-3-small")
         assert embedder_failing.embed("test") is None
 
+    def test_openai_embedder_custom_model_dimension(self):
+        """Non-catalog models (e.g. local omlx/LM Studio servers) work with an explicit dimension."""
+        embedder = OpenAIEmbedder(model="Qwen3-Embedding-0.6B-8bit", dimension=1024)
+        assert embedder.dimension == 1024
+        assert embedder.name == "openai:Qwen3-Embedding-0.6B-8bit"
+
+        # Unknown model without dimension still rejected
+        with pytest.raises(ValueError, match="Unknown OpenAI embedding model"):
+            OpenAIEmbedder(model="some-unknown-model")
+
+        # Dimension conflicting with a known model rejected
+        with pytest.raises(ValueError, match="conflicts"):
+            OpenAIEmbedder(model="text-embedding-3-small", dimension=999)
+
+        # Non-positive dimension rejected
+        with pytest.raises(ValueError, match="positive"):
+            OpenAIEmbedder(model="some-unknown-model", dimension=0)
+
     def test_create_embedder_factory(self):
         """Verify create_embedder instantiates correct classes."""
         assert isinstance(create_embedder("none"), NullEmbedder)
@@ -349,6 +367,17 @@ class TestMemoryEmbedders:
                 return type("Doc", (), {"has_vector": False})()
 
         assert isinstance(create_embedder("spacy", nlp=FakeNLP()), SpacyEmbedder)
+
+        # OpenAI branch with custom model + dimension pass-through
+        custom_embedder = create_embedder(
+            "openai",
+            base_url="http://localhost:8000/v1",
+            api_key="dummy",
+            openai_model="Qwen3-Embedding-0.6B-8bit",
+            dimension=1024,
+        )
+        assert isinstance(custom_embedder, OpenAIEmbedder)
+        assert custom_embedder.dimension == 1024
 
 
 class TestMemoryViewerScreenIntegration:

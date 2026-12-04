@@ -60,9 +60,10 @@ class SessionFactory:
         # 2. Memory & Embedding
         embedder = create_embedder(
             "openai",
-            base_url=config.llm.base_url,
-            api_key=config.llm.api_key,
-            openai_model="text-embedding-3-small",
+            base_url=config.memory.base_url,
+            api_key=config.memory.api_key or config.llm.api_key,
+            openai_model=config.memory.model,
+            dimension=config.memory.dimension,
         )
         memory_store = MemoryStore(config.memory_db, embedder=embedder)
 
