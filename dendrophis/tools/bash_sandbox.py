@@ -373,6 +373,9 @@ class BashSandbox:
                 result.add(EnvironmentEffect(command=segment, variables=env_vars))
             if rest_tokens:
                 self._simulate_segment(shlex.join(rest_tokens), result)
+            else:
+                # Bare `env` prints the whole environment.
+                result.add(EnvironmentEffect(command=segment, variables={"*": ""}))
             return
 
         # export
@@ -452,6 +455,62 @@ class BashSandbox:
         elif cmd in ("cat", "less", "more", "head", "tail", "bat", "view"):
             targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
             result.add(FileReadEffect(command=raw, paths=targets))
+
+        elif cmd in ("pwd", "echo", "date", "uname", "df", "du", "whoami", "id", "uptime", "hostname", "arch"):
+            # Side-effect-free system introspection. Categorized as filesystem_read
+            # so an allowlist of read categories does not deny them.
+            result.add(FileReadEffect(command=raw, paths=[]))
+
+        elif cmd in ("ps", "top", "htop"):
+            result.add(FileReadEffect(command=raw, paths=[]))
+
+        elif cmd == "env":
+            # A bare `env` prints the whole environment — never silently empty.
+            result.add(EnvironmentEffect(command=raw, variables={"*": ""}))
+
+        elif cmd in (
+            "sort",
+            "uniq",
+            "cut",
+            "paste",
+            "md5",
+            "md5sum",
+            "shasum",
+            "sha1sum",
+            "column",
+            "jq",
+            "yq",
+        ):
+            # Read (or hash) their file arguments. Redirects to these tools'
+            # stdout are captured by the generic redirection scanner, so the
+            # plain invocation form cannot write; in-place output flags are
+            # modeled as writes.
+            flag_tokens = [token_item for token_item in tokens[1:] if token_item.startswith("-")]
+            targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
+            output_target = ""
+            if cmd in ("sort", "uniq") and "-o" in flag_tokens:
+                # -o FILE writes results to FILE instead of stdout.
+                output_target = targets[0] if targets else ""
+            elif cmd == "jq" and any(flag_item.startswith("-i") for flag_item in flag_tokens):
+                # jq -i edits files in place.
+                output_target = targets[-1] if targets else ""
+            if output_target:
+                result.add(FileWriteEffect(command=raw, path=output_target, truncate=True))
+            else:
+                result.add(FileReadEffect(command=raw, paths=targets))
+
+        elif cmd in ("tar", "unzip", "zipinfo", "7z"):
+            # Archive *listing* flags only (-t / -l). Extraction flags are not
+            # modeled, so tar -xzf / unzip pkg.zip stay UNKNOWN on purpose.
+            has_list_flag = any(
+                token_item.startswith("-") and ("t" in token_item[1:] or "l" in token_item[1:])
+                for token_item in tokens[1:]
+            )
+            if has_list_flag:
+                targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
+                result.add(FileReadEffect(command=raw, paths=targets))
+            else:
+                result.add(UnknownCommandEffect(command=raw))
 
         elif cmd in ("ls", "find", "stat", "file", "wc", "diff", "grep", "rg", "awk", "sed"):
             if cmd == "find":
