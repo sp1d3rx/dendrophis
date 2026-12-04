@@ -955,6 +955,8 @@ class LLMClient:
 
         if self._config.top_k is not None:
             payload["top_k"] = self._config.top_k
+        if self._config.top_p is not None:
+            payload["top_p"] = self._config.top_p
         if self._config.min_p is not None:
             payload["min_p"] = self._config.min_p
         if self._config.repetition_penalty is not None:

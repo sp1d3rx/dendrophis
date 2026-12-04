@@ -99,6 +99,8 @@ class LLMConfig(ConfigModel):
     temperature: float = 0.2
     # Filter to top K tokens (None = disabled)
     top_k: int | None = None
+    # Nucleus sampling threshold (None = disabled); 0.95 matches the Qwen model card
+    top_p: float | None = 0.95
     # Filter out tokens with probability < min_p * probability of top token
     min_p: float | None = None
     # Discourages repeating tokens (1.0 = neutral, >1.0 = penalize)
