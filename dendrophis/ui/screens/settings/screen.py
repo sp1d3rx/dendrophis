@@ -1,0 +1,754 @@
+"""SettingsScreen — full-screen structured config editor."""
+
+from __future__ import annotations
+
+import io
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from rich.markup import escape
+from ruamel.yaml import YAML
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Footer,
+    Header,
+    Input,
+    Label,
+    Select,
+    Switch,
+    TabbedContent,
+    TabPane,
+    TextArea,
+)
+
+from dendrophis.tools.bash_sandbox import CommandCategory
+from dendrophis.ui.screens.settings.schema import SETTINGS_SCHEMA, WidgetKind
+from dendrophis.ui.screens.settings.widgets import McpServerListEditor, Slider
+from dendrophis.ui.widgets.panels import PanelRegistry
+
+if TYPE_CHECKING:
+    from dendrophis.session.session import Session
+
+
+TOOL_PERM_OPTIONS = [("Allow", "allow"), ("Confirm", "confirm"), ("Deny", "deny")]
+CAT_PERM_OPTIONS = [("Auto-approve", "auto"), ("Require confirm", "confirm"), ("Deny", "deny")]
+
+
+class SettingsScreen(Screen):
+    """Full-screen config editor."""
+
+    BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
+        ("ctrl+s", "save", "Save"),
+        ("escape", "dismiss_modal", "Cancel"),
+    ]
+
+    DEFAULT_CSS = """
+    SettingsScreen {
+        width: 100%;
+        height: 100%;
+        background: $surface;
+    }
+    #settings-container {
+        width: 100%;
+        height: 1fr;
+        padding: 1 2;
+        align-horizontal: center;
+    }
+    TabbedContent {
+        max-width: 120;
+        width: 100%;
+        height: 1fr;
+    }
+
+    .settings-group {
+        border: solid $primary 20%;
+        background: $surface-darken-1;
+        padding: 1 2;
+        margin-bottom: 1;
+        height: auto;
+    }
+    .settings-group-title {
+        color: $accent;
+        text-style: bold;
+        margin-bottom: 1;
+        width: 100%;
+    }
+    .column-layout {
+        height: auto;
+        width: 100%;
+    }
+    .column-layout > Vertical {
+        width: 1fr;
+        height: auto;
+        padding-right: 4;
+    }
+    .column-layout > Vertical:last-child {
+        padding-right: 0;
+    }
+    .settings-row {
+        layout: vertical;
+        height: auto;
+        margin-bottom: 1;
+        width: 100%;
+    }
+    .settings-label {
+        color: $text;
+        text-style: bold;
+        padding: 0;
+        margin-bottom: 0;
+        width: 100%;
+    }
+    .settings-input {
+        width: 100%;
+        height: 3;
+    }
+    .switch-row {
+        height: auto;
+        margin-bottom: 1;
+        width: 100%;
+        align: left middle;
+    }
+    .switch-label {
+        width: 1fr;
+        color: $text;
+        text-style: bold;
+    }
+    Select {
+        width: 100%;
+        height: 3;
+    }
+    .panels-grid {
+        layout: grid;
+        grid-size: 3;
+        grid-gutter: 1 2;
+        height: auto;
+        margin: 1 0;
+    }
+    .perm-row {
+        height: auto;
+        margin-bottom: 1;
+        align: left middle;
+    }
+    .perm-label {
+        width: 1fr;
+        color: $text;
+        text-style: bold;
+    }
+    .perm-select {
+        width: 18;
+    }
+    .settings-section {
+        margin-top: 1;
+        margin-bottom: 1;
+        border-top: solid $primary 30%;
+        padding-top: 1;
+        width: 100%;
+        text-style: bold;
+    }
+    #settings-footer {
+        dock: bottom;
+        height: auto;
+        width: 100%;
+        align-horizontal: center;
+        background: $surface;
+    }
+    #error-label {
+        max-width: 120;
+        width: 100%;
+        color: $error;
+        text-style: bold;
+        text-align: center;
+    }
+    #actions {
+        max-width: 120;
+        margin-top: 1;
+        width: 100%;
+        height: auto;
+        align-horizontal: center;
+    }
+    #actions Button {
+        margin: 0 1;
+    }
+    #system_prompt {
+        height: 10;
+    }
+    VerticalScroll {
+        padding-bottom: 2;
+    }
+    """
+
+    def __init__(self, session: Session, initial_tab: str = "tab-llm") -> None:
+        super().__init__()
+        self._session = session
+        self._raw = session.config_loader._raw
+        self._cfg = session.config
+        self._last_valid_yaml = session.config_loader.raw_yaml
+        self._last_tab = initial_tab
+        self._initial_tab = initial_tab
+
+    def compose(self) -> ComposeResult:
+        # Determine maximum context window from model list or fallback to 128000
+        active_model = self._cfg.llm.model
+        max_context = max(self._cfg.llm.context_limit, 128000)
+        if hasattr(self._session, "models") and self._session.models:
+            for model_info in self._session.models:
+                if model_info.id == active_model:
+                    if model_info.context_window > 0:
+                        max_context = model_info.context_window
+                    break
+
+        yield Header()
+        with Vertical(id="settings-container"):
+            yield Label(f"Config: {self._session.config_loader.path}", classes="settings-section")
+
+            with TabbedContent(initial=self._initial_tab):
+                # LLM tab
+                with TabPane("LLM", id="tab-llm"), VerticalScroll():
+                    yield from self._compose_schema_groups("tab-llm", max_context)
+
+                # UI & Panels tab
+                with TabPane("UI & Panels", id="tab-ui"), VerticalScroll():
+                    yield from self._compose_schema_groups("tab-ui", max_context)
+
+                # Caching tab
+                with TabPane("Caching", id="tab-caching"), VerticalScroll():
+                    yield from self._compose_schema_groups("tab-caching", max_context)
+
+                # General & Tools tab
+                with TabPane("General & Tools", id="tab-general-tools"), VerticalScroll():
+                    with Vertical(classes="settings-group"):
+                        yield Label(
+                            f"System Prompt (Instructions to Agent \u2014 Loaded from "
+                            f"{self._session.config_loader.system_prompt_source})",
+                            classes="settings-group-title",
+                        )
+                        yield TextArea(
+                            self._cfg.system_prompt,
+                            id="system_prompt",
+                            language="markdown",
+                        )
+                    yield from self._compose_schema_groups("tab-general-tools", max_context)
+
+                # MCP Servers tab
+                with TabPane("MCP Servers", id="tab-mcp"), VerticalScroll():
+                    yield McpServerListEditor("MCP Servers Config", self._cfg.mcp_servers, id="editor-mcp-servers")
+
+                # Permissions tab
+                with TabPane("Permissions", id="tab-permissions"), VerticalScroll():
+                    yield from self._make_permissions_tab()
+                    yield from self._compose_schema_groups("tab-permissions", max_context)
+
+                # Advanced (YAML) tab
+                with TabPane("Advanced (YAML)", id="tab-yaml"):
+                    with Horizontal(classes="settings-row"):
+                        yield Button("Revert YAML", id="revert-yaml-btn", variant="warning")
+                        yield Label(
+                            " Edit raw YAML directly. Syntax must be valid to leave this tab.", classes="settings-label"
+                        )
+                    yield TextArea(
+                        self._last_valid_yaml,
+                        language="yaml",
+                        theme="vscode_dark",
+                        id="config-editor",
+                    )
+
+            with Vertical(id="settings-footer"):
+                yield Label("", id="error-label")
+                with Horizontal(id="actions"):
+                    yield Button("Save (Ctrl+S)", variant="primary", id="save-btn")
+                    yield Button("Cancel (Esc)", id="cancel-btn")
+
+        yield Footer()
+
+    def _get_tab_groups(self, tab_id: str):
+        """Get groups for a specific tab."""
+        for tab in SETTINGS_SCHEMA:
+            if tab.id == tab_id:
+                return tab.groups
+        return []
+
+    def _compose_schema_groups(self, tab_id: str, max_context: int):
+        """Yield schema-driven group widgets for a tab (single generic render path)."""
+        for group in self._get_tab_groups(tab_id):
+            with Vertical(classes="settings-group"):
+                yield Label(group.title, classes="settings-group-title")
+                if group.columns <= 1 or len(group.fields) <= 1:
+                    for field in group.fields:
+                        yield self._build_field_widget(field, max_context)
+                else:
+                    with Horizontal(classes="column-layout"):
+                        with Vertical():
+                            for field in group.fields[: len(group.fields) // 2]:
+                                yield self._build_field_widget(field, max_context)
+                        with Vertical():
+                            for field in group.fields[len(group.fields) // 2 :]:
+                                yield self._build_field_widget(field, max_context)
+
+    def _get_config_value(self, key_path: tuple[str, ...], default: Any = "") -> Any:
+        """Get a config value from nested key path, e.g. ("llm", "base_url")."""
+        obj = self._cfg
+        for key in key_path:
+            obj = obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+        return obj
+
+    def _build_field_widget(self, field, max_context: int):
+        """Build a widget for a single field."""
+        if field.widget == WidgetKind.INPUT:
+            return self._make_input(field)
+        if field.widget == WidgetKind.SELECT:
+            return self._make_select(field)
+        if field.widget == WidgetKind.SWITCH:
+            return self._make_switch(field)
+        if field.widget == WidgetKind.SLIDER:
+            return self._make_context_slider(field, max_context)
+        if field.widget == WidgetKind.TEXT_LIST:
+            return self._make_input(field)
+        if field.widget == WidgetKind.CHECKBOX_GRID:
+            return self._make_checkbox_grid(field)
+
+        # Fallback for unsupported widget types (should not happen)
+        return Label(f"Unsupported widget type: {field.widget}", classes="error-label")
+
+    def _make_input(self, field, password: bool = False):
+        value = self._get_config_value(field.key_path, default="")
+        if isinstance(value, (list, tuple)):
+            value = ", ".join(str(item) for item in value)
+        return Horizontal(
+            Label(field.label, classes="settings-label"),
+            Input(
+                value=str(value),
+                id=field.widget_id,
+                password=password,
+                classes="settings-input",
+            ),
+            classes="settings-row",
+        )
+
+    def _make_checkbox_grid(self, field):
+        """Build a grid of checkboxes, one per registered sidebar panel."""
+        checkboxes = [
+            Checkbox(
+                panel_id.capitalize(),
+                value=panel_id in self._cfg.ui.sidebar.panels,
+                id=f"panel_{panel_id}",
+            )
+            for panel_id in PanelRegistry.ids()
+        ]
+        return Horizontal(*checkboxes, classes="panels-grid")
+
+    def _make_select(self, field):
+        return Horizontal(
+            Label(field.label, classes="settings-label"),
+            Select(field.options, value=str(self._get_config_value(field.key_path, default="")), id=field.widget_id),
+            classes="settings-row",
+        )
+
+    def _make_switch(self, field):
+        return Horizontal(
+            Label(field.label, classes="switch-label"),
+            Switch(value=bool(self._get_config_value(field.key_path, default=False)), id=field.widget_id),
+            classes="switch-row",
+        )
+
+    def _make_context_slider(self, field, max_context: int):
+        slider = Slider(
+            value=self._get_config_value(field.key_path, default=4096),
+            min_value=4096,
+            max_value=max_context,
+            id=field.widget_id,
+        )
+        return Horizontal(
+            Label(field.label, classes="settings-label"),
+            slider,
+            classes="settings-row",
+        )
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if self._last_tab == "tab-yaml" and event.pane.id != "tab-yaml":
+            editor = self.query_one("#config-editor", TextArea)
+            yaml_parser = YAML()
+            try:
+                parsed = yaml_parser.load(editor.text)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Root element must be a dictionary")
+                self._raw = parsed
+                self._last_valid_yaml = editor.text
+                self.query_one("#error-label", Label).update("")
+            except Exception as yaml_syntax_error:
+                self.query_one("#error-label", Label).update(
+                    f"[red]YAML Syntax Error: {escape(str(yaml_syntax_error))}[/red]"
+                )
+                self.query_one(TabbedContent).active = "tab-yaml"
+                return
+        elif event.pane.id == "tab-yaml" and self._last_tab != "tab-yaml":
+            try:
+                synced_yaml = self._apply_form_to_raw(self._raw)
+                editor = self.query_one("#config-editor", TextArea)
+                editor.text = synced_yaml
+                self._last_valid_yaml = synced_yaml
+                self.query_one("#error-label", Label).update("")
+            except Exception as form_error:
+                self.query_one("#error-label", Label).update(f"[red]Form Error: {escape(str(form_error))}[/red]")
+                if self._last_tab:
+                    self.query_one(TabbedContent).active = self._last_tab
+                return
+
+        self._last_tab = event.pane.id
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "save-btn":
+            self.action_save()
+        elif event.button.id == "cancel-btn":
+            self.dismiss()
+        elif event.button.id == "revert-yaml-btn":
+            editor = self.query_one("#config-editor", TextArea)
+            editor.text = self._last_valid_yaml
+            self.query_one("#error-label", Label).update("[green]Reverted to last valid YAML.[/green]")
+        elif event.button.id == "recalibrate-btn":
+            model_id = self._get_val("llm_model").strip()
+            if not model_id:
+                self.query_one("#error-label", Label).update("[red]Please specify a model name to calibrate.[/red]")
+                return
+            base_url = self._get_val("llm_base_url").strip() or self._cfg.llm.base_url
+            api_key = self._get_val("llm_api_key").strip() or self._cfg.llm.api_key
+            self.query_one("#error-label", Label).update(f"[cyan]Calibrating {model_id} in background...[/cyan]")
+
+            async def _run_calibration():
+                from dendrophis.llm.calibration import calibrate_model
+
+                try:
+                    await calibrate_model(model_id=model_id, base_url=base_url, api_key=api_key, force=True)
+                    self.notify(f"Successfully calibrated {model_id}!", severity="success")
+                    self.query_one("#error-label", Label).update(f"[green]Successfully calibrated {model_id}![/green]")
+                except Exception as exc:
+                    self.notify(f"Calibration failed: {exc}", severity="error")
+                    self.query_one("#error-label", Label).update(f"[red]Calibration failed: {exc}[/red]")
+
+            self.run_worker(_run_calibration())
+
+    def _get_val(self, id_str: str, default: str = "") -> str:
+        try:
+            val = self.query_one(f"#{id_str}").value
+            return str(val) if val is not None else default
+        except Exception:
+            return default
+
+    def _get_bool(self, id_str: str) -> bool:
+        try:
+            return bool(self.query_one(f"#{id_str}").value)
+        except Exception:
+            return False
+
+    def _apply_form_to_raw(self, raw: dict[str, Any]) -> str:
+        """Validate form inputs, update ``raw`` dictionary in-place, and return serialized YAML."""
+
+        def set_nested(data_dict: dict[str, Any], keys: list[str], val: Any) -> None:
+            current_dict = data_dict
+            for key in keys[:-1]:
+                if key not in current_dict or not isinstance(current_dict[key], dict):
+                    current_dict[key] = {}
+                current_dict = current_dict[key]
+            current_dict[keys[-1]] = val
+
+        def get_nullable_str(id_str: str) -> str | None:
+            val_str = self._get_val(id_str).strip()
+            return val_str if val_str else None
+
+        def parse_required_int(id_str: str, default_str: str, label_name: str) -> int:
+            val_str = self._get_val(id_str, default_str).strip() or default_str
+            try:
+                return int(val_str)
+            except ValueError as parse_err:
+                raise ValueError(f"Invalid integer for {label_name}: {val_str!r}") from parse_err
+
+        def parse_required_float(id_str: str, default_str: str, label_name: str) -> float:
+            val_str = self._get_val(id_str, default_str).strip() or default_str
+            try:
+                return float(val_str)
+            except ValueError as parse_err:
+                raise ValueError(f"Invalid number for {label_name}: {val_str!r}") from parse_err
+
+        def parse_nullable_int(id_str: str, label_name: str) -> int | None:
+            val_str = self._get_val(id_str).strip()
+            if not val_str or val_str == "None":
+                return None
+            try:
+                return int(val_str)
+            except ValueError as parse_err:
+                raise ValueError(f"Invalid integer for {label_name}: {val_str!r}") from parse_err
+
+        def parse_nullable_float(id_str: str, label_name: str) -> float | None:
+            val_str = self._get_val(id_str).strip()
+            if not val_str or val_str == "None":
+                return None
+            try:
+                return float(val_str)
+            except ValueError as parse_err:
+                raise ValueError(f"Invalid number for {label_name}: {val_str!r}") from parse_err
+
+        # Validate all numeric inputs upfront before mutating raw
+        max_tokens = parse_required_int("llm_max_tokens", "4096", "Max Tokens")
+        temperature = parse_required_float("llm_temperature", "0.2", "Temperature")
+        context_limit = parse_required_int("llm_context_limit", "128000", "Context Limit")
+        timeout_seconds = parse_required_float("llm_timeout", "120.0", "Timeout")
+        top_k = parse_nullable_int("llm_top_k", "Top K")
+        min_p = parse_nullable_float("llm_min_p", "Min P")
+        repetition_penalty = parse_nullable_float("llm_repetition_penalty", "Repetition Penalty")
+        presence_penalty = parse_required_float("llm_presence_penalty", "0.0", "Presence Penalty")
+        frequency_penalty = parse_required_float("llm_frequency_penalty", "0.0", "Frequency Penalty")
+        compaction_threshold = parse_required_float("llm_compaction_threshold", "0.85", "Compaction Threshold")
+        visual_threshold_chars = parse_required_int("llm_visual_threshold_chars", "1000", "Visual Threshold")
+        scrollback_limit = parse_required_int("ui_scrollback_limit", "100", "Scrollback Limit")
+        sidebar_width = parse_required_int("ui_sidebar_width", "28", "Sidebar Width")
+        stable_turns = parse_required_int("caching_tier2_file_blocks_stable_turns", "3", "File Caching Stable Turns")
+        min_turns = parse_required_int(
+            "caching_tier2_project_understanding_min_turns", "5", "Project Context Min Turns"
+        )
+        max_consecutive_failures = parse_required_int("tools_max_consecutive_failures", "3", "Max Consecutive Failures")
+
+        set_nested(raw, ["llm", "base_url"], self._get_val("llm_base_url"))
+        set_nested(raw, ["llm", "api_key"], self._get_val("llm_api_key"))
+        set_nested(raw, ["llm", "model"], self._get_val("llm_model"))
+        set_nested(raw, ["llm", "max_tokens"], max_tokens)
+        set_nested(raw, ["llm", "temperature"], temperature)
+        set_nested(raw, ["llm", "context_limit"], context_limit)
+        set_nested(raw, ["llm", "timeout"], timeout_seconds)
+
+        reasoning = self._get_val("llm_reasoning_effort")
+        set_nested(raw, ["llm", "reasoning_effort"], None if reasoning == "None" else reasoning)
+
+        thinking_start_mode = self._get_val("llm_thinking_start_mode")
+        set_nested(
+            raw,
+            ["llm", "thinking_start_mode"],
+            None if thinking_start_mode == "None" else thinking_start_mode,
+        )
+
+        set_nested(raw, ["llm", "code_writer_model"], get_nullable_str("llm_code_writer_model"))
+        set_nested(raw, ["llm", "code_reviewer_model"], get_nullable_str("llm_code_reviewer_model"))
+        set_nested(raw, ["llm", "top_k"], top_k)
+        set_nested(raw, ["llm", "min_p"], min_p)
+        set_nested(raw, ["llm", "repetition_penalty"], repetition_penalty)
+        set_nested(raw, ["llm", "presence_penalty"], presence_penalty)
+        set_nested(raw, ["llm", "frequency_penalty"], frequency_penalty)
+        set_nested(raw, ["llm", "compaction_threshold"], compaction_threshold)
+
+        stop_val = self._get_val("llm_stop").strip()
+        stop_list = [item.strip() for item in stop_val.split(",") if item.strip()] if stop_val else None
+        set_nested(raw, ["llm", "stop"], stop_list)
+
+        set_nested(raw, ["llm", "prompt_cache_key"], get_nullable_str("llm_prompt_cache_key"))
+        set_nested(raw, ["llm", "tool_mode"], self._get_val("llm_tool_mode", "auto"))
+
+        set_nested(raw, ["llm", "visual_system_prompt"], self._get_val("llm_visual_system_prompt") == "True")
+        set_nested(raw, ["llm", "visual_compaction"], self._get_val("llm_visual_compaction") == "True")
+        set_nested(raw, ["llm", "visual_tool_results"], self._get_val("llm_visual_tool_results") == "True")
+        set_nested(raw, ["llm", "visual_user_prompts"], self._get_val("llm_visual_user_prompts") == "True")
+        set_nested(raw, ["llm", "visual_threshold_chars"], visual_threshold_chars)
+
+        responses_val = self._get_val("llm_use_responses_api")
+        if responses_val == "True":
+            set_nested(raw, ["llm", "use_responses_api"], True)
+        elif responses_val == "False":
+            set_nested(raw, ["llm", "use_responses_api"], False)
+        else:
+            set_nested(raw, ["llm", "use_responses_api"], None)
+
+        set_nested(raw, ["llm", "preserve_reasoning"], self._get_val("llm_preserve_reasoning", "always"))
+        set_nested(raw, ["llm", "continuation_nudge"], self._get_val("llm_continuation_nudge", "True") == "True")
+
+        # Save UI Config Settings
+        set_nested(raw, ["ui", "mode"], self._get_val("ui_mode", "tui"))
+        set_nested(raw, ["ui", "theme"], self._get_val("ui_theme"))
+        set_nested(raw, ["ui", "scrollback_limit"], scrollback_limit)
+        set_nested(raw, ["ui", "sidebar", "position"], self._get_val("ui_sidebar_position", "right"))
+        set_nested(raw, ["ui", "sidebar", "width"], sidebar_width)
+
+        # Read panel selections from widgets, but preserve existing config if widgets aren't available
+        try:
+            selected_panels = [
+                panel_id for panel_id in PanelRegistry.ids() if self.query_one(f"#panel_{panel_id}", Checkbox).value
+            ]
+            set_nested(raw, ["ui", "sidebar", "panels"], selected_panels)
+        except Exception:
+            # If we can't read the widgets, don't overwrite existing config
+            pass
+
+        # Save Colors
+        set_nested(raw, ["ui", "colors", "primary"], self._get_val("ui_colors_primary"))
+        set_nested(raw, ["ui", "colors", "secondary"], self._get_val("ui_colors_secondary"))
+        set_nested(raw, ["ui", "colors", "success"], self._get_val("ui_colors_success"))
+        set_nested(raw, ["ui", "colors", "warning"], self._get_val("ui_colors_warning"))
+        set_nested(raw, ["ui", "colors", "danger"], self._get_val("ui_colors_danger"))
+        set_nested(raw, ["ui", "colors", "surface"], self._get_val("ui_colors_surface"))
+        set_nested(raw, ["ui", "colors", "text"], self._get_val("ui_colors_text"))
+        set_nested(raw, ["ui", "colors", "neutral"], self._get_val("ui_colors_neutral"))
+
+        # Save Caching Settings
+        set_nested(raw, ["caching", "enabled"], self._get_bool("caching_enabled"))
+        set_nested(raw, ["caching", "tier1_system_prompt"], self._get_bool("caching_tier1_system_prompt"))
+        set_nested(raw, ["caching", "tier1_tool_definitions"], self._get_bool("caching_tier1_tool_definitions"))
+        set_nested(raw, ["caching", "tier2_file_blocks"], self._get_bool("caching_tier2_file_blocks"))
+        set_nested(raw, ["caching", "tier2_file_blocks_stable_turns"], stable_turns)
+        set_nested(
+            raw, ["caching", "tier2_project_understanding"], self._get_bool("caching_tier2_project_understanding")
+        )
+        set_nested(raw, ["caching", "tier2_project_understanding_min_turns"], min_turns)
+        set_nested(raw, ["caching", "tier3_on_compaction"], self._get_bool("caching_tier3_on_compaction"))
+        set_nested(raw, ["caching", "pr_enabled"], self._get_bool("caching_pr_enabled"))
+
+        # Save General & Tools Settings
+        set_nested(raw, ["memory_db"], self._get_val("memory_db"))
+        set_nested(raw, ["debug_log"], self._get_val("debug_log"))
+        set_nested(raw, ["tools", "max_consecutive_failures"], max_consecutive_failures)
+        set_nested(raw, ["tools", "parallel_tools"], self._get_bool("tools_parallel_tools"))
+
+        if self._session.config_loader.system_prompt_source != "system.md":
+            set_nested(raw, ["system_prompt"], self.query_one("#system_prompt", TextArea).text)
+
+        mcp_servers = self.query_one("#editor-mcp-servers", McpServerListEditor).get_servers_dict()
+        raw["mcp_servers"] = mcp_servers
+
+        # Save Permissions additional settings
+        self._save_permissions(raw)
+        allowed_tools_val = self._get_val("permissions_allowed_tools").strip()
+        allowed_tools_list = [item.strip() for item in allowed_tools_val.split(",") if item.strip()]
+        set_nested(raw, ["permissions", "allowed_tools"], allowed_tools_list)
+
+        allowed_cats_val = self._get_val("permissions_bash_allowed_categories").strip()
+        allowed_cats_list = [item.strip() for item in allowed_cats_val.split(",") if item.strip()]
+        set_nested(raw, ["permissions", "bash", "allowed_categories"], allowed_cats_list)
+
+        yaml_dumper = YAML()
+        yaml_dumper.preserve_quotes = True
+        buf = io.StringIO()
+        yaml_dumper.dump(raw, buf)
+        return buf.getvalue()
+
+    def _make_permissions_tab(self):
+        """Yield the dynamic permission selects (per-tool, per-bash-category).
+
+        These are generated from the runtime tool registry and CommandCategory enum,
+        so they cannot live in the static schema. The global limits inputs are
+        schema-driven (tab-permissions group).
+        """
+        perms = self._cfg.permissions
+        denied = set(perms.denied_tools)
+        confirm = set(perms.require_confirmation)
+
+        registry = self._session._tool_registry
+        tool_names = []
+        if registry:
+            for tool_name in registry.names():
+                tool_instance = registry.get(tool_name)
+                if tool_instance and tool_instance.permission_controlled:
+                    tool_names.append(tool_name)
+
+        bash = perms.bash
+        auto_cats = set(bash.auto_approve_categories)
+        denied_cats = set(bash.denied_categories)
+
+        with Horizontal(classes="column-layout"):
+            with Vertical():
+                yield Label("Tool Permissions", classes="settings-group-title")
+                for name in tool_names:
+                    if name in denied:
+                        val = "deny"
+                    elif name in confirm:
+                        val = "confirm"
+                    else:
+                        val = "allow"
+                    yield Horizontal(
+                        Label(name, classes="perm-label"),
+                        Select(TOOL_PERM_OPTIONS, value=val, id=f"perm_tool_{name}", classes="perm-select"),
+                        classes="perm-row",
+                    )
+
+            with Vertical():
+                yield Label("Bash Category Permissions", classes="settings-group-title")
+                for category in CommandCategory:
+                    if category.value in denied_cats:
+                        val = "deny"
+                    elif category.value in auto_cats:
+                        val = "auto"
+                    else:
+                        val = "confirm"
+                    label = category.value.replace("_", " ").title()
+                    yield Horizontal(
+                        Label(label, classes="perm-label"),
+                        Select(CAT_PERM_OPTIONS, value=val, id=f"perm_cat_{category.value}", classes="perm-select"),
+                        classes="perm-row",
+                    )
+
+    def action_save(self) -> None:
+        error_label = self.query_one("#error-label", Label)
+
+        active_tab = self.query_one(TabbedContent).active
+        if active_tab == "tab-yaml":
+            try:
+                editor = self.query_one("#config-editor", TextArea)
+                self._session.config_loader.save(editor.text)
+                self._session.reload_config()
+                self.dismiss()
+                return
+            except Exception as save_exception:
+                error_label.update(f"[red]YAML Error: {escape(str(save_exception))}[/red]")
+                return
+
+        try:
+            serialized_yaml = self._apply_form_to_raw(self._raw)
+            self._session.config_loader.save(serialized_yaml)
+            self._session.reload_config()
+            error_label.update("")
+            self.dismiss()
+        except Exception as save_exception:
+            error_label.update(f"[red]Error: {escape(str(save_exception))}[/red]")
+
+    def _save_permissions(self, raw: dict) -> None:
+        registry = self._session._tool_registry
+        tool_names = []
+        if registry:
+            for tool_name in registry.names():
+                tool_instance = registry.get(tool_name)
+                if tool_instance and tool_instance.permission_controlled:
+                    tool_names.append(tool_name)
+
+        denied_tools: list[str] = []
+        require_confirmation: list[str] = []
+        for name in tool_names:
+            try:
+                val = self.query_one(f"#perm_tool_{name}", Select).value
+            except Exception:
+                continue
+            if val == "deny":
+                denied_tools.append(str(name))
+            elif val == "confirm":
+                require_confirmation.append(str(name))
+
+        denied_cats: list[str] = []
+        auto_cats: list[str] = []
+        for category in CommandCategory:
+            try:
+                val = self.query_one(f"#perm_cat_{category.value}", Select).value
+            except Exception:
+                continue
+            if val == "deny":
+                denied_cats.append(category.value)
+            elif val == "auto":
+                auto_cats.append(category.value)
+
+        if "permissions" not in raw:
+            raw["permissions"] = {}
+        permissions_dict = raw["permissions"]
+        permissions_dict["denied_tools"] = denied_tools
+        permissions_dict["require_confirmation"] = require_confirmation
+        if "bash" not in permissions_dict:
+            permissions_dict["bash"] = {}
+        permissions_dict["bash"]["denied_categories"] = denied_cats
+        permissions_dict["bash"]["auto_approve_categories"] = auto_cats
+
+    def action_dismiss_modal(self) -> None:
+        self.dismiss()
