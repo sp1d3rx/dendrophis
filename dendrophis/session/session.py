@@ -482,6 +482,16 @@ class Session:
     def reload_config(self) -> None:
         """Re-read config from disk and reinitialise the LLM client."""
         self.config_loader.reload()
+        self._apply_loaded_config()
+
+    def switch_config(self, config_path: str | Path) -> None:
+        """Point the session at a different config file and reinitialise from it."""
+        result = ConfigLoader.load(str(config_path))
+        self.config_loader = result.loader
+        self._apply_loaded_config()
+
+    def _apply_loaded_config(self) -> None:
+        """Propagate the loader's current config to clients, context, and handlers."""
         self.config = self.config_loader.config
         # Build the replacement first: if construction fails, the current
         # client stays active and nothing is retired.
