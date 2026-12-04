@@ -70,3 +70,61 @@ class TestSandboxRegexGuards:
         result = BashSandbox().simulate("ls -la")
         assert not result.dangerous
         assert result.categories == {CommandCategory.FILESYSTEM_READ}
+
+
+class TestPackageManagerCategorization:
+    """uv/uvx must not blanket-classify as package_manager.
+
+    `uv run X` and `uvx X` delegate to an arbitrary command X and must be
+    unwrapped so X's effects are simulated; only actual dependency-mutating
+    subcommands are package_manager.
+    """
+
+    def test_uv_run_is_not_package_manager(self) -> None:
+        result = BashSandbox().simulate("uv run pytest tests/")
+        assert CommandCategory.PACKAGE_MANAGER not in result.categories
+
+    def test_uv_run_unwraps_inner_command(self) -> None:
+        # `uv run rm -rf /` must expose the dangerous rm, not hide it behind
+        # a package-manager label.
+        result = BashSandbox().simulate("uv run rm -rf /")
+        assert result.dangerous
+        assert "rm -rf" in result.reason
+
+    def test_uv_run_with_flags_still_unwraps(self) -> None:
+        result = BashSandbox().simulate("uv run --with pytest pytest -q")
+        assert CommandCategory.PACKAGE_MANAGER not in result.categories
+        # inner pytest is unknown to the sandbox, but must not be package_manager
+        assert result.categories == {CommandCategory.UNKNOWN}
+
+    def test_uv_tool_run_unwraps(self) -> None:
+        result = BashSandbox().simulate("uv tool run ruff check .")
+        assert CommandCategory.PACKAGE_MANAGER not in result.categories
+
+    def test_uvx_unwraps(self) -> None:
+        result = BashSandbox().simulate("uvx ruff check .")
+        assert CommandCategory.PACKAGE_MANAGER not in result.categories
+
+    def test_uv_pip_install_is_package_manager(self) -> None:
+        result = BashSandbox().simulate("uv pip install pyyaml")
+        assert CommandCategory.PACKAGE_MANAGER in result.categories
+
+    def test_uv_add_is_package_manager(self) -> None:
+        result = BashSandbox().simulate("uv add requests")
+        assert CommandCategory.PACKAGE_MANAGER in result.categories
+
+    def test_uv_venv_is_not_package_manager(self) -> None:
+        # venv/lock/tree do not mutate dependencies
+        for command in ("uv venv", "uv lock", "uv tree", "uv --version"):
+            result = BashSandbox().simulate(command)
+            assert CommandCategory.PACKAGE_MANAGER not in result.categories, command
+
+    def test_verb_only_matches_subcommand_position(self) -> None:
+        # A test name or flag value containing a verb word must not look like
+        # an install: old code scanned all tokens.
+        result = BashSandbox().simulate("uv run pytest -k add")
+        assert CommandCategory.PACKAGE_MANAGER not in result.categories
+
+    def test_plain_pip_install_still_package_manager(self) -> None:
+        result = BashSandbox().simulate("pip install requests")
+        assert CommandCategory.PACKAGE_MANAGER in result.categories

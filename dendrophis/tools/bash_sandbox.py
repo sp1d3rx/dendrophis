@@ -206,6 +206,35 @@ _PACKAGE_MANAGERS: dict[str, list[str]] = {
 # Git global flags that take a separate value token before the subcommand
 _GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 
+# uv global/`uv run` flags that consume the following token. Keep this list
+# conservative: an unknown value flag just means we mis-split the delegated
+# command, which surfaces as an UNKNOWN effect rather than a false negative.
+_UV_VALUE_FLAGS = {
+    "--directory",
+    "--project",
+    "--python",
+    "-p",
+    "--env-file",
+    "--with",
+    "--with-requirements",
+    "--index",
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--constraint",
+    "--override",
+    "--build-constraint",
+    "--target",
+    "--manifest-path",
+    "--keyring-provider",
+    "--python-platform",
+    "--python-downloads",
+    "--resolution",
+}
+
+# `uv tool <verb>` verbs that mutate installed tools.
+_UV_TOOL_MUTATING_VERBS = {"install", "uninstall", "upgrade"}
+
 
 # ---------------------------------------------------------------------------
 # Sandbox
@@ -505,13 +534,29 @@ class BashSandbox:
             targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
             result.add(ProcessControlEffect(command=raw, signal=signal, targets=targets))
 
+        elif cmd in ("uv", "uvx"):
+            self._handle_uv(cmd, tokens[1:], raw, result)
+
         elif cmd in _PACKAGE_MANAGERS:
             verbs = _PACKAGE_MANAGERS[cmd]
-            operation = next((token_item for token_item in tokens[1:] if token_item in verbs), "")
-            packages = [
-                token_item for token_item in tokens[1:] if not token_item.startswith("-") and token_item != operation
-            ]
-            result.add(PackageManagerEffect(command=raw, manager=cmd, operation=operation, packages=packages))
+            if cmd in ("pacman", "apk"):
+                # These encode verbs as flags (-S/-R/-U, add/del are words but
+                # flags dominate); keep the legacy full-token scan.
+                operation = next((token_item for token_item in tokens[1:] if token_item in verbs), "")
+            else:
+                # Only the subcommand position counts. Scanning all tokens made
+                # `uv run pytest -k add` look like an install.
+                subcommand = next((token_item for token_item in tokens[1:] if not token_item.startswith("-")), "")
+                operation = subcommand if subcommand in verbs else ""
+            if operation:
+                packages = [
+                    token_item
+                    for token_item in tokens[1:]
+                    if not token_item.startswith("-") and token_item != operation
+                ]
+                result.add(PackageManagerEffect(command=raw, manager=cmd, operation=operation, packages=packages))
+            else:
+                result.add(UnknownCommandEffect(command=raw))
 
         elif cmd == "git":
             subcommand, sub_tokens = self._parse_git_subcommand(tokens[1:])
@@ -542,6 +587,64 @@ class BashSandbox:
 
         else:
             result.add(UnknownCommandEffect(command=raw))
+
+    def _handle_uv(self, cmd: str, args: list[str], raw: str, result: SimResult) -> None:
+        """Dispatch uv/uvx: `run`/`tool run`/uvx delegate to an inner command;
+        only dependency-mutating subcommands are package operations."""
+        rest = self._skip_value_flags(args, _UV_VALUE_FLAGS)
+        if not rest:
+            result.add(UnknownCommandEffect(command=raw))
+            return
+
+        if cmd == "uvx":
+            # uvx is shorthand for `uv tool run`: fetch a package entrypoint and execute it.
+            self._simulate_segment(shlex.join(rest), result)
+            return
+
+        subcommand = rest[0]
+        if subcommand == "run":
+            delegated = self._skip_value_flags(rest[1:], _UV_VALUE_FLAGS)
+            if delegated:
+                self._simulate_segment(shlex.join(delegated), result)
+            return
+        if subcommand == "tool" and len(rest) > 1:
+            if rest[1] == "run":
+                delegated = self._skip_value_flags(rest[2:], _UV_VALUE_FLAGS)
+                if delegated:
+                    self._simulate_segment(shlex.join(delegated), result)
+                return
+            if rest[1] in _UV_TOOL_MUTATING_VERBS:
+                packages = [token_item for token_item in rest[2:] if not token_item.startswith("-")]
+                result.add(PackageManagerEffect(command=raw, manager=cmd, operation=rest[1], packages=packages))
+                return
+        if subcommand == "pip":
+            # `uv pip` mirrors the pip CLI; delegate so pip verbs classify properly.
+            self._simulate_segment(shlex.join(["pip", *rest[1:]]), result)
+            return
+        if subcommand in _PACKAGE_MANAGERS["uv"]:
+            packages = [token_item for token_item in rest[1:] if not token_item.startswith("-")]
+            result.add(PackageManagerEffect(command=raw, manager=cmd, operation=subcommand, packages=packages))
+            return
+        # venv/lock/tree/--version etc. are not dependency mutations.
+        result.add(UnknownCommandEffect(command=raw))
+
+    @staticmethod
+    def _skip_value_flags(args: list[str], value_flags: set[str]) -> list[str]:
+        """Strip leading flags, consuming the next token after each known value flag."""
+        cursor = 0
+        while cursor < len(args):
+            arg_token = args[cursor]
+            if arg_token == "--":
+                return args[cursor + 1 :]
+            if arg_token.startswith("-"):
+                if "=" not in arg_token and arg_token in value_flags:
+                    cursor += 2
+                else:
+                    cursor += 1
+                continue
+            # First non-flag token is the delegated command; stop here.
+            break
+        return args[cursor:]
 
     @staticmethod
     def _parse_git_subcommand(git_args: list[str]) -> tuple[str, list[str]]:
