@@ -104,3 +104,6 @@ LFM2.5-1.2B-*
 tmp_verify_*/
 scratchpad/
 Dendrophis_*.svg
+
+# local dev scripts
+scripts/servers/start_splash_server.sh
