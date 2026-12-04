@@ -137,6 +137,31 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         options=(("Auto-detect", "None"), ("Text", "text"), ("Thinking", "thinking")),
                         parse=parse_str_no_none,
                     ),
+                    FieldSpec(
+                        ("llm", "preserve_reasoning"),
+                        "Preserve Reasoning in Context",
+                        WidgetKind.SELECT,
+                        options=(("Always", "always"), ("Current Turn Only", "current"), ("Never", "never")),
+                    ),
+                    FieldSpec(
+                        ("llm", "tool_mode"),
+                        "Tool Format Mode",
+                        WidgetKind.SELECT,
+                        options=(("Auto-detect", "auto"), ("Native", "native"), ("XML injection", "xml")),
+                    ),
+                    FieldSpec(
+                        ("llm", "use_responses_api"),
+                        "Use Responses API",
+                        WidgetKind.SELECT,
+                        options=(("Default (None)", "None"), ("True", "True"), ("False", "False")),
+                    ),
+                    FieldSpec(
+                        ("llm", "continuation_nudge"),
+                        "Continuation Nudge",
+                        WidgetKind.SELECT,
+                        options=(("Disabled", "False"), ("Enabled", "True")),
+                        parse=parse_bool,
+                    ),
                 ],
             ),
             GroupSpec(
@@ -147,6 +172,20 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                     FieldSpec(("llm", "temperature"), "Temperature", WidgetKind.INPUT, parse=parse_float),
                     FieldSpec(("llm", "top_k"), "Top K (optional)", WidgetKind.INPUT, parse=parse_int),
                     FieldSpec(("llm", "min_p"), "Min P (optional)", WidgetKind.INPUT, parse=parse_float),
+                    FieldSpec(("llm", "context_limit"), "Context Limit", WidgetKind.SLIDER),
+                    FieldSpec(("llm", "timeout"), "Timeout", WidgetKind.INPUT, parse=parse_float),
+                    FieldSpec(
+                        ("llm", "repetition_penalty"),
+                        "Repetition Penalty (optional)",
+                        WidgetKind.INPUT,
+                        parse=parse_float,
+                    ),
+                    FieldSpec(
+                        ("llm", "compaction_threshold"),
+                        "Compaction Threshold",
+                        WidgetKind.INPUT,
+                        parse=parse_float,
+                    ),
                 ],
             ),
             GroupSpec(
@@ -161,6 +200,7 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         WidgetKind.TEXT_LIST,
                         parse=parse_comma_list,
                     ),
+                    FieldSpec(("llm", "prompt_cache_key"), "Prompt Cache Key Override", WidgetKind.INPUT),
                 ],
             ),
             GroupSpec(
