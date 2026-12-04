@@ -266,6 +266,17 @@ _INTENT_INTROS = (
 # "I'll check" (a whole-pair exclusion would have suppressed both).
 _INTENT_RE = re.compile(rf"\b(?:{'|'.join(_INTENT_INTROS)})\s+(?:{'|'.join(_INTENT_ACTION_VERBS)})\b(?!\s+back\b)")
 
+# --- Truncated tool-call recovery -------------------------------------------------
+# oMLX fails the whole stream with code=incomplete_tool_call when the model's
+# tool-call envelope is cut off at end of stream (usually max_tokens) and no
+# complete call was produced; the withheld tail is never recovered as content.
+_TRUNCATED_TOOL_CALL_MARKERS = ("incomplete_tool_call", "unrecoverable tool call")
+
+
+def _is_truncated_tool_call_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _TRUNCATED_TOOL_CALL_MARKERS)
+
 
 @dataclass
 class ChatOrchestrator:
@@ -502,6 +513,8 @@ class ChatOrchestrator:
         auto_compaction_failures = 0
         continuation_nudges = 0
         max_continuation_nudges = 2
+        truncation_recoveries = 0
+        max_truncation_recoveries = 2
         nudge_pending = False
         user_messages = [
             message["content"]
@@ -533,6 +546,7 @@ class ChatOrchestrator:
 
             self._log(f"_run_completion_loop consecutive_failures={consecutive_failures}")
             turn: TurnResult | None = None
+            truncated_tool_call_error: str | None = None
             partial_text: str = ""
             partial_reasoning: str = ""
             segment_completion_tokens = 0
@@ -623,6 +637,9 @@ class ChatOrchestrator:
                     if nudge_pending and self.context.messages and self.context.messages[-1].get("role") == "user":
                         self.context.messages.pop()
                     self._emit(event)
+                    if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
+                        truncated_tool_call_error = event.message
+                        break
                     return
                 else:
                     self._emit(event)
@@ -631,6 +648,16 @@ class ChatOrchestrator:
             self.stats.record_segment(time.monotonic() - segment_start, segment_completion_tokens)
 
             if turn is None:
+                if truncated_tool_call_error is not None and truncation_recoveries < max_truncation_recoveries:
+                    # The server discarded a tool call that was cut off mid-envelope;
+                    # nudge the model to retry instead of ending the turn dead.
+                    truncation_recoveries += 1
+                    self._log(f"Truncated tool call recovery #{truncation_recoveries}: {truncated_tool_call_error}")
+                    self.context.append_user(
+                        "Your last tool call was cut off mid-stream and discarded by the server. "
+                        "Retry it now; if it is a large edit, split it into smaller edits."
+                    )
+                    continue
                 return
             self._log(f"Turn complete: finish_reason={turn.finish_reason}, tool_calls={len(turn.tool_calls)}")
             assistant_text = turn.text
