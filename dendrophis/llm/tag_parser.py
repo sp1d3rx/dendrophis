@@ -46,7 +46,7 @@ _THINKING_BLOCK = re.compile(
     r"|<thought>.*?(?:</thought>|$)"
     r"|<reflection>.*?(?:</reflection>|$)"
     r"|<reasoning>.*?(?:</reasoning>|$)"
-    r"|<\|channel>thought\n?.*?(?:<channel\|>|$)",
+    r"|<\|channel\|>thought\n?.*?(?:<\|channel\|>|$)",
     re.DOTALL,
 )
 
@@ -59,6 +59,8 @@ _JSON_FENCE = re.compile(r"```(?:json)?\s*")
 # ---------------------------------------------------------------------------
 
 THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<|channel|>thought\n", "<|channel|>"),
+    ("<|channel|>thought", "<|channel|>"),
     ("<|channel>thought\n", "<channel|>"),
     ("<|channel>thought", "<channel|>"),
     ("<think>", "</think>"),
@@ -70,6 +72,7 @@ THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
 THINK_START_TAGS = tuple(open_tag for open_tag, _ in THINK_TAG_PAIRS)
 
 THOUGHT_CLOSE_TAGS = (
+    "<|channel|>",
     "</think>",
     "</thought>",
     "<channel|>",
@@ -85,9 +88,16 @@ TOOL_START_TAGS = (
     "<|tool_call>",
     "<|tool_call_start|>",
     "[TOOL_CALLS]",
+    # Near-miss variants the model occasionally emits as plain text.
+    "<tool_use>",
+    "<tool_result>",
 )
 
 TOOL_CLOSE_TAGS = (
+    # Longer variants first: "</tool_call>" is a prefix of "</tool_calls>".
+    "</tool_calls>",
+    "</tool_use>",
+    "</tool_result>",
     "</tool_call>",
     "</tool_call|>",
     "<tool_call|>",
@@ -210,10 +220,33 @@ def _consume_inline_code(
     parsing_state: dict[str, Any],
     events: list[StreamEvent],
 ) -> str:
-    """Emit literal content inside a single-line inline backtick span until matching closer or newline."""
+    """Emit literal content inside a backtick span until the matching closer.
+
+    Runs of 1-2 backticks are single-line inline code and end at the next
+    newline; runs of 3+ are code fences and may span multiple lines, so the
+    closer is searched across the whole remaining content (never at a newline).
+    """
     opener = str(parsing_state.get("inline_code") or "`")
     opener_len = len(opener)
     event_cls = ReasoningDeltaEvent if parsing_state["mode"] == "thinking" else TextDeltaEvent
+
+    if opener_len >= 3:
+        close_tick = _find_matching_backtick_run(remaining_content, opener_len)
+        if close_tick != -1:
+            end_offset = close_tick + opener_len
+            events.append(event_cls(delta=remaining_content[:end_offset]))
+            parsing_state.pop("inline_code", None)
+            return remaining_content[end_offset:]
+        # No closer yet: stream the fence body, holding a trailing backtick run
+        # that could still grow into the closing fence.
+        trailing_ticks = len(remaining_content) - len(remaining_content.rstrip("`"))
+        if trailing_ticks > 0:
+            if len(remaining_content) > trailing_ticks:
+                events.append(event_cls(delta=remaining_content[:-trailing_ticks]))
+            parsing_state["pending"] = remaining_content[-trailing_ticks:]
+            return ""
+        events.append(event_cls(delta=remaining_content))
+        return ""
 
     newline_pos = remaining_content.find("\n")
     search_slice = remaining_content[:newline_pos] if newline_pos != -1 else remaining_content
@@ -270,14 +303,13 @@ def _scan_text_mode(
 
     tick_pos, tick_len = _find_first_backtick_run(remaining_content)
     if 0 <= tick_pos < earliest_tag_index:
-        if tick_pos + tick_len == len(remaining_content) and tick_len < 3:
+        if tick_pos + tick_len == len(remaining_content):
             if tick_pos > 0:
                 events.append(TextDeltaEvent(delta=remaining_content[:tick_pos]))
             parsing_state["pending"] = remaining_content[tick_pos:]
             return ""
         events.append(TextDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        if tick_len < 3:
-            parsing_state["inline_code"] = "`" * tick_len
+        parsing_state["inline_code"] = "`" * tick_len
         return remaining_content[tick_pos + tick_len :]
 
     if mode_indices:
@@ -334,14 +366,13 @@ def _scan_thinking_mode(
 
     tick_pos, tick_len = _find_first_backtick_run(remaining_content)
     if 0 <= tick_pos < earliest_close_index:
-        if tick_pos + tick_len == len(remaining_content) and tick_len < 3:
+        if tick_pos + tick_len == len(remaining_content):
             if tick_pos > 0:
                 events.append(ReasoningDeltaEvent(delta=remaining_content[:tick_pos]))
             parsing_state["pending"] = remaining_content[tick_pos:]
             return ""
         events.append(ReasoningDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        if tick_len < 3:
-            parsing_state["inline_code"] = "`" * tick_len
+        parsing_state["inline_code"] = "`" * tick_len
         return remaining_content[tick_pos + tick_len :]
 
     if found_end_indices:
@@ -464,9 +495,9 @@ def parse_text_tool_calls(raw_text: str) -> list[ToolCall]:
     results: list[ToolCall] = []
 
     tag_pattern = (
-        r"(?:<\|?tool_call\|?>|<\|tool_call_start\|>|\[TOOL_CALLS\])"
+        r"(?:<\|?tool_call\|?>|<\|tool_call_start\>|\[TOOL_CALLS\]|<tool_use>|<tool_result>)"
         r"(.*?)"
-        r"(?:<\|?/?tool_call\|?>|<\|tool_call_end\|>|\[/TOOL_CALLS\]|$)"
+        r"(?:<\|?/?tool_calls?\|?>|<\|tool_call_end\>|\[/TOOL_CALLS\]|</tool_use>|</tool_result>|$)"
     )
     for regex_match in re.finditer(tag_pattern, cleaned_text, re.DOTALL):
         matched_content = regex_match.group(1).strip()
