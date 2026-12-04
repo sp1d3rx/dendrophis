@@ -91,6 +91,7 @@ class OpenAIEmbedder(BaseEmbedder):
         model: str = "text-embedding-3-small",
         base_url: str | None = None,
         api_key: str | None = None,
+        dimension: int | None = None,
     ) -> None:
         self._client = client
         self._model = model
@@ -98,9 +99,21 @@ class OpenAIEmbedder(BaseEmbedder):
         self._api_key = api_key
         self._http_client: httpx.Client | None = None
 
-        if model not in self.MODEL_DIMENSIONS:
-            known = ", ".join(self.MODEL_DIMENSIONS.keys())
-            raise ValueError(f"Unknown OpenAI embedding model: {model}. Known models: {known}")
+        if model in self.MODEL_DIMENSIONS:
+            if dimension is not None and dimension != self.MODEL_DIMENSIONS[model]:
+                known_dimension = self.MODEL_DIMENSIONS[model]
+                raise ValueError(
+                    f"Dimension {dimension} conflicts with known dimension {known_dimension} for model {model}"
+                )
+            self._dimension_override = None
+        else:
+            if dimension is None:
+                known = ", ".join(self.MODEL_DIMENSIONS.keys())
+                raise ValueError(f"Unknown OpenAI embedding model: {model}. Known models: {known}")
+            if dimension <= 0:
+                raise ValueError(f"Embedding dimension must be positive, got {dimension}")
+            # Non-catalog model (e.g. a local omlx/LM Studio server) — use the explicit dimension.
+            self._dimension_override = dimension
 
     def close(self) -> None:
         """Close the persistent HTTP client if opened."""
@@ -152,6 +165,8 @@ class OpenAIEmbedder(BaseEmbedder):
 
     @property
     def dimension(self) -> int:
+        if self._dimension_override is not None:
+            return self._dimension_override
         return self.MODEL_DIMENSIONS[self._model]
 
     @property
@@ -166,6 +181,7 @@ def create_embedder(
     openai_model: str = "text-embedding-3-small",
     base_url: str | None = None,
     api_key: str | None = None,
+    dimension: int | None = None,
 ) -> BaseEmbedder:
     """Factory function to create embedders by name."""
     if embedder_type == "none":
@@ -176,8 +192,8 @@ def create_embedder(
         return SpacyEmbedder(nlp)
     if embedder_type == "openai":
         if openai_client is not None:
-            return OpenAIEmbedder(openai_client, openai_model)
+            return OpenAIEmbedder(openai_client, openai_model, dimension=dimension)
         if base_url is not None and api_key is not None:
-            return OpenAIEmbedder(None, openai_model, base_url=base_url, api_key=api_key)
+            return OpenAIEmbedder(None, openai_model, base_url=base_url, api_key=api_key, dimension=dimension)
         raise ValueError("openai embedder requires either openai_client parameter or both base_url and api_key")
     raise ValueError(f"Unknown embedder type: {embedder_type}. Use 'none', 'spacy', or 'openai'.")

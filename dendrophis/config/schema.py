@@ -166,6 +166,20 @@ class LLMConfig(ConfigModel):
 
 
 @dataclass
+class MemoryConfig(ConfigModel):
+    """Memory embedding model settings (OpenAI-compatible embeddings API)."""
+
+    # Base URL of the embeddings endpoint (any OpenAI-compatible server: omlx, LM Studio, OpenAI, ...)
+    base_url: str = "http://localhost:8000/v1"
+    # API key for the embeddings endpoint (empty = fall back to llm.api_key; local servers accept any dummy string)
+    api_key: str = ""
+    # Embedding model served at base_url
+    model: str = "Qwen3-Embedding-0.6B-8bit"
+    # Output vector dimension of the configured model (1024 for Qwen3-Embedding-0.6B)
+    dimension: int = 1024
+
+
+@dataclass
 class SidebarConfig(ConfigModel):
     """Sidebar layout and panel selection."""
 
@@ -287,6 +301,7 @@ class DendrophisConfig(ConfigModel):
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
     caching: CachingConfig = field(default_factory=CachingConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
     memory_db: str = "~/.config/dendrophis/memory.db"
     debug_log: str = "~/.config/dendrophis/debug.log"
     system_prompt: str = (
