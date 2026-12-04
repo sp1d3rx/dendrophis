@@ -108,6 +108,14 @@ async def main():
         except Exception as exc:
             failures.append(f"config editor missing: {exc}")
 
+        # 6b. Config-file dropdown present and initialised to the active config
+        try:
+            cfg_select = screen.query_one("#config-file-select", Select)
+            if str(cfg_select.value) != str(loader.path):
+                failures.append(f"config-file-select value {cfg_select.value!r} != active {loader.path}")
+        except Exception as exc:
+            failures.append(f"config-file-select missing: {exc}")
+
         # 7. Serialization round-trip
         try:
             serialized = screen._apply_form_to_raw(loader._raw)

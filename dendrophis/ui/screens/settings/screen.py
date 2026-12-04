@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.markup import escape
@@ -24,6 +25,7 @@ from textual.widgets import (
     TextArea,
 )
 
+from dendrophis.config.loader import discover_config_files
 from dendrophis.tools.bash_sandbox import CommandCategory
 from dendrophis.ui.screens.settings.schema import SETTINGS_SCHEMA, WidgetKind
 from dendrophis.ui.screens.settings.widgets import McpServerListEditor, Slider
@@ -175,6 +177,9 @@ class SettingsScreen(Screen):
     #system_prompt {
         height: 10;
     }
+    #config-file-select {
+        max-width: 60;
+    }
     VerticalScroll {
         padding-bottom: 2;
     }
@@ -203,6 +208,8 @@ class SettingsScreen(Screen):
         yield Header()
         with Vertical(id="settings-container"):
             yield Label(f"Config: {self._session.config_loader.path}", classes="settings-section")
+            yield Label("Switch config file:", classes="settings-label")
+            yield self._make_config_file_select()
 
             with TabbedContent(initial=self._initial_tab):
                 # LLM tab
@@ -263,6 +270,33 @@ class SettingsScreen(Screen):
 
         yield Footer()
 
+    def _make_config_file_select(self) -> Select:
+        """Dropdown of available config files (local configs/ + profile configs/)."""
+        current = str(self._session.config_loader.path)
+        paths = discover_config_files()
+        if not any(str(path) == current for path in paths):
+            paths.append(Path(current))
+        names = [path.name for path in paths]
+        options = tuple(
+            (path.name if names.count(path.name) == 1 else f"{path.name} ({path.parent.name})", str(path))
+            for path in paths
+        )
+        return Select(options, value=current, id="config-file-select")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "config-file-select":
+            return
+        new_path = str(event.value)
+        if new_path == str(self._session.config_loader.path):
+            return
+        try:
+            self._session.switch_config(new_path)
+        except Exception as switch_error:
+            error_text = f"[red]Failed to load config: {escape(str(switch_error))}[/red]"
+            self.query_one("#error-label", Label).update(error_text)
+            return
+        self.app.switch_screen(SettingsScreen(self._session, initial_tab=self._initial_tab))
+
     def _get_tab_groups(self, tab_id: str):
         """Get groups for a specific tab."""
         for tab in SETTINGS_SCHEMA:
@@ -314,6 +348,8 @@ class SettingsScreen(Screen):
 
     def _make_input(self, field, password: bool = False):
         value = self._get_config_value(field.key_path, default="")
+        if value is None:
+            value = ""
         if isinstance(value, (list, tuple)):
             value = ", ".join(str(item) for item in value)
         return Horizontal(
