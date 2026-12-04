@@ -64,10 +64,12 @@ def _load_config() -> DendrophisConfig:
         raw = yaml.safe_load(f)
 
     llm_raw = raw["llm"]
-    # Use the main loaded model instead of code_writer_model
+    # Use the main loaded model from config instead of hardcoding one that
+    # may not be loaded on the running server.
+    main_model = llm_raw["model"]
     llm_config = LLMConfig(
-        model="Qwen3.6-35B-A3B-OptiQ-4bit",
-        code_writer_model="Qwen3.6-35B-A3B-OptiQ-4bit",
+        model=main_model,
+        code_writer_model=main_model,
         base_url=llm_raw["base_url"],
         api_key=llm_raw["api_key"],
         timeout=llm_raw.get("timeout", 300),
@@ -88,15 +90,19 @@ def config() -> DendrophisConfig:
 
 
 @pytest.fixture
-def llm_client(config: DendrophisConfig) -> LLMClient:
-    """Create an LLM client from config."""
-    return LLMClient(config.llm)
+async def llm_client(config: DendrophisConfig):
+    """Create an LLM client from config and close it after the test."""
+    client = LLMClient(config.llm)
+    yield client
+    await client.aclose()
 
 
 @pytest.fixture
-def code_writer(llm_client: LLMClient, config: DendrophisConfig) -> CodeWriterHandler:
-    """Create a CodeWriterHandler."""
-    return CodeWriterHandler(llm_client=llm_client, config=config)
+async def code_writer(llm_client: LLMClient, config: DendrophisConfig):
+    """Create a CodeWriterHandler and close it (and any dedicated clients) after."""
+    handler = CodeWriterHandler(llm_client=llm_client, config=config)
+    yield handler
+    await handler.aclose()
 
 
 @pytest.mark.anyio
