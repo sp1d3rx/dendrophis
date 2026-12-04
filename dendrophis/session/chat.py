@@ -40,9 +40,9 @@ from dendrophis.events import (
 from dendrophis.llm.client import LLMClient, ModelInfo
 from dendrophis.llm.models import supports_caching_by_id, supports_tools_by_id
 from dendrophis.memory.association import MemoryAssociationGenerator
-from dendrophis.session.tools import SessionToolExecutor, is_tool_error, tool_call_to_payload
+from dendrophis.session.tools import SessionToolExecutor, is_tool_error
 from dendrophis.skills.manager import SkillManager
-from dendrophis.tools.executor import ToolResult
+from dendrophis.tools.executor import ToolResult, tool_call_to_payload
 from dendrophis.tools.registry import ToolRegistry
 from dendrophis.utils import _tool_log
 
