@@ -163,6 +163,12 @@ class LLMConfig(ConfigModel):
             self.preserve_reasoning = "always"
         elif self.preserve_reasoning is False:
             self.preserve_reasoning = "never"
+        # YAML "None"/"null" written by hand parses as a string, not null;
+        # a truthy "None" would be sent as a model name and 404. Normalise.
+        for field_name in ("code_writer_model", "code_reviewer_model"):
+            value = getattr(self, field_name)
+            if isinstance(value, str) and value.strip().lower() in ("none", "null", "~", ""):
+                setattr(self, field_name, None)
 
 
 @dataclass
