@@ -19,10 +19,8 @@ from dendrophis.events import (
 )
 from dendrophis.permissions import Decision, PermissionPolicy
 from dendrophis.tools.bash_sandbox import BashSandbox, is_heredoc_write_pattern
-from dendrophis.tools.executor import ToolResult, is_tool_error, tool_call_to_payload
+from dendrophis.tools.executor import ToolResult, is_tool_error
 from dendrophis.tools.names import ToolName
-
-__all__ = ["tool_call_to_payload"]
 
 # Constants for tool execution timeouts
 CONFIRMATION_TIMEOUT = 300.0  # 5 minutes
