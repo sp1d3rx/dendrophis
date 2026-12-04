@@ -13,10 +13,9 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig, LLMConfig
 from dendrophis.context.manager import ContextManager
 from dendrophis.llm.client import LLMClient, TurnResult
-from dendrophis.session.tools import tool_call_to_payload
 from dendrophis.tools.builtins.filesystem import BashTool, GlobTool, RipgrepTool, get_agent_tools
 from dendrophis.tools.builtins.subagents import ClarifyTool
-from dendrophis.tools.executor import ToolExecutor, ToolResult, is_tool_error
+from dendrophis.tools.executor import ToolExecutor, ToolResult, is_tool_error, tool_call_to_payload
 from dendrophis.tools.registry import ToolRegistry
 
 from ..messages import SubagentRequest, SubagentResponse
@@ -189,7 +188,7 @@ class CodeWriterHandler:
         if self._config is None:
             raise ValueError("No config available to create LLM client")
 
-        model_name = self._config.llm.code_writer_model or self._model_override or self._config.llm.model
+        model_name = self._model_override or self._config.llm.code_writer_model or self._config.llm.model
         return LLMConfig(
             model=model_name,
             api_key=self._config.llm.api_key,

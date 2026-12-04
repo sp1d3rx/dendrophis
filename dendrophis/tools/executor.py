@@ -38,6 +38,18 @@ def is_tool_error(content: str) -> bool:
     return isinstance(parsed_payload, dict) and "error" in parsed_payload
 
 
+def tool_call_to_payload(tool_call: Any) -> dict[str, Any]:
+    """Convert a tool call to a payload dict for context storage."""
+    return {
+        "id": tool_call.id,  # No hashing - use original ID
+        "type": "function",
+        "function": {
+            "name": tool_call.name,
+            "arguments": tool_call.arguments or "{}",
+        },
+    }
+
+
 class ToolExecutor:
     """Executes tool calls from LLM responses."""
 
