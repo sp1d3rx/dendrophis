@@ -100,3 +100,7 @@ LFM2.5-1.2B-*
 .kilo/
 .venv_pypy/
 
+# session artifacts
+tmp_verify_*/
+scratchpad/
+Dendrophis_*.svg
