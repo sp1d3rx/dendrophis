@@ -182,6 +182,11 @@ async def test_code_writer_model_resolution() -> None:
     resolved_dedicated_config = handler_dedicated._get_llm_config()
     assert resolved_dedicated_config.model == "deepseek/deepseek-coder"
 
+    # 3. Explicit model override beats code_writer_model (consistent across paths)
+    handler_override = CodeWriterHandler(config=custom_configuration, model="explicit/override-model")
+    resolved_override_config = handler_override._get_llm_config()
+    assert resolved_override_config.model == "explicit/override-model"
+
 
 def test_code_writer_is_tool_error_no_false_positives() -> None:
     # 1. Plain text source code containing error words should NOT be flagged as tool error

@@ -19,8 +19,10 @@ from dendrophis.events import (
 )
 from dendrophis.permissions import Decision, PermissionPolicy
 from dendrophis.tools.bash_sandbox import BashSandbox, is_heredoc_write_pattern
-from dendrophis.tools.executor import ToolResult, is_tool_error
+from dendrophis.tools.executor import ToolResult, is_tool_error, tool_call_to_payload
 from dendrophis.tools.names import ToolName
+
+__all__ = ["tool_call_to_payload"]
 
 # Constants for tool execution timeouts
 CONFIRMATION_TIMEOUT = 300.0  # 5 minutes
@@ -78,16 +80,7 @@ class ToolExecutorLike(Protocol):
     async def execute(self, tool_call: Any) -> ToolResultLike: ...
 
 
-def tool_call_to_payload(tool_call: Any) -> dict[str, Any]:
-    """Convert a tool call to a payload dict for context storage."""
-    return {
-        "id": tool_call.id,  # No hashing - use original ID
-        "type": "function",
-        "function": {
-            "name": tool_call.name,
-            "arguments": tool_call.arguments or "{}",
-        },
-    }
+# tool_call_to_payload now lives in dendrophis.tools.executor (re-exported above).
 
 
 class SessionToolExecutor:
