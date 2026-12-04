@@ -171,6 +171,7 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                     FieldSpec(("llm", "max_tokens"), "Max Tokens", WidgetKind.INPUT, parse=parse_int),
                     FieldSpec(("llm", "temperature"), "Temperature", WidgetKind.INPUT, parse=parse_float),
                     FieldSpec(("llm", "top_k"), "Top K (optional)", WidgetKind.INPUT, parse=parse_int),
+                    FieldSpec(("llm", "top_p"), "Top P (optional)", WidgetKind.INPUT, parse=parse_float),
                     FieldSpec(("llm", "min_p"), "Min P (optional)", WidgetKind.INPUT, parse=parse_float),
                     FieldSpec(("llm", "context_limit"), "Context Limit", WidgetKind.SLIDER),
                     FieldSpec(("llm", "timeout"), "Timeout", WidgetKind.INPUT, parse=parse_float),

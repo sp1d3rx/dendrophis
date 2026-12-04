@@ -33,6 +33,8 @@ llm:
   temperature: 0.2
   # Limit sampling to the top K most likely tokens (null = disabled)
   top_k: null
+  # Nucleus sampling threshold (null = disabled); 0.95 matches the Qwen model card
+  top_p: 0.95
   # Reasoning depth for thinking models (e.g., low, medium, high, or none to disable)
   reasoning_effort: null
   # How the streaming parser starts ("text" for standard models, "thinking" for thinking models, null = auto)
