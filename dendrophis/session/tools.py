@@ -277,7 +277,11 @@ class SessionToolExecutor:
             return
 
         if is_heredoc_write_pattern(command):
-            error_message = f"Bash heredoc file writes should use the 'write' tool instead. Command: {command[:50]}..."
+            error_message = (
+                "Multi-line/heredoc commands (including inline Python scripts) must not run "
+                "through bash: use the 'write' tool for file contents and the 'execute_code' "
+                f"tool for Python. Command: {command[:50]}..."
+            )
             invalid_tools.append((call_index, tool_call, error_message))
             return
 

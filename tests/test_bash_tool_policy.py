@@ -177,7 +177,9 @@ def test_heredoc_write_rejected() -> None:
         '{"command": "cat << EOF > file.txt\\nhello\\nEOF"}',
         FakePolicy(Decision.ALLOW),
     )
-    assert "should use the 'write' tool" in _only_invalid_message(invalid)
+    message = _only_invalid_message(invalid)
+    assert "'write' tool" in message  # steer file contents to the write tool
+    assert "'execute_code' tool" in message  # steer Python via bash to execute_code
     assert approved == []
     assert pending == []
 
