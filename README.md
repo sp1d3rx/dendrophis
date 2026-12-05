@@ -63,7 +63,7 @@ uv tool install git+https://github.com/sp1d3rx/dendrophis
 Add the web observability interface (FastAPI + Uvicorn):
 
 ```bash
-uv tool install --extra web git+https://github.com/sp1d3rx/dendrophis
+uv tool install --with fastapi --with uvicorn --with websockets git+https://github.com/sp1d3rx/dendrophis
 ```
 
 **Manual** (with [uv](https://github.com/astral-sh/uv)):
