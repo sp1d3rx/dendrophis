@@ -24,51 +24,61 @@ def build_parser() -> argparse.ArgumentParser:
         description="Python-native terminal coding agent",
     )
     parser.add_argument(
+        "-c",
         "--config",
         metavar="PATH",
         help="Path to config.yaml (overrides default search)",
     )
     parser.add_argument(
+        "-m",
         "--model",
         metavar="MODEL",
         help="Model to use (overrides config)",
     )
     parser.add_argument(
+        "-s",
         "--session",
         metavar="ID_OR_PATH",
         help="Session ID (short or full), fork name, or path to session file",
     )
     parser.add_argument(
+        "-f",
         "--fork",
         metavar="ID_OR_NAME",
         help="Fork context from a saved session or fork name into a new session branch",
     )
     parser.add_argument(
+        "-l",
         "--list-sessions",
         action="store_true",
         help="List available saved sessions and exit",
     )
     parser.add_argument(
+        "-F",
         "--list-forks",
         action="store_true",
         help="List available saved forks and exit",
     )
     parser.add_argument(
+        "-C",
         "--calibrate",
         metavar="MODEL",
         help="Calibrate a model: detect capabilities and test parameter support",
     )
     parser.add_argument(
+        "-M",
         "--list-models",
         action="store_true",
         help="List available models from the configured provider",
     )
     parser.add_argument(
+        "-I",
         "--model-info",
         metavar="MODEL",
         help="Show detailed capability info for a model (requires prior calibration)",
     )
     parser.add_argument(
+        "-K",
         "--model-config",
         metavar="MODEL",
         help="Show recommended config for a model (requires prior calibration)",
@@ -79,11 +89,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force re-calibration (use with --calibrate)",
     )
     parser.add_argument(
+        "-d",
         "--debug",
         action="store_true",
         help="Enable debug mode and detailed tool execution logging",
     )
     parser.add_argument(
+        "-L",
         "--log",
         action="store_true",
         help="Enable detailed tool execution logging",
@@ -95,16 +107,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ui_mode_group = parser.add_mutually_exclusive_group()
     ui_mode_group.add_argument(
+        "-a",
         "--ansi",
         action="store_true",
         help="Use minimal scrollback-native ANSI terminal interface instead of full-screen TUI",
     )
     ui_mode_group.add_argument(
+        "-t",
         "--tui",
         action="store_true",
         help="Use full-screen Textual TUI interface (overrides ui.mode: ansi in config)",
     )
     parser.add_argument(
+        "-w",
         "--web",
         action="store_true",
         help="Enable web observability interface",
@@ -117,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Port for web observability interface (default: 9320)",
     )
     parser.add_argument(
+        "-v",
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
