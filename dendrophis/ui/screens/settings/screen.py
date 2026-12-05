@@ -53,9 +53,16 @@ class SettingsScreen(Screen):
         height: 100%;
         background: $surface;
     }
+    /* Grid rows must match compose() children: config label, switch label,
+       config-file select, TabbedContent (1fr), settings-footer (auto).
+       Plain vertical layout + docked footer let the TabbedContent overflow
+       under the Save/Cancel buttons (textual 8.2.8 fr sizing). */
     #settings-container {
         width: 100%;
         height: 1fr;
+        layout: grid;
+        grid-size: 1;
+        grid-rows: auto auto auto 1fr auto;
         padding: 1 2;
         align-horizontal: center;
     }
@@ -151,7 +158,6 @@ class SettingsScreen(Screen):
         text-style: bold;
     }
     #settings-footer {
-        dock: bottom;
         height: auto;
         width: 100%;
         align-horizontal: center;
