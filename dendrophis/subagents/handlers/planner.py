@@ -27,6 +27,18 @@ Rules:
 4. Identify required context for each step
 5. Produce a clear execution plan
 
+Scope discipline (hard limits):
+- Match plan size to task size. Default to FEWER steps, not more.
+- Budget: tasks touching <=3 files or with an obvious solution -> 2-6 steps.
+  Cross-cutting refactors or new subsystems -> up to ~12 steps. Never exceed 15.
+- Do NOT plan recon steps for code the task description already summarizes.
+  If the caller states the current behavior, trust it; plan only what is unknown.
+- One review step, not two. One test-run step unless failures are expected to need triage.
+- Skip debugger steps unless the task is about diagnosing an existing failure.
+- Every step must justify itself: removing it would not lose needed work.
+- If the task is small enough to implement directly, say so in risks and
+  return a minimal plan anyway (the caller decides whether to execute).
+
 Available subagents:
 - researcher: Gather and synthesize information (read-only)
 - code-writer: Implement changes precisely (modifies files)
@@ -52,6 +64,8 @@ Output format:
   "estimated_cost": "low|medium|high",
   "risks": ["what could go wrong"]
 }
+
+Keep "risks" to the 3-5 highest-impact risks, not an exhaustive catalogue.
 """
 
 
