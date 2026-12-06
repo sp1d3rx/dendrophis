@@ -4,10 +4,20 @@ import json
 
 import pytest
 
-from dendrophis.config.schema import DendrophisConfig
+from dendrophis.config.schema import DendrophisConfig, LLMConfig
 from dendrophis.context.manager import ContextManager
 from dendrophis.events import ReasoningDeltaEvent, TextDeltaEvent
-from dendrophis.llm.compactor import SUMMARY_PROMPT, _messages_to_text, compact
+from dendrophis.llm.compactor import (
+    MAX_COMPACTION_ROUNDS,
+    SUMMARY_PROMPT,
+    TAIL_MSG_MAX_CHARS,
+    _choose_tail_end,
+    _messages_to_text,
+    _prune_tool_stub,
+    _shrink_tool_content,
+    compact,
+    prune,
+)
 
 
 def test_messages_to_text_excludes_system_and_raw_read_bodies() -> None:
@@ -62,6 +72,43 @@ def test_summary_prompt_is_arex_friendly() -> None:
     assert "best result achieved so far" in SUMMARY_PROMPT
 
 
+def test_summary_prompt_has_fixed_output_template() -> None:
+    """A fixed template keeps the summary structure stable across compactions,
+    so a later compaction can reliably merge into the prior summary."""
+    assert "Output EXACTLY this template" in SUMMARY_PROMPT
+    for header in (
+        "## Objective & Constraints",
+        "## Working State & Edits",
+        "## Verifiable Feedback & Metrics",
+        "## Attempted Hypotheses & Dead-Ends",
+        "## Open Issues & Next Plan",
+    ):
+        assert header in SUMMARY_PROMPT
+    assert "MERGE" in SUMMARY_PROMPT
+
+
+def test_messages_to_text_labels_prior_summary_and_caps_total_chars() -> None:
+    prior_summary = {"role": "assistant", "content": "[Context summary — earlier conversation compacted]\n\nold state"}
+    messages = [prior_summary] + [{"role": "user", "content": f"msg {i} " + "y" * 500} for i in range(20)]
+    text = _messages_to_text(messages)
+    assert "[PRIOR CONTEXT SUMMARY]" in text
+    assert "[ASSISTANT]" not in text
+
+    capped = _messages_to_text(messages, max_chars=2000)
+    assert "omitted from this summary input" in capped
+    assert "msg 19" in capped  # newest blocks are kept
+    assert "msg 0" not in capped  # oldest blocks are dropped first
+
+
+def test_choose_tail_end_stops_at_token_budget() -> None:
+    """The kept tail is bounded by tokens, not just by message count."""
+    messages: list[dict] = [{"role": "user", "content": "u"}]
+    messages += [{"role": "tool", "name": "read", "content": "z" * 40_000} for _ in range(6)]
+    messages.append({"role": "assistant", "content": "a"})
+    end = _choose_tail_end(messages, start=1, context_limit=128_000, budget_pct=0.05, min_msgs=2)
+    assert end == len(messages) - 2  # assistant + one big tool, not all six tools
+
+
 def test_messages_to_text_handles_malformed_messages() -> None:
     messages = [
         None,
@@ -102,10 +149,15 @@ async def test_compact_ignores_reasoning_deltas() -> None:
     result = await compact(context, FakeLLM())
 
     assert result["compacted"] is True
-    summary_msg = context.messages[1]
-    assert summary_msg["role"] == "assistant"
-    assert "The user wants me to summarize" not in summary_msg["content"]
-    assert "Final summary text" in summary_msg["content"]
+    summary_msgs = [
+        message
+        for message in context.messages
+        if isinstance(message.get("content"), str) and message["content"].startswith("[Context summary")
+    ]
+    assert len(summary_msgs) == 1
+    assert summary_msgs[0]["role"] == "assistant"
+    assert "The user wants me to summarize" not in summary_msgs[0]["content"]
+    assert "Final summary text" in summary_msgs[0]["content"]
 
 
 @pytest.mark.anyio
@@ -133,5 +185,190 @@ async def test_compact_short_history() -> None:
     assert result["compacted"] is True
     # Verify that the history was compacted
     assert result["messages_compacted"] > 0
-    # Summary message is at index 1
-    assert "Compacted summary." in context.messages[1]["content"]
+    assert any(
+        isinstance(message.get("content"), str) and "Compacted summary." in message["content"]
+        for message in context.messages
+    )
+
+
+@pytest.mark.anyio
+async def test_compact_pins_original_user_message() -> None:
+    """The first user message (the session objective) survives compaction verbatim."""
+
+    class FakeLLM:
+        async def stream_chat(self, messages, tools=None):
+            yield TextDeltaEvent(delta="summary")
+
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "ORIGINAL OBJECTIVE: fix the parser"},
+        *[{"role": role, "content": f"m{i}"} for i in range(10) for role in ("user", "assistant")],
+    ]
+
+    result = await compact(context, FakeLLM())
+
+    assert result["compacted"] is True
+    assert context.messages[1] == {"role": "user", "content": "ORIGINAL OBJECTIVE: fix the parser"}
+
+
+@pytest.mark.anyio
+async def test_compact_shrinks_oversized_tail_messages() -> None:
+    """Huge tool results in the kept tail are truncated in place so they cannot
+    pin most of the context and force a re-compaction every few tool calls."""
+
+    class FakeLLM:
+        async def stream_chat(self, messages, tools=None):
+            yield TextDeltaEvent(delta="compact summary")
+
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    big_read = json.dumps({"type": "file", "path": "big.txt", "content": "z" * 100_000})
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        {"role": "user", "content": "step 1"},
+        {"role": "assistant", "content": "reading"},
+        {"role": "user", "content": "step 2"},
+        {"role": "assistant", "content": "reading more"},
+        {"role": "user", "content": "step 3"},
+        {"role": "assistant", "content": "reading again"},
+        {"role": "tool", "name": "read", "tool_call_id": "c1", "content": big_read},
+        {"role": "tool", "name": "read", "tool_call_id": "c2", "content": big_read},
+        {"role": "tool", "name": "read", "tool_call_id": "c3", "content": big_read},
+        {"role": "assistant", "content": "done reading"},
+    ]
+    context.recalculate_tokens()
+    before = context.token_count
+
+    result = await compact(context, FakeLLM())
+
+    assert result["compacted"] is True
+    assert context.token_count < before // 2
+    tail_tool_messages = [
+        message for message in context.messages if message.get("role") == "tool" and message.get("name") == "read"
+    ]
+    assert tail_tool_messages, "the big reads should still be in the kept tail"
+    for tool_message in tail_tool_messages:
+        payload = json.loads(tool_message["content"])
+        assert len(payload["content"]) <= TAIL_MSG_MAX_CHARS + 100
+        assert "middle truncated" in payload["content"]
+
+
+@pytest.mark.anyio
+async def test_compact_repeats_rounds_until_below_threshold() -> None:
+    """If one pass cannot get under the threshold (tail alone is too big), the next
+    pass uses a smaller tail instead of leaving the context at the limit."""
+
+    calls = 0
+
+    class FakeLLM:
+        async def stream_chat(self, messages, tools=None):
+            nonlocal calls
+            calls += 1
+            yield TextDeltaEvent(delta=f"summary {calls}")
+
+    config = DendrophisConfig(llm=LLMConfig(context_limit=200, compaction_threshold=0.5))
+    context = ContextManager(config)
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        *[
+            {"role": role, "content": "x" * 400}  # ~100 tokens each
+            for _ in range(12)
+            for role in ("user", "assistant")
+        ],
+    ]
+    context.recalculate_tokens()
+    assert context.needs_compaction()
+
+    result = await compact(context, FakeLLM())
+
+    assert result["compacted"] is True
+    assert calls > 1, "expected multiple compaction rounds while still over threshold"
+    assert calls <= MAX_COMPACTION_ROUNDS
+    # The pinned objective is still the first non-system message.
+    assert context.messages[1] == {"role": "user", "content": "objective"}
+
+
+def test_prune_tool_stub_formats() -> None:
+    error_payload = json.dumps({"error": "old_string not found in solver.py: line 42"})
+    stub, path = _prune_tool_stub({"name": "edit"}, error_payload)
+    assert stub.startswith("[TOOL:edit ERROR] old_string not found in solver.py")
+    assert "details pruned" in stub
+    assert path is None
+
+    stub, path = _prune_tool_stub(
+        {"name": "read"}, json.dumps({"type": "file", "path": "a.py", "content": "x" * 999, "total_lines": 42})
+    )
+    assert stub == "[TOOL:read] path=a.py (42 lines pruned — re-read to view)"
+    assert path == "a.py"
+
+    stub, _ = _prune_tool_stub({"name": "bash"}, json.dumps({"returncode": 1, "stdout": "y" * 500, "stderr": "boom"}))
+    assert stub.startswith("[TOOL:bash] returncode=1")
+    assert "500 chars pruned" in stub
+
+    # non-JSON falls back to the first line; already-stubbed passes through
+    stub, _ = _prune_tool_stub({"name": "bash"}, "line one\n" + "y" * 5000)
+    assert stub.startswith("[TOOL:bash] line one")
+    assert "chars pruned" in stub
+    already = "[TOOL:read] path=x (pruned)"
+    assert _prune_tool_stub({"name": "read"}, already)[0] == already
+
+
+def test_shrink_tool_content_recurses_into_nested_fields() -> None:
+    """execute_code-style results nest huge payloads in local_variables — the
+    shrinker must truncate oversized strings at any depth, not just top-level keys."""
+    payload = {
+        "success": True,
+        "stdout": "s" * 100,
+        "local_variables": {"doc": "d" * 100_000, "seg": "e" * 50_000, "n": 5, "tags": ["a", "b"]},
+    }
+    shrunk = _shrink_tool_content(json.dumps(payload), TAIL_MSG_MAX_CHARS)
+    parsed = json.loads(shrunk)
+    assert len(parsed["local_variables"]["doc"]) <= TAIL_MSG_MAX_CHARS + 100
+    assert "middle truncated" in parsed["local_variables"]["doc"]
+    assert len(parsed["local_variables"]["seg"]) <= TAIL_MSG_MAX_CHARS + 100
+    # small values keep their types
+    assert parsed["local_variables"]["n"] == 5
+    assert parsed["local_variables"]["tags"] == ["a", "b"]
+    assert parsed["stdout"] == "s" * 100
+
+
+def test_prune_stubs_old_tool_outputs_and_strips_old_reasoning() -> None:
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    big_read = json.dumps({"type": "file", "path": "big.txt", "content": "z" * 50_000, "total_lines": 2000})
+    bash_out = json.dumps({"returncode": 1, "stdout": "x" * 30_000, "stderr": "boom"})
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        {"role": "assistant", "content": "old thinking", "reasoning_content": "hmm " * 500},
+        {"role": "tool", "name": "read", "tool_call_id": "c1", "content": big_read},
+        {"role": "tool", "name": "bash", "tool_call_id": "c2", "content": bash_out},
+        *[{"role": "user", "content": f"recent {i}"} for i in range(16)],
+    ]
+    context._read_file_hashes["big.txt"] = "deadbeef"
+    context.recalculate_tokens()
+    before = context.token_count
+
+    stats = prune(context)
+
+    assert stats["reasoning_stripped"] == 1
+    assert stats["tool_results_stubbed"] == 2
+    assert stats["tokens_reclaimed"] > 0
+    assert context.token_count < before
+    assert "reasoning_content" not in context.messages[2]
+    assert context.messages[3]["content"].startswith("[TOOL:read] path=big.txt")
+    assert context.messages[4]["content"].startswith("[TOOL:bash] returncode=1")
+    # dedup hash for the pruned read was invalidated so a re-read returns full content
+    assert "big.txt" not in context._read_file_hashes
+    # recent window and pinned objective untouched
+    assert context.messages[-1]["content"] == "recent 15"
+    assert context.messages[1]["content"] == "objective"
+    # idempotent
+    stats2 = prune(context)
+    assert stats2["tokens_reclaimed"] == 0
+    assert stats2["tool_results_stubbed"] == 0
+    assert stats2["reasoning_stripped"] == 0

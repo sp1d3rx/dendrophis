@@ -228,6 +228,24 @@ class ContextManager:
     def needs_compaction(self) -> bool:
         return self.token_pct >= self._config.llm.compaction_threshold
 
+    def invalidate_pruned_reads(self, paths: list[str]) -> None:
+        """Drop dedup hashes for reads whose results were pruned to stubs.
+
+        A re-read of a pruned file must return full content, not
+        'unchanged_since_last_read', since the original is no longer in context.
+        Raw-result hashes are cleared too: an identical new result must not be
+        deduped to a stub when the original has been pruned away.
+        """
+        for path in paths:
+            stale_keys = [
+                tracked_key
+                for tracked_key in self._read_file_hashes
+                if tracked_key == path or tracked_key.startswith(f"{path}#")
+            ]
+            for stale_key in stale_keys:
+                self._read_file_hashes.pop(stale_key, None)
+        self._raw_read_hashes.clear()
+
     def clear_read_hashes(self) -> None:
         """Clear the read dedup set and reset message-index caches after compaction or reload."""
         self._read_file_hashes.clear()

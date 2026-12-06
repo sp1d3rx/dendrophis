@@ -38,6 +38,7 @@ from dendrophis.events import (
     WaitingForInputEvent,
 )
 from dendrophis.llm.client import LLMClient, ModelInfo
+from dendrophis.llm.compactor import PRUNE_THRESHOLD_PCT, prune
 from dendrophis.llm.models import supports_caching_by_id, supports_tools_by_id
 from dendrophis.memory.association import MemoryAssociationGenerator
 from dendrophis.session.tools import SessionToolExecutor, is_tool_error
@@ -524,6 +525,20 @@ class ChatOrchestrator:
         if user_messages:
             self._emit(MessageSentEvent(message_text=user_messages[-1]))
         while not self.cancel_flag.is_set():
+            # Deterministic pruning pass first: cheap token recovery (strip
+            # historical reasoning traces, collapse old tool outputs to one-line
+            # stubs) before paying for an LLM compaction round.
+            if self.context.token_pct >= PRUNE_THRESHOLD_PCT:
+                prune_stats = prune(self.context)
+                if prune_stats["tokens_reclaimed"] > 0:
+                    self._emit(
+                        ContextUpdatedEvent(
+                            token_count=self.context.token_count,
+                            token_pct=self.context.token_pct,
+                            turn_count=self.context.get_turn_count(),
+                        )
+                    )
+
             # Auto-compaction: re-check at the top of every iteration, after the
             # previous round of tool results was appended. The turn-level check
             # alone misses long agentic turns where context grows past the

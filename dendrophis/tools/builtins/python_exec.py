@@ -11,6 +11,18 @@ from typing import Any
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.names import ToolName
 
+OUTPUT_MAX_CHARS = 8_000  # cap for stdout/stderr/exception
+LOCAL_VAR_MAX_CHARS = 2_000  # cap per serialized local variable
+
+
+def _cap_text(text: str, max_chars: int = OUTPUT_MAX_CHARS) -> str:
+    """Head/tail-cap long output so trailing tracebacks and key lines survive."""
+    if len(text) <= max_chars:
+        return text
+    head = max_chars * 3 // 4
+    tail = max_chars - head
+    return f"{text[:head]}\n... [middle truncated: {len(text) - max_chars} chars elided] ...\n{text[-tail:]}"
+
 
 class PythonExecTool(BaseTool):
     """Tool that executes arbitrary Python code and returns output and local variables."""
@@ -94,11 +106,20 @@ class PythonExecTool(BaseTool):
             except Exception:
                 serializable_locals[local_key] = f"<Unrepresentable value: {type(local_value).__name__}>"
 
+        # Cap each local's serialized size: a local holding a whole file (or a
+        # large buffer) must not blow up the conversation context.
+        for local_key, local_value in serializable_locals.items():
+            dumped = local_value if isinstance(local_value, str) else json.dumps(local_value)
+            if len(dumped) > LOCAL_VAR_MAX_CHARS:
+                serializable_locals[local_key] = (
+                    f"<truncated {type(local_value).__name__}, {len(dumped)} chars; preview: {dumped[:1500]} ...>"
+                )
+
         result: dict[str, Any] = {
             "success": success,
-            "stdout": stdout_buffer.getvalue(),
-            "stderr": stderr_buffer.getvalue(),
-            "exception": exception_string,
+            "stdout": _cap_text(stdout_buffer.getvalue()),
+            "stderr": _cap_text(stderr_buffer.getvalue()),
+            "exception": _cap_text(exception_string),
             "local_variables": serializable_locals,
         }
         if not success and exception_string:

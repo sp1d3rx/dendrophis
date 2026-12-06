@@ -10,12 +10,14 @@ Regressions covered:
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from dendrophis.config.schema import DendrophisConfig, LLMConfig
+from dendrophis.context.manager import ContextManager
 from dendrophis.events import (
     ContextUpdatedEvent,
     ErrorEvent,
@@ -76,6 +78,12 @@ class _FakeContext:
     def token_pct(self) -> float:
         return self.token_count / 1_000
 
+    def recalculate_tokens(self) -> None:
+        pass  # token_count is driven manually in these tests
+
+    def invalidate_pruned_reads(self, paths) -> None:
+        pass
+
 
 class _FakeExecutor:
     async def execute(self, tool_calls):
@@ -108,12 +116,18 @@ def _config() -> DendrophisConfig:
     return cfg
 
 
-def _orchestrator(recorder: _Recorder, context: _FakeContext, llm, compactor) -> ChatOrchestrator:
+def _orchestrator(
+    recorder: _Recorder,
+    context,
+    llm,
+    compactor,
+    config: DendrophisConfig | None = None,
+) -> ChatOrchestrator:
     return ChatOrchestrator(
         context=context,
         llm=llm,
         stats=MagicMock(),
-        config=_config(),
+        config=config or _config(),
         event_bus=recorder,
         understanding_detector=None,
         tool_registry=None,
@@ -168,3 +182,39 @@ async def test_auto_compaction_breaker_caps_failures() -> None:
     assert compactor_calls == 3, f"breaker must cap attempts at 3, got {compactor_calls}"
     failures = [e for e in recorder.events if isinstance(e, ErrorEvent) and "compaction" in e.message]
     assert len(failures) == 3
+
+
+@pytest.mark.anyio
+async def test_pruning_pass_runs_before_compaction_and_can_avert_it() -> None:
+    """The deterministic prune runs at the prune threshold, before the compaction
+    threshold; if pruning alone brings context back under compaction_threshold,
+    no LLM compaction fires."""
+    recorder = _Recorder()
+    cfg = _config()
+    cfg.llm.context_limit = 1_000
+    cfg.llm.compaction_threshold = 0.85
+    context = ContextManager(cfg)
+    context.append_user("go")
+    context.append_assistant("running tests")
+    context.append_tool_result("c1", "bash", json.dumps({"returncode": 0, "stdout": "x" * 20_000, "stderr": ""}))
+    # push the big tool result out of the prune-protected recent window
+    for i in range(20):
+        context.append_user(f"note {i}")
+        context.append_assistant(f"ack {i}")
+    assert context.needs_compaction()  # ~5k tokens vs 850 threshold
+
+    llm = _FillingLLM(tool_rounds=0)
+    compactor_calls = 0
+
+    async def compactor(ctx, llm_client, enable_caching=False) -> dict:
+        nonlocal compactor_calls
+        compactor_calls += 1
+        return {"compacted": True}
+
+    orchestrator = _orchestrator(recorder, context, llm, compactor, config=cfg)
+    await orchestrator.send_message("again")
+
+    assert compactor_calls == 0, "pruning alone should have brought context under the compaction threshold"
+    tool_msgs = [m for m in context.messages if m.get("role") == "tool"]
+    assert any(m["content"].startswith("[TOOL:bash]") and "pruned" in m["content"] for m in tool_msgs)
+    assert not context.needs_compaction()
