@@ -72,6 +72,11 @@ class MainScreenEventHandler:
     _tool_call_started_at: dict[int, float]
     _tool_call_generating_timers: dict[int, object]
     _tool_call_saw_delta: set[int]
+    # Silence watchdog: some providers buffer whole tool calls and emit them in
+    # one burst after generation, so no deltas arrive during the generation
+    # window; a ticking "generating (Ns)" line covers those silent gaps.
+    _last_stream_activity: float
+    _silence_watchdog: object
 
     def _setup_event_handlers(self) -> None:
         """Subscribe this screen to relevant events."""
@@ -84,11 +89,13 @@ class MainScreenEventHandler:
     @listen
     def _on_text_delta(self, event: TextDeltaEvent) -> None:
         """Handle text delta events."""
+        self._note_stream_activity()
         self.query_one(ChatView).append_text_delta(event.delta)
 
     @listen
     def _on_reasoning_delta(self, event: ReasoningDeltaEvent) -> None:
         """Handle reasoning delta events."""
+        self._note_stream_activity()
         self.query_one(ChatView).append_reasoning_delta(event.delta)
 
     @listen
@@ -119,9 +126,43 @@ class MainScreenEventHandler:
         """Handle streaming started events."""
         self._streaming = True
         self._reset_tool_call_progress_state()
+        self._last_stream_activity = time.monotonic()
+        self._start_silence_watchdog()
         self.query_one(InputBar).set_streaming(True)
         model_identifier = self._session.config.llm.model
         self.query_one(ChatView).start_assistant_message(model_id=model_identifier)
+
+    # Silence beyond this (seconds) is treated as "provider is generating but
+    # buffering" and gets the ticking generating indicator.
+    _SILENCE_THRESHOLD_SECONDS = 2.0
+
+    def _start_silence_watchdog(self) -> None:
+        if self._silence_watchdog is not None:
+            return
+
+        def _tick() -> None:
+            if not self._streaming:
+                return
+            silent_for = time.monotonic() - self._last_stream_activity
+            chat = self.query_one(ChatView)
+            if silent_for >= self._SILENCE_THRESHOLD_SECONDS:
+                chat.show_generating_status(silent_for)
+            else:
+                chat.hide_generating_status()
+
+        self._silence_watchdog = self.set_interval(1.0, _tick)
+
+    def _stop_silence_watchdog(self) -> None:
+        if self._silence_watchdog is not None:
+            with contextlib.suppress(Exception):
+                self._silence_watchdog.stop()
+            self._silence_watchdog = None
+        chat = self.query_one(ChatView)
+        chat.hide_generating_status()
+
+    def _note_stream_activity(self) -> None:
+        """Record that a delta just arrived (resets the silence watchdog)."""
+        self._last_stream_activity = time.monotonic()
 
     def _reset_tool_call_progress_state(self) -> None:
         """Clear per-stream tool-call progress tracking (indices restart at 0 each turn)."""
@@ -167,6 +208,7 @@ class MainScreenEventHandler:
     def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
         """Handle streaming finished events."""
         self._streaming = False
+        self._stop_silence_watchdog()
         self._reset_tool_call_progress_state()
         self.query_one(InputBar).set_streaming(False)
         chat = self.query_one(ChatView)
@@ -194,6 +236,7 @@ class MainScreenEventHandler:
 
     @listen
     def _on_tool_call_start(self, event: ToolCallStartEvent) -> None:
+        self._note_stream_activity()
         self.query_one(ChatView).add_tool_placeholder(event.index, event.name, tool_call_id=event.id)
         self._start_tool_call_generating_timer(event.index)
 
@@ -208,6 +251,7 @@ class MainScreenEventHandler:
         the whole payload into one chunk the first delta cancels the elapsed
         timer and lands the final count immediately.
         """
+        self._note_stream_activity()
         self._tool_call_saw_delta.add(event.index)
         self._stop_tool_call_generating_timer(event.index)
         token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + count_tokens(event.arguments_delta)
