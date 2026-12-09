@@ -137,6 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run setup health checks (config, LLM, embeddings, memory DB) and exit",
+    )
     return parser
 
 
@@ -255,6 +260,119 @@ def _resolve_session(id_or_path: str) -> str:
     sys.exit(1)
 
 
+def _cmd_doctor(config_path: str | None = None) -> None:
+    """Run setup health checks and report pass/fail for each."""
+    import httpx
+
+    from dendrophis.config.loader import ConfigLoader
+
+    results: list[tuple[str, bool, str]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        results.append((name, ok, detail))
+
+    # 1. Config file
+    try:
+        loader = ConfigLoader.load(config_path=config_path)
+        config = loader.config
+        path = loader._path
+        try:
+            display = f"~/{path.relative_to(Path.home())}"
+        except ValueError:
+            display = str(path)
+        record("Config file", True, display)
+    except Exception as config_error:
+        record("Config file", False, str(config_error))
+        _print_doctor_results(results)
+        sys.exit(1)
+
+    # 2. LLM endpoint
+    llm_base = config.llm.base_url.rstrip("/")
+    if not llm_base.endswith("/v1"):
+        llm_base += "/v1"
+    llm_key = config.llm.api_key or "dummy"
+    try:
+        resp = httpx.get(f"{llm_base}/models", headers={"Authorization": f"Bearer {llm_key}"}, timeout=5.0)
+        resp.raise_for_status()
+        models = [m.get("id", "?") for m in resp.json().get("data", [])]
+        model_ok = config.llm.model in models if models else False
+        if model_ok:
+            record(
+                "LLM endpoint",
+                True,
+                f"{config.llm.base_url} — model '{config.llm.model}' available ({len(models)} models)",
+            )
+        elif models:
+            available = ", ".join(models[:5])
+            record(
+                "LLM endpoint",
+                False,
+                f"{config.llm.base_url} reachable but model '{config.llm.model}' not in list. Available: {available}",
+            )
+        else:
+            record("LLM endpoint", True, f"{config.llm.base_url} reachable (no model list returned)")
+    except Exception as llm_error:
+        record("LLM endpoint", False, f"{config.llm.base_url} — {llm_error}")
+
+    # 3. Embeddings endpoint
+    mem_base = config.memory.base_url.rstrip("/")
+    mem_key = config.memory.api_key or config.llm.api_key or "dummy"
+    if not mem_base or not config.memory.model:
+        record("Embeddings", False, "Not configured (memory.base_url / memory.model empty)")
+    else:
+        if not mem_base.endswith("/v1"):
+            mem_base += "/v1"
+        try:
+            resp = httpx.get(f"{mem_base}/models", headers={"Authorization": f"Bearer {mem_key}"}, timeout=5.0)
+            resp.raise_for_status()
+            models = [m.get("id", "?") for m in resp.json().get("data", [])]
+            if config.memory.model in models:
+                record("Embeddings", True, f"{config.memory.base_url} — model '{config.memory.model}' available")
+            elif models:
+                record(
+                    "Embeddings", False, f"Model '{config.memory.model}' not found. Available: {', '.join(models[:5])}"
+                )
+            else:
+                record("Embeddings", True, f"{config.memory.base_url} reachable (no model list)")
+        except Exception as embed_error:
+            record("Embeddings", False, f"{config.memory.base_url} — {embed_error}")
+
+    # 4. Memory DB
+    db_path = Path(str(config.memory_db)).expanduser()
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        probe = db_path.parent / ".doctor_write_test"
+        probe.write_text("")
+        probe.unlink()
+        if db_path.exists():
+            size_kb = db_path.stat().st_size // 1024
+            record("Memory DB", True, f"{db_path} ({size_kb} KB)")
+        else:
+            record("Memory DB", True, f"{db_path} (will be created on first use)")
+    except OSError as db_error:
+        record("Memory DB", False, f"{db_path} — {db_error}")
+
+    _print_doctor_results(results)
+    failures = sum(1 for _, ok, _ in results if not ok)
+    sys.exit(1 if failures else 0)
+
+
+def _print_doctor_results(results: list[tuple[str, bool, str]]) -> None:
+    print()
+    print("  Dendrophis Doctor")
+    print("  " + "=" * 50)
+    for name, ok, detail in results:
+        status = "\u2713" if ok else "\u2717"
+        print(f"  {status} {name:20} {detail}")
+    print()
+    failures = sum(1 for _, ok, _ in results if not ok)
+    if failures:
+        print(f"  {failures} check(s) failed. See above for details.")
+    else:
+        print("  All checks passed.")
+    print()
+
+
 def _cmd_calibrate(model_id: str, config_path: str | None = None, force: bool = False) -> None:
     """Calibrate a model and display results."""
     if config_path:
@@ -349,6 +467,10 @@ def main() -> None:
 
     if args.config:
         os.environ["DENDROPHIS_CONFIG"] = str(args.config)
+
+    if args.doctor:
+        _cmd_doctor(config_path=args.config)
+        sys.exit(0)
 
     if args.calibrate:
         _cmd_calibrate(args.calibrate, config_path=args.config, force=args.force)
