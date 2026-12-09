@@ -90,7 +90,9 @@ def format_tool_output_for_visual_rendering(text_content: str) -> str:
                     summary_text = result_item.get("summary") or result_item.get("snippet") or str(result_item)
                     tags_list = result_item.get("tags", [])
                     tag_str = f" [{', '.join(tags_list)}]" if tags_list else ""
-                    formatted_lines.append(f"[{index_num}] {summary_text[:120]}{tag_str}")
+                    record_id = result_item.get("memory_id") or result_item.get("id") or ""
+                    id_str = f" id={record_id}" if record_id else ""
+                    formatted_lines.append(f"[{index_num}]{id_str} {summary_text[:120]}{tag_str}")
                 else:
                     formatted_lines.append(f"[{index_num}] {result_item}")
             return "\n".join(formatted_lines)
