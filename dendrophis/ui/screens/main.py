@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -78,6 +79,9 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._tool_call_started_at: dict[int, float] = {}
         self._tool_call_generating_timers: dict[int, Any] = {}
         self._tool_call_saw_delta: set[int] = set()
+        # Silence watchdog state (provider-buffered tool calls emit nothing mid-generation)
+        self._last_stream_activity: float = time.monotonic()
+        self._silence_watchdog: Any = None
         self._input_queue: deque[InputBar.Submitted] = deque(maxlen=10)
         self._debug_widget = DebugLogWidget()
 

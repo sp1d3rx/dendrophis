@@ -649,6 +649,8 @@ class AssistantMessage(Vertical):
         self._token_count = 0
         self._render_pending: bool = False
         self._last_render_time: float = 0
+        # "generating (Ns)" line shown while the provider is silent mid-stream
+        self._generating_status: InlineToolStatus | None = None
         self._last_status_widget: InlineToolStatus | None = None
         # Maps tool call index → placeholder status widget, for updating once args arrive
         self._tool_status_by_index: dict[int, InlineToolStatus] = {}
@@ -674,6 +676,26 @@ class AssistantMessage(Vertical):
         if self._loading:
             self._loading.remove()
             self._loading = None
+
+    def show_generating(self, silent_seconds: float) -> None:
+        """Show a ticking 'generating (Ns)' line while the provider is silent.
+
+        Some providers (e.g. oMLX) buffer an entire tool call and emit it in
+        one burst after generation completes, so no deltas arrive during the
+        generation window. Without this the last streamed text just freezes
+        and the UI looks hung.
+        """
+        if self._finalized:
+            return
+        if self._generating_status is None:
+            self._generating_status = InlineToolStatus("")
+            self.mount(self._generating_status)
+        self._generating_status.update(f"⋯ generating [dim]({silent_seconds:.0f}s)[/dim]")
+
+    def hide_generating(self) -> None:
+        if self._generating_status is not None:
+            self._generating_status.remove()
+            self._generating_status = None
 
     # ── Text rendering ────────────────────────────────────────────────────────
 
@@ -1101,6 +1123,7 @@ class AssistantMessage(Vertical):
         """
         self._finalized = True
         self.remove_loading()
+        self.hide_generating()
 
         was_thinking = self._in_think_tag
         # Explicitly end thinking state without injecting a literal closing tag into display
@@ -1459,6 +1482,16 @@ class ChatView(VerticalScroll):
         """Show elapsed-time progress for a tool call whose args are still streaming."""
         if self._active_bubble:
             self._active_bubble.update_tool_call_generating(index, elapsed_seconds)
+
+    def show_generating_status(self, silent_seconds: float) -> None:
+        """Show a ticking 'generating (Ns)' line in the active bubble."""
+        if self._active_bubble:
+            self._active_bubble.show_generating(silent_seconds)
+
+    def hide_generating_status(self) -> None:
+        """Remove the 'generating (Ns)' line from the active bubble."""
+        if self._active_bubble:
+            self._active_bubble.hide_generating()
 
     def add_tool_status(
         self,

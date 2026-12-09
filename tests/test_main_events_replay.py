@@ -53,6 +53,9 @@ class FakeChat:
     def finish_assistant_message(self) -> None:
         self.calls.append(("assistant_finish",))
 
+    def remove_retry_status(self) -> None:
+        self.calls.append(("retry_removed",))
+
     def add_tool_result(
         self,
         name: str,
@@ -75,6 +78,12 @@ class FakeChat:
 
     def update_tool_call_generating(self, index: int, elapsed_seconds: float) -> None:
         self.calls.append(("tool_generating", index, elapsed_seconds))
+
+    def show_generating_status(self, silent_seconds: float) -> None:
+        self.calls.append(("generating_shown", round(silent_seconds)))
+
+    def hide_generating_status(self) -> None:
+        self.calls.append(("generating_hidden",))
 
 
 def make_host(messages: list) -> MainScreenEventHandler:
@@ -225,6 +234,8 @@ def test_tool_call_delta_shows_live_token_count_and_resets_per_stream() -> None:
     host._tool_call_started_at = {}
     host._tool_call_generating_timers = {}
     host._tool_call_saw_delta = set()
+    host._last_stream_activity = 0.0
+    host._silence_watchdog = None
     host.set_interval = lambda interval, callback: object()  # no-op timer
     fake_chat = FakeChat()
 
@@ -378,6 +389,8 @@ def test_tool_call_start_starts_generating_timer_and_delta_cancels_it() -> None:
     host._tool_call_started_at = {}
     host._tool_call_generating_timers = {}
     host._tool_call_saw_delta = set()
+    host._last_stream_activity = 0.0
+    host._silence_watchdog = None
 
     stopped: list = []
 
@@ -414,6 +427,8 @@ def test_generating_timer_tick_emits_elapsed_and_done_stops_it() -> None:
     host._tool_call_started_at = {}
     host._tool_call_generating_timers = {}
     host._tool_call_saw_delta = set()
+    host._last_stream_activity = 0.0
+    host._silence_watchdog = None
 
     tick_callbacks: list = []
     stopped: list = []
@@ -443,3 +458,75 @@ def test_generating_timer_tick_emits_elapsed_and_done_stops_it() -> None:
     host._on_tool_call_done(ToolCallDoneEvent(tool_call=ToolCall(index=2, id="call_x", name="bash")))
     assert stopped == [1]
     assert 2 not in host._tool_call_generating_timers
+
+
+def test_silence_watchdog_shows_generating_after_threshold_and_hides_on_activity() -> None:
+    """Provider-buffered tool calls: no deltas during generation, watchdog ticks."""
+    import time
+    from collections import deque
+
+    from dendrophis.events import (
+        StreamingFinishedEvent,
+        StreamingStartedEvent,
+        TextDeltaEvent,
+    )
+    from dendrophis.ui.widgets.chat_view import ChatView
+
+    host = MainScreenEventHandler.__new__(MainScreenEventHandler)
+    host._session = SimpleNamespace(config=SimpleNamespace(llm=SimpleNamespace(model="test-model")))
+    host._debug_widget = FakeDebug()
+    host._input_queue = deque()
+    host._tool_call_stream_tokens = {}
+    host._tool_call_started_at = {}
+    host._tool_call_generating_timers = {}
+    host._tool_call_saw_delta = set()
+    host._last_stream_activity = 0.0
+    host._silence_watchdog = None
+
+    tick_callbacks: list = []
+    stopped: list = []
+
+    class FakeTimer:
+        def stop(self) -> None:
+            stopped.append(1)
+
+    def capture_interval(_interval, callback):
+        tick_callbacks.append(callback)
+        return FakeTimer()
+
+    host.set_interval = capture_interval
+    fake_chat = FakeChat()
+
+    class FakeInputBar:
+        def set_streaming(self, _value: bool) -> None:  # no-op
+            pass
+
+    host.query = lambda _widget_type: []
+    host.query_one = lambda widget_type: fake_chat if widget_type is ChatView else FakeInputBar()
+
+    host._on_streaming_started(StreamingStartedEvent(user_message="write a file"))
+    assert host._silence_watchdog is not None
+    assert tick_callbacks, "no watchdog scheduled"
+
+    # Recent activity: watchdog hides the indicator.
+    host._last_stream_activity = time.monotonic()
+    tick_callbacks[0]()
+    assert ("generating_hidden",) in fake_chat.calls
+
+    # Long silence (provider buffering the whole tool call): show ticking indicator.
+    host._last_stream_activity = time.monotonic() - 5.0
+    tick_callbacks[0]()
+    shown = [call for call in fake_chat.calls if call[0] == "generating_shown"]
+    assert len(shown) > 0
+    assert shown[-1][1] >= 4
+
+    # A delta arrives: activity resets, next tick hides the indicator.
+    host._on_text_delta(TextDeltaEvent(delta="hi"))
+    assert host._last_stream_activity > time.monotonic() - 1.0
+    tick_callbacks[0]()
+    assert ("generating_hidden",) in fake_chat.calls[-1:]
+
+    # Stream finish: watchdog stopped and indicator hidden.
+    host._on_streaming_finished(StreamingFinishedEvent())
+    assert stopped == [1]
+    assert host._silence_watchdog is None
