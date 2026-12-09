@@ -552,11 +552,19 @@ async def calibrate_model(
             supported, status_code, error = await _probe_param_status(
                 client, base_url, model_id, "reasoning_effort", "low", api_key, provider
             )
-            capabilities.supports_reasoning_effort = supported
-            if not supported:
-                if status_code in (400, 422):
-                    capabilities.rejected_params.append("reasoning_effort")
+            if supported:
+                capabilities.supports_reasoning_effort = True
+            elif status_code in (400, 422):
+                # The server explicitly rejected the parameter: cache that.
+                capabilities.supports_reasoning_effort = False
+                capabilities.rejected_params.append("reasoning_effort")
                 capabilities.test_errors["reasoning_effort"] = error or "Unknown error"
+            else:
+                # Server error, model load failure, or timeout: inconclusive.
+                # Do not cache a negative that would suppress the param forever.
+                capabilities.test_errors["reasoning_effort"] = (
+                    f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
+                )
 
         supported, status_code, error = await _probe_param_status(
             client, base_url, model_id, "cache_control", {"type": "ephemeral"}, api_key, provider
@@ -569,11 +577,16 @@ async def calibrate_model(
         supported, status_code, error = await _probe_param_status(
             client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider
         )
-        capabilities.supports_prompt_cache_key = supported
-        if not supported:
-            if status_code in (400, 422):
-                capabilities.rejected_params.append("prompt_cache_key")
+        if supported:
+            capabilities.supports_prompt_cache_key = True
+        elif status_code in (400, 422):
+            capabilities.supports_prompt_cache_key = False
+            capabilities.rejected_params.append("prompt_cache_key")
             capabilities.test_errors["prompt_cache_key"] = error or "Unknown error"
+        else:
+            capabilities.test_errors["prompt_cache_key"] = (
+                f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
+            )
 
     model_lower = model_id.lower()
 
