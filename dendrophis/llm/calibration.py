@@ -367,33 +367,50 @@ def extract_capabilities_from_metadata(metadata: dict[str, Any]) -> ModelCapabil
     """Extract capabilities from provider metadata."""
     model_id = metadata.get("id", "")
 
+    nested_meta = metadata.get("metadata", {})
+    if not isinstance(nested_meta, dict):
+        nested_meta = {}
+
     context_window = 0
-    if "context_length" in metadata:
-        context_window = int(metadata["context_length"])
-    elif "max_input_tokens" in metadata:
-        context_window = int(metadata["max_input_tokens"])
-    else:
-        nested_meta = metadata.get("metadata", {})
-        if isinstance(nested_meta, dict):
-            if "context_length" in nested_meta:
-                context_window = int(nested_meta["context_length"])
-            elif "max_input_tokens" in nested_meta:
-                context_window = int(nested_meta["max_input_tokens"])
+    for source in (metadata, nested_meta):
+        for key in ("context_length", "max_input_tokens", "max_model_len"):
+            if key in source:
+                context_window = int(source[key])
+                break
+        if context_window:
+            break
 
     max_tokens = None
-    if "max_tokens" in metadata:
-        max_tokens = int(metadata["max_tokens"])
-    else:
-        nested_meta = metadata.get("metadata", {})
-        if isinstance(nested_meta, dict) and "max_tokens" in nested_meta:
-            max_tokens = int(nested_meta["max_tokens"])
+    for source in (metadata, nested_meta):
+        if "max_tokens" in source:
+            max_tokens = int(source["max_tokens"])
+            break
+
+    supports_vlm = _metadata_indicates_vlm(metadata) or _metadata_indicates_vlm(nested_meta)
 
     return ModelCapabilities(
         model_id=model_id,
         context_window=context_window,
         max_tokens=max_tokens,
+        supports_vlm=supports_vlm,
         raw_metadata=metadata,
     )
+
+
+def _metadata_indicates_vlm(metadata: dict[str, Any]) -> bool:
+    """Best-effort VLM detection from provider metadata fields."""
+    model_type = str(metadata.get("model_type", "")).lower()
+    if model_type in ("vlm", "vl", "vision", "multimodal"):
+        return True
+    if metadata.get("vision") is True:
+        return True
+    modalities = metadata.get("input_modalities")
+    if isinstance(modalities, list) and any(str(m).lower() == "image" for m in modalities):
+        return True
+    tags = metadata.get("tags")
+    if isinstance(tags, list) and any(str(t).lower() in ("vision", "vlm", "multimodal") for t in tags):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +500,60 @@ async def _probe_param_status(
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
         response = await client.post(url, json=payload, headers=headers, timeout=15.0)
+        if response.status_code in (200, 201):
+            return True, response.status_code, None
+        error_data = response.json() if response.text else {}
+        error_msg = (
+            error_data.get("error", {}).get("message", response.text[:200])
+            if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict)
+            else response.text[:200]
+        )
+        return False, response.status_code, error_msg
+    except Exception as probe_error:
+        return False, None, str(probe_error)
+
+
+# 1x1 transparent PNG, used to probe vision support.
+_TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+async def _probe_vlm_status(
+    client: httpx.AsyncClient,
+    base_url: str,
+    model_id: str,
+    api_key: str,
+    provider: str,
+) -> tuple[bool, int | None, str | None]:
+    """Probe vision support by sending a 1x1 PNG with max_tokens=1.
+
+    Returns (supported, status_code, error); only 400/422 mean the server
+    explicitly lacks vision support.
+    """
+    url = _get_chat_completions_endpoint(base_url, provider)
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{_TINY_PNG_B64}"},
+                    },
+                    {"type": "text", "text": "describe this image"},
+                ],
+            }
+        ],
+        "max_tokens": 1,
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        # Longer than param probes: the first vision request may load the model.
+        response = await client.post(url, json=payload, headers=headers, timeout=120.0)
         if response.status_code in (200, 201):
             return True, response.status_code, None
         error_data = response.json() if response.text else {}
@@ -587,6 +658,21 @@ async def calibrate_model(
             capabilities.test_errors["prompt_cache_key"] = (
                 f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
             )
+
+        if not capabilities.supports_vlm:
+            vlm_ok, vlm_status, vlm_error = await _probe_vlm_status(
+                client, base_url, model_id, api_key, provider
+            )
+            if vlm_ok:
+                capabilities.supports_vlm = True
+            elif vlm_status in (400, 422):
+                # Vision explicitly rejected: record it, keep supports_vlm False.
+                capabilities.test_errors["vlm"] = vlm_error or "Unknown error"
+            else:
+                # Server error / load failure / timeout: inconclusive, do not cache a negative.
+                capabilities.test_errors["vlm"] = (
+                    f"inconclusive (HTTP {vlm_status}): {vlm_error or 'Unknown error'}"
+                )
 
     model_lower = model_id.lower()
 

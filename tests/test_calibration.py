@@ -227,3 +227,65 @@ def test_app_check_and_prompt_calibration():
         assert args[0]._model_id == "uncalibrated-model"
     finally:
         ModelOverrideStore.get = original_get
+
+
+def test_extract_capabilities_reads_max_model_len_and_vlm_metadata():
+    caps = extract_capabilities_from_metadata(
+        {"id": "Qwen4-35B-A3B-oQ6e-mtp", "model_type": "vlm", "max_model_len": 524288}
+    )
+    assert caps.context_window == 524288
+    assert caps.supports_vlm is True
+
+
+def test_extract_capabilities_vlm_from_input_modalities_and_context_length():
+    caps = extract_capabilities_from_metadata({"id": "m", "input_modalities": ["text", "image"]})
+    assert caps.supports_vlm is True
+    caps2 = extract_capabilities_from_metadata({"id": "m", "context_length": 8192})
+    assert caps2.context_window == 8192
+    assert caps2.supports_vlm is False
+
+
+@respx.mock
+async def test_calibrate_model_probes_vlm_with_image():
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("https://api.openai.com/v1/models").respond(
+            status_code=200, json={"data": [{"id": "some-model"}]}
+        )
+        # All probes succeed, including the 1x1-PNG vision probe.
+        respx.post("https://api.openai.com/v1/chat/completions").respond(
+            status_code=200, json={"choices": []}
+        )
+        caps = await calibrate_model(
+            model_id="some-model",
+            base_url="https://api.openai.com/v1",
+            api_key="k",
+            force=True,
+            store=store,
+        )
+        assert caps.supports_vlm is True
+        assert caps.supports_reasoning_effort is True
+
+
+@respx.mock
+async def test_calibrate_model_server_errors_are_inconclusive_not_negatives():
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("https://api.openai.com/v1/models").respond(
+            status_code=200, json={"data": [{"id": "some-model"}]}
+        )
+        # Every probe fails with a 500 (e.g. model failed to load).
+        respx.post("https://api.openai.com/v1/chat/completions").respond(
+            status_code=500, json={"error": {"message": "model failed to load"}}
+        )
+        caps = await calibrate_model(
+            model_id="some-model",
+            base_url="https://api.openai.com/v1",
+            api_key="k",
+            force=True,
+            store=store,
+        )
+        assert caps.supports_reasoning_effort is True  # not poisoned by a server error
+        assert caps.rejected_params == []
+        assert "inconclusive (HTTP 500)" in caps.test_errors["reasoning_effort"]
+        assert "inconclusive (HTTP 500)" in caps.test_errors["vlm"]
