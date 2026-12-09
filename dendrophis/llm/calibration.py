@@ -388,11 +388,18 @@ def extract_capabilities_from_metadata(metadata: dict[str, Any]) -> ModelCapabil
 
     supports_vlm = _metadata_indicates_vlm(metadata) or _metadata_indicates_vlm(nested_meta)
 
+    tags = metadata.get("tags")
+    if not isinstance(tags, list):
+        tags = nested_meta.get("tags") or []
+    tags_lower = [str(t).lower() for t in tags] if isinstance(tags, list) else []
+    supports_prompt_cache = "prompt_cache" in tags_lower
+
     return ModelCapabilities(
         model_id=model_id,
         context_window=context_window,
         max_tokens=max_tokens,
         supports_vlm=supports_vlm,
+        supports_prompt_cache=supports_prompt_cache,
         raw_metadata=metadata,
     )
 
@@ -640,10 +647,17 @@ async def calibrate_model(
         supported, status_code, error = await _probe_param_status(
             client, base_url, model_id, "cache_control", {"type": "ephemeral"}, api_key, provider
         )
-        if not supported:
-            if status_code in (400, 422):
-                capabilities.rejected_params.append("cache_control")
+        if supported:
+            # Server accepted an explicit cache breakpoint (e.g. oMLX, which also
+            # does automatic prefix caching): record prompt-cache support.
+            capabilities.supports_caching = True
+        elif status_code in (400, 422):
+            capabilities.rejected_params.append("cache_control")
             capabilities.test_errors["cache_control"] = error or "Unknown error"
+        else:
+            capabilities.test_errors["cache_control"] = (
+                f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
+            )
 
         supported, status_code, error = await _probe_param_status(
             client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider

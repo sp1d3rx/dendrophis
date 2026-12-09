@@ -289,3 +289,31 @@ async def test_calibrate_model_server_errors_are_inconclusive_not_negatives():
         assert caps.rejected_params == []
         assert "inconclusive (HTTP 500)" in caps.test_errors["reasoning_effort"]
         assert "inconclusive (HTTP 500)" in caps.test_errors["vlm"]
+
+
+def test_extract_capabilities_prompt_cache_tag():
+    caps = extract_capabilities_from_metadata({"id": "m", "tags": ["vision", "prompt_cache"]})
+    assert caps.supports_prompt_cache is True
+    caps2 = extract_capabilities_from_metadata({"id": "m", "tags": ["vision"]})
+    assert caps2.supports_prompt_cache is False
+
+
+@respx.mock
+async def test_calibrate_model_cache_control_success_marks_caching_supported():
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("https://api.openai.com/v1/models").respond(
+            status_code=200, json={"data": [{"id": "some-model"}]}
+        )
+        respx.post("https://api.openai.com/v1/chat/completions").respond(
+            status_code=200, json={"choices": []}
+        )
+        caps = await calibrate_model(
+            model_id="some-model",
+            base_url="https://api.openai.com/v1",
+            api_key="k",
+            force=True,
+            store=store,
+        )
+        assert caps.supports_caching is True  # cache_control probe got a 200
+        assert caps.rejected_params == []
