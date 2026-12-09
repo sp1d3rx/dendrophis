@@ -38,6 +38,17 @@ def test_embedding_hint_gated_on_configuration(clean_state) -> None:
     assert not any("embedding" in hint.text.lower() for hint in pool)
 
 
+def test_sidebar_hint_gated_in_ansi_mode(clean_state) -> None:
+    config = _config_without_embeddings()
+    config.ui.mode = "tui"
+    pool = hints._build_pool(config)
+    assert any("sidebar" in hint.text.lower() for hint in pool)
+
+    config.ui.mode = "ansi"
+    pool = hints._build_pool(config)
+    assert not any("sidebar" in hint.text.lower() for hint in pool)
+
+
 def test_pick_hint_returns_text_and_records_it(clean_state) -> None:
     config = _config_without_embeddings()
     hint_text = hints.pick_hint(config)
@@ -86,6 +97,10 @@ def test_hint_event_is_publishable() -> None:
 
     event = HintEvent(text="test hint")
     assert event.text == "test hint"
+    assert event.icon == "💡"
+
+    info_event = HintEvent(text="config file loaded: ~/x.toml", icon="📄")
+    assert info_event.icon == "📄"
 
 
 # --- problem checks ---

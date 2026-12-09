@@ -80,6 +80,10 @@ def _build_pool(config) -> list[Hint]:
     if _embedding_configured(config):
         pool = [hint for hint in pool if "embedding model" not in hint.text.lower()]
 
+    # Gate the sidebar hint: ANSI mode has no sidebar.
+    if getattr(config.ui, "mode", "tui") == "ansi":
+        pool = [hint for hint in pool if "sidebar" not in hint.text.lower()]
+
     return pool
 
 

@@ -353,9 +353,14 @@ class WaitingForInputEvent(SessionEvent):
 
 @dataclass(frozen=True, slots=True)
 class HintEvent(SessionEvent):
-    """A startup hint to display in the chat area."""
+    """A startup hint to display in the chat area.
+
+    ``icon`` defaults to the lightbulb used for real hints; other startup
+    info lines (e.g. the config file location) pass their own icon.
+    """
 
     text: str
+    icon: str = "💡"
 
 
 @dataclass(frozen=True, slots=True)

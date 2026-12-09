@@ -1210,8 +1210,8 @@ class HintBanner(Static):
     }
     """
 
-    def __init__(self, text: str) -> None:
-        super().__init__(f"💡 {text}")
+    def __init__(self, text: str, icon: str = "💡") -> None:
+        super().__init__(f"{icon} {text}")
 
 
 class ToolResultMessage(Vertical):
@@ -1462,10 +1462,10 @@ class ChatView(VerticalScroll):
         self._message_widgets.append(msg)
         self.scroll_end(animate=False)
 
-    def add_hint(self, text: str) -> None:
+    def add_hint(self, text: str, icon: str = "💡") -> None:
         """Mount a small dismissible hint banner at the bottom of the chat."""
         self._evict_if_needed()
-        banner = HintBanner(text)
+        banner = HintBanner(text, icon)
         self.mount(banner)
         self.scroll_end(animate=False)
 
