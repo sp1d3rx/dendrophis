@@ -113,10 +113,17 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
             self.call_later(lambda: self.action_open_settings(initial_tab=target_settings_tab))
 
     def _show_startup_hint(self) -> None:
-        """Publish a startup hint if one is available."""
-        from dendrophis.hints import pick_hint
+        """Publish a startup hint if one is available.
 
-        hint_text = pick_hint(self._session.config)
+        Runs in a worker thread: problem checks include a short network probe
+        of the embeddings endpoint, which must not block the UI.
+        """
+        self.run_worker(self._startup_hint_worker, thread=True, exclusive=True, exit_on_error=False)
+
+    def _startup_hint_worker(self) -> None:
+        from dendrophis.hints import check_problem, pick_hint
+
+        hint_text = check_problem(self._session.config) or pick_hint(self._session.config)
         if hint_text:
             self._event_bus.publish(HintEvent(text=hint_text))
 

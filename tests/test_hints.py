@@ -86,3 +86,111 @@ def test_hint_event_is_publishable() -> None:
 
     event = HintEvent(text="test hint")
     assert event.text == "test hint"
+
+
+# --- problem checks ---
+
+
+def test_check_ansi_mode(clean_state) -> None:
+    config = _config_with_embeddings()
+    config.ui.mode = "tui"
+    assert hints._check_ansi_mode(config) is None
+
+    config.ui.mode = "ansi"
+    hint = hints._check_ansi_mode(config)
+    assert hint is not None
+    assert "ANSI" in hint
+
+
+def test_check_memory_db_unwritable(clean_state, tmp_path) -> None:
+    config = _config_with_embeddings()
+    # A file where a directory should be -> mkdir fails
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    config.memory_db = str(blocker / "memory.db")
+    hint = hints._check_memory_db(config)
+    assert hint is not None
+    assert "isn't writable" in hint
+
+
+def test_check_memory_db_writable(clean_state, tmp_path) -> None:
+    config = _config_with_embeddings()
+    config.memory_db = str(tmp_path / "sub" / "memory.db")
+    assert hints._check_memory_db(config) is None
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+def test_probe_embeddings_unreachable(clean_state, monkeypatch) -> None:
+    config = _config_with_embeddings()
+
+    def _raise(*args, **kwargs):
+        raise ConnectionError("nope")
+
+    monkeypatch.setattr(hints.httpx, "get", _raise)
+    hint = hints._probe_embeddings(config)
+    assert hint is not None
+    assert "didn't respond" in hint
+
+
+def test_probe_embeddings_model_missing(clean_state, monkeypatch) -> None:
+    config = _config_with_embeddings()
+
+    def _fake_get(*args, **kwargs):
+        return _FakeResponse({"data": [{"id": "some-other-model"}]})
+
+    monkeypatch.setattr(hints.httpx, "get", _fake_get)
+    hint = hints._probe_embeddings(config)
+    assert hint is not None
+    assert "not found" in hint
+
+
+def test_probe_embeddings_healthy(clean_state, monkeypatch) -> None:
+    config = _config_with_embeddings()
+
+    def _fake_get(*args, **kwargs):
+        return _FakeResponse({"data": [{"id": config.memory.model}]})
+
+    monkeypatch.setattr(hints.httpx, "get", _fake_get)
+    assert hints._probe_embeddings(config) is None
+
+
+def test_probe_embeddings_skipped_when_unconfigured(clean_state, monkeypatch) -> None:
+    config = _config_without_embeddings()
+
+    def _raise(*args, **kwargs):
+        raise AssertionError("probe should not run when embeddings unconfigured")
+
+    monkeypatch.setattr(hints.httpx, "get", _raise)
+    assert hints._probe_embeddings(config) is None
+
+
+def test_check_problem_priority(clean_state, monkeypatch) -> None:
+    """Memory DB problem wins over ANSI mode and embedding probe."""
+    config = _config_with_embeddings()
+    config.ui.mode = "ansi"
+    blocker = clean_state.parent / "blocker-file"
+    blocker.write_text("x")
+    config.memory_db = str(blocker / "memory.db")
+
+    monkeypatch.setattr(hints.httpx, "get", lambda *a, **k: _FakeResponse({"data": [{"id": "other"}]}))
+    hint = hints.check_problem(config)
+    assert hint is not None
+    assert "isn't writable" in hint
+
+
+def test_check_problem_returns_none_when_healthy(clean_state, monkeypatch) -> None:
+    config = _config_with_embeddings()
+    config.ui.mode = "tui"
+    config.memory_db = str(clean_state.parent / "memory.db")
+    monkeypatch.setattr(hints.httpx, "get", lambda *a, **k: _FakeResponse({"data": [{"id": config.memory.model}]}))
+    assert hints.check_problem(config) is None

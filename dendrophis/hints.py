@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,86 @@ def _build_pool(config) -> list[Hint]:
         pool = [hint for hint in pool if "embedding model" not in hint.text.lower()]
 
     return pool
+
+
+def _check_memory_db(config) -> str | None:
+    """Problem check: memory DB path must be creatable and writable."""
+    db_path = Path(str(config.memory_db)).expanduser()
+    parent = db_path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        probe_file = parent / ".dendrophis_write_test"
+        probe_file.write_text("")
+        probe_file.unlink()
+    except OSError:
+        return (
+            f"Memory DB path {db_path} isn't writable — memories can't be saved. "
+            "Fix it in Settings \u2192 General & Tools."
+        )
+    if db_path.exists() and not os.access(db_path, os.W_OK):
+        return (
+            f"Memory DB {db_path} isn't writable — memories can't be saved. Fix it in Settings \u2192 General & Tools."
+        )
+    return None
+
+
+def _check_ansi_mode(config) -> str | None:
+    """Problem check: user fell back to ANSI mode; nudge toward the TUI."""
+    if getattr(config.ui, "mode", "tui") == "ansi":
+        return "Running in ANSI mode — set ui.mode: tui in your config for the full TUI experience."
+    return None
+
+
+def _probe_embeddings(config) -> str | None:
+    """Problem check: embeddings configured but endpoint unreachable or model missing.
+
+    Network-bound; callers should run this off the UI thread. Short timeout.
+    """
+    if not _embedding_configured(config):
+        return None  # "not configured" is handled by the rotating hint pool
+    memory = config.memory
+    base_url = str(memory.base_url).rstrip("/")
+    if not base_url.endswith("/v1"):
+        base_url += "/v1"
+    api_key = memory.api_key or config.llm.api_key or "dummy"
+    try:
+        response = httpx.get(
+            f"{base_url}/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=2.0,
+        )
+        response.raise_for_status()
+        model_ids = [entry.get("id", "") for entry in response.json().get("data", [])]
+    except Exception:
+        return (
+            f"Embeddings endpoint at {memory.base_url} didn't respond — memory search "
+            "will be degraded. Check the server or update Settings \u2192 General & Tools "
+            "\u2192 Memory Embeddings."
+        )
+    if memory.model and model_ids and memory.model not in model_ids:
+        available = ", ".join(model_ids[:3]) or "none"
+        return (
+            f"Embedding model '{memory.model}' not found at {memory.base_url} "
+            f"(available: {available}). Fix it in Settings \u2192 General & Tools "
+            "\u2192 Memory Embeddings."
+        )
+    return None
+
+
+def check_problem(config) -> str | None:
+    """Run state checks; return the first problem hint found, else None.
+
+    Cheap config checks run first; the network probe runs last.
+    """
+    for check in (_check_memory_db, _check_ansi_mode, _probe_embeddings):
+        try:
+            result = check(config)
+        except Exception as err:  # never let a hint check break startup
+            logger.debug("Hint check %s failed: %s", check.__name__, err)
+            result = None
+        if result:
+            return result
+    return None
 
 
 def pick_hint(config) -> str | None:
