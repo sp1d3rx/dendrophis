@@ -415,9 +415,7 @@ def _metadata_indicates_vlm(metadata: dict[str, Any]) -> bool:
     if isinstance(modalities, list) and any(str(m).lower() == "image" for m in modalities):
         return True
     tags = metadata.get("tags")
-    if isinstance(tags, list) and any(str(t).lower() in ("vision", "vlm", "multimodal") for t in tags):
-        return True
-    return False
+    return isinstance(tags, list) and any(str(t).lower() in ("vision", "vlm", "multimodal") for t in tags)
 
 
 # ---------------------------------------------------------------------------
@@ -521,10 +519,7 @@ async def _probe_param_status(
 
 
 # 1x1 transparent PNG, used to probe vision support.
-_TINY_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
-    "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-)
+_TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
 
 async def _probe_vlm_status(
@@ -655,9 +650,7 @@ async def calibrate_model(
             capabilities.rejected_params.append("cache_control")
             capabilities.test_errors["cache_control"] = error or "Unknown error"
         else:
-            capabilities.test_errors["cache_control"] = (
-                f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
-            )
+            capabilities.test_errors["cache_control"] = f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
 
         supported, status_code, error = await _probe_param_status(
             client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider
@@ -674,9 +667,7 @@ async def calibrate_model(
             )
 
         if not capabilities.supports_vlm:
-            vlm_ok, vlm_status, vlm_error = await _probe_vlm_status(
-                client, base_url, model_id, api_key, provider
-            )
+            vlm_ok, vlm_status, vlm_error = await _probe_vlm_status(client, base_url, model_id, api_key, provider)
             if vlm_ok:
                 capabilities.supports_vlm = True
             elif vlm_status in (400, 422):
@@ -684,9 +675,7 @@ async def calibrate_model(
                 capabilities.test_errors["vlm"] = vlm_error or "Unknown error"
             else:
                 # Server error / load failure / timeout: inconclusive, do not cache a negative.
-                capabilities.test_errors["vlm"] = (
-                    f"inconclusive (HTTP {vlm_status}): {vlm_error or 'Unknown error'}"
-                )
+                capabilities.test_errors["vlm"] = f"inconclusive (HTTP {vlm_status}): {vlm_error or 'Unknown error'}"
 
     model_lower = model_id.lower()
 

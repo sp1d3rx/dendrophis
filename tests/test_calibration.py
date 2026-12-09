@@ -249,13 +249,9 @@ def test_extract_capabilities_vlm_from_input_modalities_and_context_length():
 async def test_calibrate_model_probes_vlm_with_image():
     with tempfile.TemporaryDirectory() as temporary_directory:
         store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
-        respx.get("https://api.openai.com/v1/models").respond(
-            status_code=200, json={"data": [{"id": "some-model"}]}
-        )
+        respx.get("https://api.openai.com/v1/models").respond(status_code=200, json={"data": [{"id": "some-model"}]})
         # All probes succeed, including the 1x1-PNG vision probe.
-        respx.post("https://api.openai.com/v1/chat/completions").respond(
-            status_code=200, json={"choices": []}
-        )
+        respx.post("https://api.openai.com/v1/chat/completions").respond(status_code=200, json={"choices": []})
         caps = await calibrate_model(
             model_id="some-model",
             base_url="https://api.openai.com/v1",
@@ -271,9 +267,7 @@ async def test_calibrate_model_probes_vlm_with_image():
 async def test_calibrate_model_server_errors_are_inconclusive_not_negatives():
     with tempfile.TemporaryDirectory() as temporary_directory:
         store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
-        respx.get("https://api.openai.com/v1/models").respond(
-            status_code=200, json={"data": [{"id": "some-model"}]}
-        )
+        respx.get("https://api.openai.com/v1/models").respond(status_code=200, json={"data": [{"id": "some-model"}]})
         # Every probe fails with a 500 (e.g. model failed to load).
         respx.post("https://api.openai.com/v1/chat/completions").respond(
             status_code=500, json={"error": {"message": "model failed to load"}}
@@ -302,12 +296,8 @@ def test_extract_capabilities_prompt_cache_tag():
 async def test_calibrate_model_cache_control_success_marks_caching_supported():
     with tempfile.TemporaryDirectory() as temporary_directory:
         store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
-        respx.get("https://api.openai.com/v1/models").respond(
-            status_code=200, json={"data": [{"id": "some-model"}]}
-        )
-        respx.post("https://api.openai.com/v1/chat/completions").respond(
-            status_code=200, json={"choices": []}
-        )
+        respx.get("https://api.openai.com/v1/models").respond(status_code=200, json={"data": [{"id": "some-model"}]})
+        respx.post("https://api.openai.com/v1/chat/completions").respond(status_code=200, json={"choices": []})
         caps = await calibrate_model(
             model_id="some-model",
             base_url="https://api.openai.com/v1",
