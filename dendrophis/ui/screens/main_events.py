@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from dendrophis.context.tokenizer import count_tokens
 from dendrophis.events import (
     AppendProposalEvent,
     CompactionCompletedEvent,
@@ -27,6 +28,7 @@ from dendrophis.events import (
     StreamingFinishedEvent,
     StreamingStartedEvent,
     TextDeltaEvent,
+    ToolCallDeltaEvent,
     ToolCallStartEvent,
     ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
@@ -63,6 +65,7 @@ class MainScreenEventHandler:
     _session: Session
     _event_bus: EventBus
     _streaming: bool
+    _tool_call_stream_tokens: dict[int, int]
 
     def _setup_event_handlers(self) -> None:
         """Subscribe this screen to relevant events."""
@@ -109,6 +112,7 @@ class MainScreenEventHandler:
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
         """Handle streaming started events."""
         self._streaming = True
+        self._tool_call_stream_tokens.clear()
         self.query_one(InputBar).set_streaming(True)
         model_identifier = self._session.config.llm.model
         self.query_one(ChatView).start_assistant_message(model_id=model_identifier)
@@ -144,6 +148,19 @@ class MainScreenEventHandler:
     @listen
     def _on_tool_call_start(self, event: ToolCallStartEvent) -> None:
         self.query_one(ChatView).add_tool_placeholder(event.index, event.name, tool_call_id=event.id)
+
+    @listen
+    def _on_tool_call_delta(self, event: ToolCallDeltaEvent) -> None:
+        """Show a live token count while a tool call's arguments are still streaming.
+
+        Argument generation for large payloads (file writes, long commands)
+        can run tens of seconds with no visible output; without this the
+        placeholder sits static and looks hung. The count is replaced by the
+        real argument summary once execution starts.
+        """
+        token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + count_tokens(event.arguments_delta)
+        self._tool_call_stream_tokens[event.index] = token_estimate
+        self.query_one(ChatView).update_tool_call_progress(event.index, token_estimate)
 
     def _push_screen_later(self, screen_factory: Callable[[], Any]) -> None:
         """Schedule a screen push on the UI thread.
