@@ -102,7 +102,7 @@ class MainScreenEventHandler:
     @listen
     def _on_hint(self, event: HintEvent) -> None:
         """Display a startup hint in the chat area."""
-        self.query_one(ChatView).add_hint(event.text)
+        self.query_one(ChatView).add_hint(event.text, event.icon)
 
     @listen
     def _on_error(self, event: ErrorEvent) -> None:
