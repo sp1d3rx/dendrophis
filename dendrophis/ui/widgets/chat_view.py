@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
-from textual.events import Key
 from textual.message import Message
 from textual.widgets import Markdown, Static
 from textual.widgets.markdown import MarkdownFence
@@ -1198,7 +1197,7 @@ class SystemMessage(Static):
 
 
 class HintBanner(Static):
-    """Small dismissible hint shown once at startup."""
+    """Small hint banner shown once at startup."""
 
     DEFAULT_CSS = """
     HintBanner {
@@ -1209,18 +1208,10 @@ class HintBanner(Static):
         border-left: heavy $primary;
         height: auto;
     }
-    HintBanner:focus {
-        border-left: heavy $secondary;
-    }
     """
 
     def __init__(self, text: str) -> None:
-        super().__init__(f"💡 {text}  [dim](press esc to dismiss)[/dim]")
-
-    def on_key(self, event: Key) -> None:
-        if event.key == "escape":
-            self.remove()
-            event.stop()
+        super().__init__(f"💡 {text}")
 
 
 class ToolResultMessage(Vertical):
