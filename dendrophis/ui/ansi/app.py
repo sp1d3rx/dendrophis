@@ -557,6 +557,28 @@ class AnsiApp:
                     f"({injected_count}/{primer_info['file_count']} file(s) injected)"
                 )
 
+        self._spawn_task(self._show_startup_hint())
+
+    async def _show_startup_hint(self) -> None:
+        """Show a startup hint (problem check first, else rotating pool).
+
+        Runs the checks in a thread: they include a short network probe of
+        the embeddings endpoint which must not block the event loop.
+        """
+        from dendrophis.hints import check_problem, pick_hint
+
+        def _collect() -> str | None:
+            return check_problem(self._session.config) or pick_hint(self._session.config)
+
+        try:
+            hint_text = await asyncio.to_thread(_collect)
+        except Exception as hint_error:
+            self._on_debug_log(f"hint check failed: {hint_error}")
+            return
+        if hint_text:
+            self._ensure_newline()
+            self._writeln(f"{DIM}💡 {hint_text}{RESET}")
+
     async def _safe_fetch_models(self) -> None:
         with contextlib.suppress(Exception):
             await self._session.fetch_models()

@@ -105,10 +105,15 @@ def _check_memory_db(config) -> str | None:
 
 
 def _check_ansi_mode(config) -> str | None:
-    """Problem check: user fell back to ANSI mode; nudge toward the TUI."""
-    if getattr(config.ui, "mode", "tui") == "ansi":
-        return "Running in ANSI mode — set ui.mode: tui in your config for the full TUI experience."
-    return None
+    """Problem check: user fell back to ANSI mode; nudge toward the TUI (once)."""
+    if getattr(config.ui, "mode", "tui") != "ansi":
+        return None
+    state = _load_state()
+    if state.get("ansi_nudge_shown"):
+        return None
+    state["ansi_nudge_shown"] = True
+    _save_state(state)
+    return "Running in ANSI mode — set ui.mode: tui in your config for the full TUI experience."
 
 
 def _probe_embeddings(config) -> str | None:
@@ -180,8 +185,9 @@ def pick_hint(config) -> str | None:
 
     chosen = random.choice(unshown)
 
-    # Record it, keeping only the last 20 entries.
+    # Record it, keeping only the last 20 entries (preserving other state keys).
     shown.append(chosen.text)
-    _save_state({"shown": shown[-20:]})
+    state["shown"] = shown[-20:]
+    _save_state(state)
 
     return chosen.text

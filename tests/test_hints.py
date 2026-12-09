@@ -101,6 +101,9 @@ def test_check_ansi_mode(clean_state) -> None:
     assert hint is not None
     assert "ANSI" in hint
 
+    # Nudge is one-shot: second call returns None.
+    assert hints._check_ansi_mode(config) is None
+
 
 def test_check_memory_db_unwritable(clean_state, tmp_path) -> None:
     config = _config_with_embeddings()
