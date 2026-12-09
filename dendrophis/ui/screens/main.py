@@ -13,7 +13,7 @@ from textual.screen import Screen
 from textual.widgets import Footer, Header
 from textual.worker import WorkerState
 
-from dendrophis.events import ModelSwitchRequest, WaitingForInputEvent
+from dendrophis.events import HintEvent, ModelSwitchRequest, WaitingForInputEvent
 from dendrophis.ui.screens.main_autocomplete import MainScreenAutocomplete
 from dendrophis.ui.screens.main_commands import MainScreenCommands
 from dendrophis.ui.screens.main_events import MainScreenEventHandler
@@ -106,9 +106,19 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._setup_event_handlers()
         # Auto-load project primer if available (deferred so UI is ready)
         self.call_later(self._auto_load_primer)
+        # Show a startup hint (deferred so the chat UI is mounted first)
+        self.call_later(self._show_startup_hint)
         target_settings_tab = os.environ.get("DENDROPHIS_OPEN_SETTINGS")
         if target_settings_tab:
             self.call_later(lambda: self.action_open_settings(initial_tab=target_settings_tab))
+
+    def _show_startup_hint(self) -> None:
+        """Publish a startup hint if one is available."""
+        from dendrophis.hints import pick_hint
+
+        hint_text = pick_hint(self._session.config)
+        if hint_text:
+            self._event_bus.publish(HintEvent(text=hint_text))
 
     def _auto_load_primer(self) -> None:
         """Automatically load project primer on session start."""

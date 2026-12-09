@@ -341,6 +341,16 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 ],
             ),
             GroupSpec(
+                title="Memory Embeddings (OpenAI-compatible)",
+                columns=2,
+                fields=[
+                    FieldSpec(("memory", "base_url"), "Embeddings Base URL", WidgetKind.INPUT),
+                    FieldSpec(("memory", "api_key"), "Embeddings API Key", WidgetKind.INPUT),
+                    FieldSpec(("memory", "model"), "Embedding Model", WidgetKind.INPUT),
+                    FieldSpec(("memory", "dimension"), "Embedding Dimension", WidgetKind.INPUT, parse=parse_int),
+                ],
+            ),
+            GroupSpec(
                 title="Tools Execution Limits",
                 columns=2,
                 fields=[

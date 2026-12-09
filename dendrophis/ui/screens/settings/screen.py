@@ -647,6 +647,11 @@ class SettingsScreen(Screen):
         # Save General & Tools Settings
         set_nested(raw, ["memory_db"], self._get_val("memory_db"))
         set_nested(raw, ["debug_log"], self._get_val("debug_log"))
+        set_nested(raw, ["memory", "base_url"], self._get_val("memory_base_url"))
+        set_nested(raw, ["memory", "api_key"], self._get_val("memory_api_key"))
+        set_nested(raw, ["memory", "model"], self._get_val("memory_model"))
+        memory_dimension = parse_nullable_int("memory_dimension", "Embedding Dimension")
+        set_nested(raw, ["memory", "dimension"], memory_dimension)
         set_nested(raw, ["tools", "max_consecutive_failures"], max_consecutive_failures)
         set_nested(raw, ["tools", "parallel_tools"], self._get_bool("tools_parallel_tools"))
 
