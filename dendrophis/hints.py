@@ -152,6 +152,16 @@ def _probe_embeddings(config) -> str | None:
     return None
 
 
+def format_config_location(config_loader) -> str:
+    """Return 'config file loaded: <path>' with the home directory shortened to ~."""
+    path = Path(str(config_loader._path)).expanduser()
+    try:
+        display = f"~/{path.relative_to(Path.home())}"
+    except ValueError:
+        display = str(path)
+    return f"config file loaded: {display}"
+
+
 def check_problem(config) -> str | None:
     """Run state checks; return the first problem hint found, else None.
 

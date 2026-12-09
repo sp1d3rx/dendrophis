@@ -557,23 +557,27 @@ class AnsiApp:
                     f"({injected_count}/{primer_info['file_count']} file(s) injected)"
                 )
 
-        self._spawn_task(self._show_startup_hint())
+        self._spawn_task(self._show_startup_info())
 
-    async def _show_startup_hint(self) -> None:
-        """Show a startup hint (problem check first, else rotating pool).
+    async def _show_startup_info(self) -> None:
+        """Print the config file location, then a startup hint (problem check
+        first, else rotating pool).
 
-        Runs the checks in a thread: they include a short network probe of
-        the embeddings endpoint which must not block the event loop.
+        Checks run in a thread: they include a short network probe of the
+        embeddings endpoint which must not block the event loop.
         """
-        from dendrophis.hints import check_problem, pick_hint
-
-        def _collect() -> str | None:
-            return check_problem(self._session.config) or pick_hint(self._session.config)
+        from dendrophis.hints import check_problem, format_config_location, pick_hint
 
         try:
+            self._ensure_newline()
+            self._writeln(f"{DIM}{format_config_location(self._session.config_loader)}{RESET}")
+
+            def _collect() -> str | None:
+                return check_problem(self._session.config) or pick_hint(self._session.config)
+
             hint_text = await asyncio.to_thread(_collect)
         except Exception as hint_error:
-            self._on_debug_log(f"hint check failed: {hint_error}")
+            self._on_debug_log(f"startup info failed: {hint_error}")
             return
         if hint_text:
             self._ensure_newline()

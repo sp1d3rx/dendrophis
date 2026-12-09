@@ -121,7 +121,10 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self.run_worker(self._startup_hint_worker, thread=True, exclusive=True, exit_on_error=False)
 
     def _startup_hint_worker(self) -> None:
-        from dendrophis.hints import check_problem, pick_hint
+        from dendrophis.hints import check_problem, format_config_location, pick_hint
+
+        config_line = format_config_location(self._session.config_loader)
+        self._event_bus.publish(HintEvent(text=config_line))
 
         hint_text = check_problem(self._session.config) or pick_hint(self._session.config)
         if hint_text:
