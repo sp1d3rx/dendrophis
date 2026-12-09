@@ -1,13 +1,25 @@
-"""Readline-backed prompt reader with history, multi-line continuations, and completion."""
+"""Readline-backed prompt reader with history, multi-line continuations, and completion.
+
+Completion behavior:
+- ``/`` and ``@`` tokens complete (slash commands + skills, file paths).
+- Matches are returned bare so repeated Tab cycles/lists all options; a
+  unique completion gets a trailing space appended automatically.
+- ``ghost_suffix`` / ``accept_ghost()`` expose the single best completion for
+  an inline hint. NOTE: stock readline on macOS is libedit, which has no
+  per-keystroke hook and never fires the display-matches hook, so a live
+  grey hint needs an app-driven line editor (see ANSI REPL input path).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from dendrophis.ui.ansi.line_editor import LineEditor
 from dendrophis.ui.common import find_matching_files
 from dendrophis.utils import ensure_secure_dir, ensure_secure_file
 
@@ -41,8 +53,24 @@ class AnsiInputReader:
         self._history_path = history_path or (Path.home() / ".config" / "dendrophis" / "ansi_history")
         self._completion_matches: list[str] = []
         self._readline_module = None
+        self._ghost_suffix = ""
+        self._line_editor: LineEditor | None = None
         if input_fn is None:
             self._configure_readline()
+
+    def _use_line_editor(self) -> bool:
+        """True when the cbreak line editor should own input (TTY stdin)."""
+        return bool(getattr(sys.stdin, "isatty", lambda: False)())
+
+    def _ensure_line_editor(self) -> LineEditor | None:
+        if self._line_editor is None:
+            self._line_editor = LineEditor(
+                commands_provider=self._commands_provider,
+                skill_names_provider=self._skill_names_provider,
+                history_path=self._history_path,
+                output_stream=sys.stdout,
+            )
+        return self._line_editor
 
     def _configure_readline(self) -> None:
         try:
@@ -57,6 +85,7 @@ class AnsiInputReader:
         readline_mod.set_history_length(_HISTORY_LIMIT)
         readline_mod.set_completer_delims(" \t\n")
         readline_mod.set_completer(self._complete_token)
+        readline_mod.set_pre_input_hook(self._reset_completion_state)
 
         doc_text = getattr(readline_mod, "__doc__", "") or ""
         if "libedit" in doc_text:
@@ -64,8 +93,16 @@ class AnsiInputReader:
         else:
             readline_mod.parse_and_bind("tab: complete")
 
+    def _reset_completion_state(self) -> None:
+        """Called by readline before each new input line."""
+        self._completion_matches = []
+        self._ghost_suffix = ""
+
     def save_history(self) -> None:
-        """Persist readline history to disk with restricted permissions."""
+        """Persist history to disk with restricted permissions."""
+        if self._line_editor is not None:
+            self._line_editor.save_history()
+            return
         if self._readline_module is None:
             return
         with contextlib.suppress(OSError):
@@ -73,30 +110,61 @@ class AnsiInputReader:
             self._readline_module.write_history_file(str(self._history_path))
             ensure_secure_file(self._history_path)
 
+    def _all_completions(self) -> list[str]:
+        all_commands = list(self._commands_provider()) if self._commands_provider is not None else []
+        if self._skill_names_provider is not None:
+            for skill_name in self._skill_names_provider():
+                slash_skill = f"/{skill_name}"
+                if slash_skill not in all_commands:
+                    all_commands.append(slash_skill)
+        return all_commands
+
     def _complete_token(self, text: str, state: int) -> str | None:
         if state == 0:
             line_buffer = self._readline_module.get_line_buffer() if self._readline_module else text
             stripped_buffer = line_buffer.lstrip()
             if text.startswith("/") or (stripped_buffer.startswith("/") and " " not in stripped_buffer):
-                all_commands = list(self._commands_provider()) if self._commands_provider is not None else []
-                if self._skill_names_provider is not None:
-                    for skill_name in self._skill_names_provider():
-                        slash_skill = f"/{skill_name}"
-                        if slash_skill not in all_commands:
-                            all_commands.append(slash_skill)
                 self._completion_matches = [
-                    command_item + " " for command_item in all_commands if command_item.startswith(text)
+                    command_item for command_item in self._all_completions() if command_item.startswith(text)
                 ]
             elif text.startswith("@"):
                 file_prefix = text[1:]
                 matched_files = find_matching_files(file_prefix, limit=20)
-                self._completion_matches = [f"@{matched_path} " for matched_path in matched_files]
+                self._completion_matches = [f"@{matched_path}" for matched_path in matched_files]
             else:
                 self._completion_matches = []
 
+            self._ghost_suffix = ""
+            if len(self._completion_matches) == 1:
+                unique_match = self._completion_matches[0]
+                if unique_match.startswith(text) and len(unique_match) > len(text):
+                    self._ghost_suffix = unique_match[len(text) :]
+
         if state < len(self._completion_matches):
-            return self._completion_matches[state]
+            match = self._completion_matches[state]
+            # Unique completions get a trailing space so the line is ready for Enter.
+            if state == 0 and len(self._completion_matches) == 1 and not match.endswith(" "):
+                return match + " "
+            return match
         return None
+
+    @property
+    def ghost_suffix(self) -> str:
+        """Suffix of the unique inline completion hint (empty when none)."""
+        return self._ghost_suffix
+
+    def accept_ghost(self) -> str | None:
+        """Insert the ghost suffix into the readline line buffer.
+
+        Returns the accepted suffix, or None when no hint is active.
+        """
+        if self._readline_module is None or not self._ghost_suffix:
+            return None
+        accepted_suffix = self._ghost_suffix
+        self._readline_module.insert_text(accepted_suffix)
+        self._readline_module.redisplay()
+        self._ghost_suffix = ""
+        return accepted_suffix
 
     async def read_prompt(self, prompt_label: str) -> str:
         """Read a single or multi-line user prompt off the asyncio event loop.
@@ -105,7 +173,7 @@ class AnsiInputReader:
         - Trailing ``\\`` on a line to continue onto the next line.
         - Starting with ``\"\"\"`` or ``'''`` to enter a multi-line block until matching delimiter.
         """
-        first_line = await asyncio.to_thread(self._input_fn, prompt_label)
+        first_line = await asyncio.to_thread(self._read_one_line, prompt_label)
 
         stripped_first = first_line.strip()
         for fence_delimiter in ('"""', "'''"):
@@ -115,7 +183,7 @@ class AnsiInputReader:
                     return remainder[: -len(fence_delimiter)].strip()
                 collected_lines = [first_line[first_line.find(fence_delimiter) + len(fence_delimiter) :]]
                 while True:
-                    next_line = await asyncio.to_thread(self._input_fn, "... ")
+                    next_line = await asyncio.to_thread(self._read_one_line, "... ")
                     if next_line.rstrip().endswith(fence_delimiter):
                         closing_part = next_line.rstrip()[: -len(fence_delimiter)]
                         if closing_part:
@@ -128,10 +196,21 @@ class AnsiInputReader:
         current_line = first_line
         while current_line.endswith("\\"):
             collected_lines.append(current_line[:-1])
-            current_line = await asyncio.to_thread(self._input_fn, "... ")
+            current_line = await asyncio.to_thread(self._read_one_line, "... ")
         collected_lines.append(current_line)
         return "\n".join(collected_lines)
 
+    def _read_one_line(self, prompt_label: str) -> str:
+        """Read one line: cbreak line editor on TTYs, else the injected/plain input."""
+        if self._input_fn is not input:
+            return self._input_fn(prompt_label)
+        if self._use_line_editor():
+            editor = self._ensure_line_editor()
+            line = editor.read_line(prompt_label)
+            editor.add_history(line.strip())
+            return line
+        return self._input_fn(prompt_label)
+
     async def read_line(self, prompt_label: str) -> str:
         """Read a single raw answer line (used for confirmation prompts)."""
-        return await asyncio.to_thread(self._input_fn, prompt_label)
+        return await asyncio.to_thread(self._read_one_line, prompt_label)

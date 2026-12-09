@@ -211,6 +211,28 @@ async def test_input_reader_multiline_continuations_and_fences(tmp_path: Path) -
     assert fenced_block == "start block\nmiddle line\nend block"
 
 
+def test_completer_returns_bare_matches_and_unique_trailing_space(tmp_path: Path) -> None:
+    """Regression: matches must be bare (no trailing space) so repeated Tab lists all
+    options; only a unique completion gets the trailing space."""
+    reader = AnsiInputReader(
+        commands_provider=lambda: ["/help", "/status", "/sessions"],
+        history_path=tmp_path / "history",
+    )
+    # Force the readline-less path: completer falls back to the passed text.
+    reader._readline_module = None
+
+    # Multiple matches: bare, cycleable.
+    assert reader._complete_token("/s", 0) == "/status"
+    assert reader._complete_token("/s", 1) == "/sessions"
+    assert reader._complete_token("/s", 2) is None
+    assert reader.ghost_suffix == ""
+
+    # Unique match: trailing space appended, ghost suffix tracks the remainder.
+    reader._complete_token("/he", 0)
+    assert reader._complete_token("/he", 0) == "/help "
+    assert reader.ghost_suffix == "lp"
+
+
 def test_resolve_at_file_references(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     sample_file = tmp_path / "notes.txt"
@@ -218,6 +240,92 @@ def test_resolve_at_file_references(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     resolved = resolve_at_file_references("Please inspect @notes.txt and @missing.txt")
     assert resolved == [Path("notes.txt")]
+
+
+@pytest.mark.asyncio
+async def test_startup_info_completes_before_first_prompt(tmp_path: Path) -> None:
+    """Regression: startup info output must finish before the first prompt,
+    otherwise writes to stdout stomp the readline prompt line."""
+    loader = _make_config_loader(tmp_path)
+    event_log: list[str] = []
+
+    def scripted_input(_prompt: str) -> str:
+        event_log.append("prompt")
+        return "/quit"
+
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=scripted_input,
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    ansi_app._session.fetch_models = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+
+    async def slow_startup_info() -> None:
+        await asyncio.sleep(0.02)
+        event_log.append("startup_info")
+
+    ansi_app._show_startup_info = slow_startup_info  # type: ignore[method-assign]
+    try:
+        await ansi_app.run_async()
+    finally:
+        ansi_app._events.unsubscribe_all()
+        ansi_app._event_bus.shutdown(wait=False)
+
+    assert event_log == ["startup_info", "prompt"]
+
+
+@pytest.mark.asyncio
+async def test_sigint_at_prompt_requires_second_press_to_exit(tmp_path: Path) -> None:
+    """Ctrl+C at the prompt: first press warns, second press exits."""
+    import signal as signal_module
+
+    loader = _make_config_loader(tmp_path)
+    captured_handler: dict[str, Any] = {}
+    prompt_ready = asyncio.Event()
+
+    def scripted_input(_prompt: str) -> str:
+        prompt_ready.set()
+        return ""
+
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=scripted_input,
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    ansi_app._session.fetch_models = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+    ansi_app._show_startup_info = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+
+    running_loop = asyncio.get_running_loop()
+    original_add_signal = running_loop.add_signal_handler
+
+    def add_signal_handler_capturing(signal_number: int, callback: Any) -> None:
+        if signal_number == signal_module.SIGINT:
+            captured_handler["callback"] = callback
+        original_add_signal(signal_number, callback)
+
+    running_loop.add_signal_handler = add_signal_handler_capturing  # type: ignore[method-assign]
+    try:
+        run_task = asyncio.create_task(ansi_app.run_async())
+        await prompt_ready.wait()
+        await asyncio.sleep(0)  # let the app reach the blocking prompt read
+
+        sigint_callback = captured_handler["callback"]
+        sigint_callback()  # first Ctrl+C: warn + arm
+        assert not ansi_app._should_exit
+        assert "Press Ctrl+C twice" in output_buffer.getvalue()
+
+        sigint_callback()  # second Ctrl+C: exit
+        await asyncio.wait_for(run_task, timeout=5)
+        assert ansi_app._should_exit
+        assert "Exiting" in output_buffer.getvalue()
+    finally:
+        running_loop.add_signal_handler = original_add_signal  # type: ignore[method-assign]
+        ansi_app._events.unsubscribe_all()
+        ansi_app._event_bus.shutdown(wait=False)
 
 
 @pytest.mark.asyncio
