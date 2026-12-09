@@ -371,6 +371,7 @@ class AnsiApp:
         )
 
         self._approval_lock = asyncio.Lock()
+        self._startup_info_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._tag_filter = _StreamTagFilter()
         self._md_streamer = AnsiMarkdownStreamer(enabled=True)
@@ -392,6 +393,7 @@ class AnsiApp:
         # Active in-flight tools for transient 1-line status
         self._in_flight_tools: list[tuple[str, str]] = []
         self._should_exit = False
+        self._sigint_pending = False
 
     # ── Output primitives ─────────────────────────────────────────────────────
 
@@ -491,8 +493,20 @@ class AnsiApp:
                 self._session.cancel_streaming()
                 self._close_active_stream_block()
                 self._in_flight_tools.clear()
+                self._sigint_pending = False
                 self._ensure_newline()
                 self._writeln(f"{YELLOW}^C Interrupted generation.{RESET}")
+                return
+            if self._sigint_pending:
+                # Second Ctrl+C at the prompt: save session and exit.
+                self._sigint_pending = False
+                self._should_exit = True
+                self._ensure_newline()
+                self._writeln(f"{YELLOW}^C Exiting...{RESET}")
+                return
+            self._sigint_pending = True
+            self._ensure_newline()
+            self._writeln(f"{YELLOW}Press Ctrl+C twice (or /quit) to exit.{RESET}")
 
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
             running_loop.add_signal_handler(signal.SIGINT, _handle_sigint)
@@ -557,7 +571,7 @@ class AnsiApp:
                     f"({injected_count}/{primer_info['file_count']} file(s) injected)"
                 )
 
-        self._spawn_task(self._show_startup_info())
+        self._startup_info_task = self._spawn_task(self._show_startup_info())
 
     async def _show_startup_info(self) -> None:
         """Print the config file location, then a startup hint (problem check
@@ -632,6 +646,14 @@ class AnsiApp:
         return f"\n{pct_prefix}> "
 
     async def _repl_loop(self) -> None:
+        # Let startup info (config path + hint) finish before the first prompt:
+        # writing to stdout mid-readline stomps the prompt line.
+        if self._startup_info_task is not None:
+            startup_info_task = self._startup_info_task
+            self._startup_info_task = None
+            with contextlib.suppress(BaseException):
+                await startup_info_task
+
         while not self._should_exit:
             try:
                 raw_input = await self._reader.read_prompt(self._build_prompt_label())
@@ -641,6 +663,8 @@ class AnsiApp:
 
             stripped_input = raw_input.strip()
             if not stripped_input:
+                # Empty Enter resets the pending second-Ctrl+C exit state.
+                self._sigint_pending = False
                 continue
 
             if stripped_input.startswith("/"):
@@ -708,7 +732,7 @@ class AnsiApp:
             help_lines.append(f"  {spec.usage:<22} {desc_text}")
         help_lines.append(
             f'{DIM}Tips: @path/to/file attaches file content; trailing \\ or """ starts multi-line input; '
-            f"Ctrl+C interrupts streaming.{RESET}"
+            f"Ctrl+C interrupts streaming; Ctrl+C twice (or /quit) exits.{RESET}"
         )
         self._ensure_newline()
         self._writeln("\n".join(help_lines))
