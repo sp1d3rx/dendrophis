@@ -236,6 +236,9 @@ def test_tool_call_delta_shows_live_token_count_and_resets_per_stream() -> None:
     host.query_one = lambda widget_type: fake_chat if widget_type is ChatView else FakeInputBar()
 
     host._on_streaming_started(StreamingStartedEvent(user_message="write a file"))
+    # Regression pin: streaming start must create the assistant bubble, else all
+    # deltas/placeholders are dropped and the UI looks hung until tool-call done.
+    assert ("assistant_start", True) in fake_chat.calls
     host._on_tool_call_start(ToolCallStartEvent(index=0, id="call_1", name="write_file"))
 
     host._on_tool_call_delta(ToolCallDeltaEvent(index=0, arguments_delta='{"path": "big.py", "content": "' + "x" * 400))

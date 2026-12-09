@@ -120,6 +120,8 @@ class MainScreenEventHandler:
         self._streaming = True
         self._reset_tool_call_progress_state()
         self.query_one(InputBar).set_streaming(True)
+        model_identifier = self._session.config.llm.model
+        self.query_one(ChatView).start_assistant_message(model_id=model_identifier)
 
     def _reset_tool_call_progress_state(self) -> None:
         """Clear per-stream tool-call progress tracking (indices restart at 0 each turn)."""
@@ -160,8 +162,6 @@ class MainScreenEventHandler:
     def _on_tool_call_done(self, event: ToolCallDoneEvent) -> None:
         """Stop progress tracking once a tool call's arguments are complete."""
         self._stop_tool_call_generating_timer(event.tool_call.index)
-        model_identifier = self._session.config.llm.model
-        self.query_one(ChatView).start_assistant_message(model_id=model_identifier)
 
     @listen
     def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
