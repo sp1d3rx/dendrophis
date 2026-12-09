@@ -652,6 +652,8 @@ class AssistantMessage(Vertical):
         self._last_status_widget: InlineToolStatus | None = None
         # Maps tool call index → placeholder status widget, for updating once args arrive
         self._tool_status_by_index: dict[int, InlineToolStatus] = {}
+        # Maps tool call index → tool name, so streaming progress re-labels keep the name
+        self._tool_names_by_index: dict[int, str] = {}
         # Maps tool call ID → placeholder status widget, for placing results inline under tool calls
         self._tool_status_by_id: dict[str, InlineToolStatus] = {}
         self._finalized: bool = False
@@ -958,6 +960,7 @@ class AssistantMessage(Vertical):
 
         status = InlineToolStatus(f"⚙ {tool_name} [dim]…[/dim]")
         self._tool_status_by_index[index] = status
+        self._tool_names_by_index[index] = tool_name
         if tool_call_id:
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status
@@ -967,6 +970,21 @@ class AssistantMessage(Vertical):
         self._markdown = new_md
 
         self.mount(status, new_md)
+
+    def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
+        """Re-label a streaming tool placeholder with a live token count.
+
+        While the model generates a tool call's arguments the placeholder
+        would otherwise sit static for the whole generation window — tens of
+        seconds for large payloads — and look hung. The running token estimate
+        proves the stream is alive. Once execution starts, ``add_inline_status``
+        replaces it with the real argument summary.
+        """
+        status = self._tool_status_by_index.get(index)
+        if status is None or self._finalized:
+            return
+        tool_name = self._tool_names_by_index.get(index, "")
+        status.update(f"⚙ {tool_name} … [dim]{token_estimate:,} tok[/dim]")
 
     def add_inline_status(
         self, tool_name: str, description: str, arguments: str, index: int = -1, tool_call_id: str | None = None
@@ -1417,6 +1435,11 @@ class ChatView(VerticalScroll):
         if self._active_bubble:
             self._active_bubble.add_tool_placeholder(index, tool_name, tool_call_id)
             self._throttled_scroll_end()
+
+    def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
+        """Show live token-count progress for a tool call whose args are still streaming."""
+        if self._active_bubble:
+            self._active_bubble.update_tool_call_progress(index, token_estimate)
 
     def add_tool_status(
         self,

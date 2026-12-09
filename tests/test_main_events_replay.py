@@ -31,7 +31,7 @@ class FakeChat:
     def add_user_message(self, content: str) -> None:
         self.calls.append(("user", content))
 
-    def start_assistant_message(self, loading: bool = True) -> None:
+    def start_assistant_message(self, model_id: str = "", loading: bool = True) -> None:
         self.calls.append(("assistant_start", loading))
 
     def append_reasoning_delta(self, reasoning: str) -> None:
@@ -66,6 +66,12 @@ class FakeChat:
 
     def add_system_message(self, content: str) -> None:
         self.calls.append(("system", content))
+
+    def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
+        self.calls.append(("tool_placeholder", index, tool_name, tool_call_id))
+
+    def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
+        self.calls.append(("tool_progress", index, token_estimate))
 
 
 def make_host(messages: list) -> MainScreenEventHandler:
@@ -193,8 +199,55 @@ def test_push_screen_later_constructs_at_push_time_not_schedule_time() -> None:
 
 
 def test_dead_noop_handlers_removed() -> None:
-    assert not hasattr(MainScreenEventHandler, "_on_tool_call_delta")
+    # _on_tool_call_delta used to be a dead no-op; it now drives the live
+    # tool-call token progress display (see test_tool_call_delta_*).
     assert not hasattr(MainScreenEventHandler, "_on_tool_execution_finished")
+
+
+def test_tool_call_delta_shows_live_token_count_and_resets_per_stream() -> None:
+    from collections import deque
+
+    from dendrophis.events import (
+        StreamingStartedEvent,
+        ToolCallDeltaEvent,
+        ToolCallStartEvent,
+    )
+    from dendrophis.ui.widgets.chat_view import ChatView
+
+    host = MainScreenEventHandler.__new__(MainScreenEventHandler)
+    host._session = SimpleNamespace(config=SimpleNamespace(llm=SimpleNamespace(model="test-model")))
+    host._debug_widget = FakeDebug()
+    host._input_queue = deque()
+    host._tool_call_stream_tokens = {}
+    fake_chat = FakeChat()
+
+    class FakeInputBar:
+        def set_streaming(self, _value: bool) -> None:  # no-op
+            pass
+
+    host.query = lambda _widget_type: []
+    host.query_one = lambda widget_type: fake_chat if widget_type is ChatView else FakeInputBar()
+
+    host._on_streaming_started(StreamingStartedEvent(user_message="write a file"))
+    host._on_tool_call_start(ToolCallStartEvent(index=0, id="call_1", name="write_file"))
+
+    host._on_tool_call_delta(ToolCallDeltaEvent(index=0, arguments_delta='{"path": "big.py", "content": "' + "x" * 400))
+    progress_calls = [call for call in fake_chat.calls if call[0] == "tool_progress"]
+    assert len(progress_calls) == 1
+    assert progress_calls[0][1] == 0  # index forwarded
+    first_count = progress_calls[0][2]
+    assert first_count > 0
+
+    # Further deltas accumulate upward.
+    host._on_tool_call_delta(ToolCallDeltaEvent(index=0, arguments_delta='"}' + "y" * 400))
+    progress_calls = [call for call in fake_chat.calls if call[0] == "tool_progress"]
+    assert progress_calls[-1][2] > first_count
+
+    # A new stream resets the per-index counters (indices restart at 0 each turn).
+    host._on_streaming_started(StreamingStartedEvent(user_message="again"))
+    host._on_tool_call_delta(ToolCallDeltaEvent(index=0, arguments_delta="hi"))
+    progress_calls = [call for call in fake_chat.calls if call[0] == "tool_progress"]
+    assert progress_calls[-1][2] < first_count
 
 
 def test_all_screen_push_handlers_use_shared_helper() -> None:
@@ -270,3 +323,29 @@ def test_compaction_events_rendered_as_inline_tool_calls() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_assistant_message_progress_relabel_uses_stored_tool_name() -> None:
+    from dendrophis.ui.widgets.chat_view import AssistantMessage
+
+    class FakeStatus:
+        def __init__(self) -> None:
+            self.text = ""
+
+        def update(self, text: str) -> None:
+            self.text = text
+
+    bubble = AssistantMessage.__new__(AssistantMessage)
+    bubble._finalized = False
+    bubble._tool_status_by_index = {0: FakeStatus()}
+    bubble._tool_names_by_index = {0: "write_file"}
+
+    bubble.update_tool_call_progress(0, 1234)
+    assert "write_file" in bubble._tool_status_by_index[0].text
+    assert "1,234" in bubble._tool_status_by_index[0].text
+
+    # Unknown index or finalized bubble: no-op, no crash.
+    bubble.update_tool_call_progress(99, 10)
+    bubble._finalized = True
+    bubble.update_tool_call_progress(0, 99)
+    assert "99" not in bubble._tool_status_by_index[0].text

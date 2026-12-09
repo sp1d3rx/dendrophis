@@ -72,6 +72,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._session = session
         self._event_bus = event_bus
         self._streaming = False
+        # Running token estimate per streaming tool call index (progress display)
+        self._tool_call_stream_tokens: dict[int, int] = {}
         self._input_queue: deque[InputBar.Submitted] = deque(maxlen=10)
         self._debug_widget = DebugLogWidget()
 
