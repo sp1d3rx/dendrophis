@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from dendrophis.events import (
     StreamingStartedEvent,
     TextDeltaEvent,
     ToolCallDeltaEvent,
+    ToolCallDoneEvent,
     ToolCallStartEvent,
     ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
@@ -66,6 +68,10 @@ class MainScreenEventHandler:
     _event_bus: EventBus
     _streaming: bool
     _tool_call_stream_tokens: dict[int, int]
+    # Per-index wall-clock generation state for tool calls still streaming args
+    _tool_call_started_at: dict[int, float]
+    _tool_call_generating_timers: dict[int, object]
+    _tool_call_saw_delta: set[int]
 
     def _setup_event_handlers(self) -> None:
         """Subscribe this screen to relevant events."""
@@ -112,8 +118,48 @@ class MainScreenEventHandler:
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
         """Handle streaming started events."""
         self._streaming = True
-        self._tool_call_stream_tokens.clear()
+        self._reset_tool_call_progress_state()
         self.query_one(InputBar).set_streaming(True)
+
+    def _reset_tool_call_progress_state(self) -> None:
+        """Clear per-stream tool-call progress tracking (indices restart at 0 each turn)."""
+        for timer in self._tool_call_generating_timers.values():
+            with contextlib.suppress(Exception):
+                timer.stop()
+        self._tool_call_generating_timers.clear()
+        self._tool_call_stream_tokens.clear()
+        self._tool_call_started_at.clear()
+        self._tool_call_saw_delta.clear()
+
+    def _start_tool_call_generating_timer(self, index: int) -> None:
+        """Begin ticking an elapsed-time indicator for a tool call that is slow to stream.
+
+        Providers like oMLX buffer the whole tool-call payload into a single
+        SSE chunk, so a token count has nothing to tick between. After a short
+        grace period without deltas, show wall-clock generation time instead so
+        the placeholder never looks hung.
+        """
+        self._tool_call_started_at[index] = time.monotonic()
+        self._tool_call_saw_delta.discard(index)
+
+        def _tick() -> None:
+            if index in self._tool_call_generating_timers and not self._tool_call_saw_delta:
+                elapsed = time.monotonic() - self._tool_call_started_at.get(index, time.monotonic())
+                self.query_one(ChatView).update_tool_call_generating(index, elapsed)
+
+        timer = self.set_interval(1.0, _tick)
+        self._tool_call_generating_timers[index] = timer
+
+    def _stop_tool_call_generating_timer(self, index: int) -> None:
+        timer = self._tool_call_generating_timers.pop(index, None)
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.stop()
+
+    @listen
+    def _on_tool_call_done(self, event: ToolCallDoneEvent) -> None:
+        """Stop progress tracking once a tool call's arguments are complete."""
+        self._stop_tool_call_generating_timer(event.tool_call.index)
         model_identifier = self._session.config.llm.model
         self.query_one(ChatView).start_assistant_message(model_id=model_identifier)
 
@@ -121,6 +167,7 @@ class MainScreenEventHandler:
     def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
         """Handle streaming finished events."""
         self._streaming = False
+        self._reset_tool_call_progress_state()
         self.query_one(InputBar).set_streaming(False)
         chat = self.query_one(ChatView)
         chat.remove_retry_status()
@@ -148,6 +195,7 @@ class MainScreenEventHandler:
     @listen
     def _on_tool_call_start(self, event: ToolCallStartEvent) -> None:
         self.query_one(ChatView).add_tool_placeholder(event.index, event.name, tool_call_id=event.id)
+        self._start_tool_call_generating_timer(event.index)
 
     @listen
     def _on_tool_call_delta(self, event: ToolCallDeltaEvent) -> None:
@@ -156,8 +204,12 @@ class MainScreenEventHandler:
         Argument generation for large payloads (file writes, long commands)
         can run tens of seconds with no visible output; without this the
         placeholder sits static and looks hung. The count is replaced by the
-        real argument summary once execution starts.
+        real argument summary once execution starts. On providers that buffer
+        the whole payload into one chunk the first delta cancels the elapsed
+        timer and lands the final count immediately.
         """
+        self._tool_call_saw_delta.add(event.index)
+        self._stop_tool_call_generating_timer(event.index)
         token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + count_tokens(event.arguments_delta)
         self._tool_call_stream_tokens[event.index] = token_estimate
         self.query_one(ChatView).update_tool_call_progress(event.index, token_estimate)

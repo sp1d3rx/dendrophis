@@ -986,6 +986,20 @@ class AssistantMessage(Vertical):
         tool_name = self._tool_names_by_index.get(index, "")
         status.update(f"⚙ {tool_name} … [dim]{token_estimate:,} tok[/dim]")
 
+    def update_tool_call_generating(self, index: int, elapsed_seconds: float) -> None:
+        """Re-label a streaming tool placeholder with an elapsed-time indicator.
+
+        Fallback for providers (e.g. oMLX) that buffer the whole tool-call
+        payload into one SSE chunk: no incremental deltas means no token count
+        to tick, so show wall-clock generation time instead. Same lifecycle as
+        ``update_tool_call_progress``.
+        """
+        status = self._tool_status_by_index.get(index)
+        if status is None or self._finalized:
+            return
+        tool_name = self._tool_names_by_index.get(index, "")
+        status.update(f"⚙ {tool_name} … [dim]generating ({elapsed_seconds:.0f}s)[/dim]")
+
     def add_inline_status(
         self, tool_name: str, description: str, arguments: str, index: int = -1, tool_call_id: str | None = None
     ) -> None:
@@ -1440,6 +1454,11 @@ class ChatView(VerticalScroll):
         """Show live token-count progress for a tool call whose args are still streaming."""
         if self._active_bubble:
             self._active_bubble.update_tool_call_progress(index, token_estimate)
+
+    def update_tool_call_generating(self, index: int, elapsed_seconds: float) -> None:
+        """Show elapsed-time progress for a tool call whose args are still streaming."""
+        if self._active_bubble:
+            self._active_bubble.update_tool_call_generating(index, elapsed_seconds)
 
     def add_tool_status(
         self,

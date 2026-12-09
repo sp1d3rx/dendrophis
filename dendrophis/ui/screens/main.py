@@ -74,6 +74,10 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._streaming = False
         # Running token estimate per streaming tool call index (progress display)
         self._tool_call_stream_tokens: dict[int, int] = {}
+        # Wall-clock generation state for tool calls still streaming args
+        self._tool_call_started_at: dict[int, float] = {}
+        self._tool_call_generating_timers: dict[int, Any] = {}
+        self._tool_call_saw_delta: set[int] = set()
         self._input_queue: deque[InputBar.Submitted] = deque(maxlen=10)
         self._debug_widget = DebugLogWidget()
 
