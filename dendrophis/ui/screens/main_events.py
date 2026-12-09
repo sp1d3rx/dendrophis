@@ -20,6 +20,7 @@ from dendrophis.events import (
     ContextUpdatedEvent,
     EditProposalEvent,
     ErrorEvent,
+    HintEvent,
     ModelSwitchedEvent,
     MultipleChoiceRequestEvent,
     PrimerScreenRequest,
@@ -97,6 +98,11 @@ class MainScreenEventHandler:
         """Handle reasoning delta events."""
         self._note_stream_activity()
         self.query_one(ChatView).append_reasoning_delta(event.delta)
+
+    @listen
+    def _on_hint(self, event: HintEvent) -> None:
+        """Display a startup hint in the chat area."""
+        self.query_one(ChatView).add_hint(event.text)
 
     @listen
     def _on_error(self, event: ErrorEvent) -> None:

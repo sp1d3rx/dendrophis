@@ -352,6 +352,13 @@ class WaitingForInputEvent(SessionEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class HintEvent(SessionEvent):
+    """A startup hint to display in the chat area."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class SessionResetEvent(SessionEvent):
     """Notification emitted after session context and stats have been reset."""
 
@@ -905,6 +912,7 @@ AnyEvent = (
     # Session events
     | MessageSentEvent
     | WaitingForInputEvent
+    | HintEvent
     | SessionResetEvent
     | TodoRequestEvent
     | TodoUpdatedEvent
