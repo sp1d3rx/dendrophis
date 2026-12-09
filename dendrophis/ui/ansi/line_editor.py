@@ -1,0 +1,428 @@
+"""Cbreak-mode line editor for the ANSI REPL (readline/libedit replacement).
+
+Owns the raw input path so completion can be rich:
+- Grey inline ghost hint of the unique completion while typing.
+- Right arrow / End accepts the ghost hint.
+- Tab completes the common prefix; a second Tab with no further typing lists
+  all options in grey.
+- Up/Down history navigation, Ctrl+A/E/K/U/W, left/right, Home/End,
+  Backspace/Delete, Ctrl+L clears the line.
+- ISIG stays on, so Ctrl+C still raises SIGINT and Ctrl+D still EOFs.
+
+Falls back to stdlib input when stdin is not a TTY.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import termios
+import tty
+from collections.abc import Callable
+from pathlib import Path
+
+from dendrophis.ui.common import find_matching_files
+
+_HISTORY_LIMIT = 1000
+_GHOST_MIN_LENGTH = 2
+
+_ANSI_ESCAPE_RE = re.compile(r"\x01|\x02")
+_CLEAR_LINE = "\r\x1b[2K"
+_DIM = "\x1b[2m"
+_RESET = "\x1b[0m"
+
+
+def _strip_ansi_markers(text: str) -> str:
+    """Strip readline-style non-printing markers from a prompt label."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+class LineEditor:
+    """Interactive line editor with completion hints and history."""
+
+    def __init__(
+        self,
+        commands_provider: Callable[[], list[str]] | None = None,
+        skill_names_provider: Callable[[], list[str]] | None = None,
+        history_path: Path | None = None,
+        output_stream=None,
+    ) -> None:
+        self._commands_provider = commands_provider
+        self._skill_names_provider = skill_names_provider
+        self._history_path = history_path or (Path.home() / ".config" / "dendrophis" / "ansi_history")
+        self._output_stream = output_stream
+
+        self._buffer: list[str] = []
+        self._cursor = 0
+        self._eof_seen = False
+        self._prompt = ""
+        self._history: list[str] = []
+        self._history_index = 0  # len(history) == fresh line
+        self._history_draft = ""
+        self._matches: list[str] = []
+        self._match_root = ""
+        self._match_index = 0
+        self._tab_count = 0
+        self._last_tab_root = ""
+        self._list_active = False
+        self._load_history()
+
+    # ── history persistence ─────────────────────────────────────────────────
+
+    def _load_history(self) -> None:
+        try:
+            if self._history_path.exists():
+                self._history = self._history_path.read_text(encoding="utf-8").splitlines()[-_HISTORY_LIMIT:]
+        except OSError:
+            self._history = []
+        self._history_index = len(self._history)
+
+    def save_history(self) -> None:
+        if not self._history:
+            return
+        try:
+            from dendrophis.utils import ensure_secure_dir, ensure_secure_file
+
+            ensure_secure_dir(self._history_path.parent)
+            self._history_path.write_text("\n".join(self._history[-_HISTORY_LIMIT:]) + "\n", encoding="utf-8")
+            ensure_secure_file(self._history_path)
+        except OSError:
+            pass
+
+    def add_history(self, line: str) -> None:
+        if line and (not self._history or self._history[-1] != line):
+            self._history.append(line)
+            self._history = self._history[-_HISTORY_LIMIT:]
+        self._history_index = len(self._history)
+        self._history_draft = ""
+
+    # ── completion ──────────────────────────────────────────────────────────
+
+    def _all_completions(self) -> list[str]:
+        all_commands = list(self._commands_provider()) if self._commands_provider is not None else []
+        if self._skill_names_provider is not None:
+            for skill_name in self._skill_names_provider():
+                slash_skill = f"/{skill_name}"
+                if slash_skill not in all_commands:
+                    all_commands.append(slash_skill)
+        return all_commands
+
+    def _current_token(self) -> str:
+        """The completion token under the cursor (readline word semantics)."""
+        text = "".join(self._buffer[: self._cursor])
+        match = re.search(r"([@/]\S*)$", text)
+        return match.group(1) if match else ""
+
+    def _refresh_matches(self) -> None:
+        token = self._current_token()
+        if token.startswith("/"):
+            self._matches = [item for item in self._all_completions() if item.startswith(token)]
+        elif token.startswith("@"):
+            file_prefix = token[1:]
+            matched_files = find_matching_files(file_prefix, limit=20)
+            self._matches = [f"@{matched_path}" for matched_path in matched_files]
+        else:
+            self._matches = []
+        self._match_root = token
+
+    def _ghost_suffix(self) -> str:
+        """Suffix of the unique completion hint (empty unless unambiguous)."""
+        if not self._matches or len(self._matches) != 1:
+            return ""
+        completion = self._matches[0]
+        token = self._match_root
+        if not completion.startswith(token) or len(completion) <= len(token):
+            return ""
+        if len(completion) - len(token) < _GHOST_MIN_LENGTH:
+            return ""
+        return completion[len(token) :]
+
+    # ── rendering ───────────────────────────────────────────────────────────
+
+    def _write(self, text: str) -> None:
+        stream = self._output_stream
+        if stream is None:
+            return
+        stream.write(text)
+        stream.flush()
+
+    def _display_prompt(self) -> str:
+        """Prompt for in-place repaints: leading newlines are emitted once by
+        ``read_line`` and must never be re-emitted (a \\n per keystroke would
+        scroll the whole screen up one line)."""
+        return self._prompt.lstrip("\r\n")
+
+    def _cursor_column_sequence(self) -> str:
+        return f"\r\x1b[{len(_strip_ansi_markers(self._display_prompt())) + self._cursor + 1}C"
+
+    def _redraw(self) -> None:
+        """Full repaint: prompt + buffer, with grey ghost hint and list line."""
+        text = "".join(self._buffer)
+        ghost = self._ghost_suffix()
+        line = f"{_CLEAR_LINE}{self._display_prompt()}{text}"
+        if ghost:
+            line += f"{_DIM}{ghost}{_RESET}"
+        self._write(line)
+        # Reposition cursor: prompt + cursor offset within buffer.
+        self._write(self._cursor_column_sequence())
+        if self._list_active and self._matches:
+            listed = "  ".join(self._matches)
+            # Write the listing on the line below, clear everything from the
+            # cursor onward (rest of the listing line + below), then move back
+            # up onto the input line. Do NOT "\r" first: that would clear the
+            # listing from col 0 and erase it.
+            self._write(f"\n{_DIM}{listed}{_RESET}\x1b[J\r\x1b[1A")
+            # Reposition cursor back onto the input line.
+            self._write(self._cursor_column_sequence())
+
+    def _erase_list_line(self) -> None:
+        if self._list_active:
+            self._write("\r\x1b[B\x1b[2K\r")  # move below, clear, back up
+            self._list_active = False
+
+    # ── editing operations ──────────────────────────────────────────────────
+
+    def _insert(self, char: str) -> None:
+        self._erase_list_line()
+        self._buffer.insert(self._cursor, char)
+        self._cursor += 1
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _backspace(self) -> None:
+        if self._cursor == 0:
+            return
+        self._erase_list_line()
+        del self._buffer[self._cursor - 1]
+        self._cursor -= 1
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _delete(self) -> None:
+        if self._cursor >= len(self._buffer):
+            return
+        self._erase_list_line()
+        del self._buffer[self._cursor]
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _move(self, delta: int) -> None:
+        new_cursor = max(0, min(len(self._buffer), self._cursor + delta))
+        if new_cursor != self._cursor:
+            self._cursor = new_cursor
+            self._tab_count = 0
+            self._redraw()
+
+    def _kill_to_end(self) -> None:
+        del self._buffer[self._cursor :]
+        self._erase_list_line()
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _kill_line(self) -> None:
+        self._buffer.clear()
+        self._cursor = 0
+        self._erase_list_line()
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _kill_word(self) -> None:
+        while self._cursor > 0 and self._buffer[self._cursor - 1] == " ":
+            self._cursor -= 1
+        while self._cursor > 0 and self._buffer[self._cursor - 1] not in " ":
+            self._cursor -= 1
+        del self._buffer[self._cursor :]
+        self._erase_list_line()
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+
+    def _history_move(self, delta: int) -> None:
+        if not self._history:
+            return
+        new_index = max(0, min(len(self._history), self._history_index + delta))
+        if new_index == self._history_index:
+            return
+        if new_index == len(self._history):
+            line = self._history_draft
+        else:
+            if self._history_index == len(self._history):
+                self._history_draft = "".join(self._buffer)
+            line = self._history[new_index]
+        self._history_index = new_index
+        self._buffer = list(line)
+        self._cursor = len(self._buffer)
+        self._tab_count = 0
+        self._erase_list_line()
+        self._refresh_matches()
+        self._redraw()
+
+    # ── completion actions ──────────────────────────────────────────────────
+
+    def _complete(self) -> None:
+        """Tab: complete common prefix; second Tab lists all matches in grey."""
+        self._refresh_matches()
+        if not self._matches:
+            self._write("\x07")  # bell
+            return
+        token = self._match_root
+        if self._tab_count == 0 or self._last_tab_root != token:
+            self._last_tab_root = token
+            self._tab_count = 1
+            self._match_index = 0
+            common = self._matches[0]
+            for match in self._matches[1:]:
+                while not match.startswith(common):
+                    common = common[:-1]
+            if len(common) > len(token):
+                self._buffer.extend(list(common[len(token) :]))
+                self._cursor = len(self._buffer)
+                self._erase_list_line()
+                self._refresh_matches()
+                self._redraw()
+            else:
+                self._list_matches()
+            return
+        # Second Tab with same root: list all options.
+        self._tab_count += 1
+        self._list_matches()
+
+    def _list_matches(self) -> None:
+        self._erase_list_line()
+        self._list_active = True
+        self._redraw()
+
+    def _accept_ghost(self) -> bool:
+        """Right arrow / End: insert the ghost suffix. Returns True if accepted."""
+        ghost = self._ghost_suffix()
+        if not ghost:
+            return False
+        self._erase_list_line()
+        self._buffer.extend(list(ghost))
+        self._cursor = len(self._buffer)
+        self._tab_count = 0
+        self._refresh_matches()
+        self._redraw()
+        return True
+
+    # ── key decoding ────────────────────────────────────────────────────────
+
+    def _handle_key(self, char: str, sequence: str | None) -> bool:
+        """Handle one decoded key. Returns False when the line is finished."""
+        if char == "\r" or char == "\n":
+            self._write("\n")
+            return False
+        if char == "\x04":  # Ctrl+D
+            if not self._buffer:
+                self._write("\n")
+                return False
+            self._delete()
+            return True
+        if char == "\x7f" or char == "\b":  # Backspace
+            self._backspace()
+            return True
+        if char == "\t":
+            self._complete()
+            return True
+        if char == "\x01":  # Ctrl+A
+            self._move(-len(self._buffer))
+            return True
+        if char == "\x05":  # Ctrl+E
+            self._move(len(self._buffer))
+            return True
+        if char == "\x0b":  # Ctrl+K
+            self._kill_to_end()
+            return True
+        if char == "\x15":  # Ctrl+U
+            self._kill_line()
+            return True
+        if char == "\x17":  # Ctrl+W
+            self._kill_word()
+            return True
+        if char == "\x0c":  # Ctrl+L
+            self._write(_CLEAR_LINE)
+            self._redraw()
+            return True
+        if sequence is not None:  # Escape sequence (final byte + remainder)
+            if sequence in ("[D", "OD"):  # Left
+                self._move(-1)
+            elif sequence in ("[C", "OC"):  # Right: accept ghost or move
+                if not self._accept_ghost():
+                    self._move(1)
+            elif sequence == "[F":  # End: accept ghost or move to end
+                if not self._accept_ghost():
+                    self._move(len(self._buffer))
+            elif sequence in ("[H", "[1~"):  # Home
+                self._move(-len(self._buffer))
+            elif sequence in ("[A", "OA"):  # Up
+                self._history_move(-1)
+            elif sequence in ("[B", "OB"):  # Down
+                self._history_move(1)
+            elif sequence == "[3~":  # Delete
+                self._delete()
+            # Unknown sequences are ignored.
+            return True
+        if char.isprintable() or char >= "\x80":
+            self._insert(char)
+            return True
+        # Other control chars: ignore.
+        return True
+
+    # ── main loop ───────────────────────────────────────────────────────────
+
+    def read_line(self, prompt: str) -> str:
+        """Read one line in cbreak mode. Returns the finished line (no newline)."""
+        self._prompt = prompt
+        self._buffer = []
+        self._cursor = 0
+        self._tab_count = 0
+        self._last_tab_root = ""
+        self._list_active = False
+        self._matches = []
+        self._match_root = ""
+
+        stdin = sys.stdin
+        if not stdin.isatty():
+            return input(prompt)
+
+        fd = stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            self._write(self._prompt)
+            escape_sequence: list[str] = []  # chars collected after ESC
+            while True:
+                char = stdin.read(1)
+                if not char:
+                    self._write("\n")
+                    return "".join(self._buffer)
+                if escape_sequence:
+                    escape_sequence.append(char)
+                    sequence = "".join(escape_sequence)
+                    # ESC O + single letter (SS3: arrows); ESC [ + parameter/
+                    # intermediate bytes, then a final byte @-~ excluding the
+                    # CSI introducer '[' (0x5B) itself.
+                    if len(sequence) == 3 and sequence[1] == "O":
+                        complete = True
+                    elif sequence[1] == "[":
+                        complete = "\x40" <= char <= "\x7e" and char != "["
+                    else:
+                        complete = False
+                    if not complete:
+                        continue
+                    escape_sequence = []
+                    if not self._handle_key(sequence[-1], sequence[1:]):
+                        return "".join(self._buffer)
+                    continue
+                if char == "\x1b":
+                    escape_sequence = [char]
+                    continue
+                if not self._handle_key(char, None):
+                    return "".join(self._buffer)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
