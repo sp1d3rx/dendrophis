@@ -119,8 +119,15 @@ SLASH_COMMAND_SPECS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         "model",
         "/model [id_or_filter]",
-        "Switch to exact model ID or list matching text models",
+        "Switch to exact model ID or list matching text models (/fav to favorite without switching)",
         "_cmd_model",
+    ),
+    SlashCommandSpec(
+        "fav",
+        "/fav [id_or_filter]",
+        "Toggle a model as favorite (favorites sort first in pickers)",
+        "_cmd_fav",
+        aliases=("favorite",),
     ),
     SlashCommandSpec("sessions", "/sessions", "List recent saved sessions", "_cmd_sessions"),
     SlashCommandSpec("memories", "/memories [query]", "List recent memories or search by query", "_cmd_memories"),
@@ -849,12 +856,15 @@ class AnsiApp:
             await self._safe_fetch_models()
 
         text_models = [model_item for model_item in self._session.models if model_item.is_text_generation]
+        favorite_ids = set(self._session.config.llm.favorite_models)
+        text_models.sort(key=lambda model_item: (model_item.id not in favorite_ids, model_item.id))
         if not argument_text:
             self._writeln(f"{BOLD}Active model:{RESET} {CYAN}{self._session.config.llm.model}{RESET}")
             for model_item in text_models[:20]:
                 marker = "*" if model_item.id == self._session.config.llm.model else " "
+                favorite_marker = "\u2605 " if model_item.id in favorite_ids else ""
                 ctx_label = f"{model_item.context_window // 1024}k" if model_item.context_window > 0 else "?"
-                self._writeln(f"  {marker} {model_item.id} {DIM}({ctx_label} ctx){RESET}")
+                self._writeln(f"  {marker} {favorite_marker}{model_item.id} {DIM}({ctx_label} ctx){RESET}")
             if len(text_models) > 20:
                 self._writeln(f"  {DIM}... {len(text_models) - 20} more (use /model <filter>){RESET}")
             return
@@ -876,6 +886,40 @@ class AnsiApp:
         self._writeln(f"{BOLD}Matching models ({len(matches)}):{RESET}")
         for model_item in matches[:25]:
             self._writeln(f"  - {model_item.id}")
+
+    async def _cmd_fav(self, argument_text: str) -> None:
+        favorite_ids = list(self._session.config.llm.favorite_models)
+        if not argument_text:
+            if not favorite_ids:
+                self._info("No favorite models. Use /fav <id_or_filter> to add one.")
+                return
+            self._writeln(f"{BOLD}Favorite models ({len(favorite_ids)}):{RESET}")
+            for favorite_id in favorite_ids:
+                self._writeln(f"  \u2605 {favorite_id}")
+            return
+
+        if not self._session.models:
+            await self._safe_fetch_models()
+        text_models = [model_item for model_item in self._session.models if model_item.is_text_generation]
+        exact_match = next((model_item for model_item in text_models if model_item.id == argument_text), None)
+        if exact_match is not None:
+            target_id = exact_match.id
+        else:
+            lower_filter = argument_text.lower()
+            matches = [model_item for model_item in text_models if lower_filter in model_item.id.lower()]
+            if not matches:
+                self._error(f"No text models match '{argument_text}'.")
+                return
+            if len(matches) > 1:
+                self._writeln(f"{BOLD}Matching models ({len(matches)}):{RESET}")
+                for model_item in matches[:25]:
+                    self._writeln(f"  - {model_item.id}")
+                return
+            target_id = matches[0].id
+
+        is_favorite = self._session.toggle_favorite_model(target_id)
+        verb = "Added" if is_favorite else "Removed"
+        self._info(f"{verb} {target_id} {'to' if is_favorite else 'from'} favorites.")
 
     async def _cmd_sessions(self, _argument_text: str) -> None:
         sessions_dir = Path.home() / ".config" / "dendrophis" / "sessions"

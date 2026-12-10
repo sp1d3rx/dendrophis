@@ -18,12 +18,26 @@ def _make_model(model_id: str, context_window: int = 131072) -> ModelInfo:
     return ModelInfo(id=model_id, context_window=context_window, owned_by="test")
 
 
-def _make_session(active_model_id: str, models: list[ModelInfo]) -> SimpleNamespace:
+def _make_session(
+    active_model_id: str,
+    models: list[ModelInfo],
+    favorite_models: list[str] | None = None,
+) -> SimpleNamespace:
+    llm_config = SimpleNamespace(model=active_model_id, favorite_models=list(favorite_models or []))
+
+    def _toggle_favorite(model_id: str) -> bool:
+        if model_id in llm_config.favorite_models:
+            llm_config.favorite_models.remove(model_id)
+            return False
+        llm_config.favorite_models.append(model_id)
+        return True
+
     return SimpleNamespace(
         models=models,
         models_are_fallback=False,
-        config=SimpleNamespace(llm=SimpleNamespace(model=active_model_id)),
+        config=SimpleNamespace(llm=llm_config),
         fetch_models=None,
+        toggle_favorite_model=_toggle_favorite,
     )
 
 
@@ -40,9 +54,12 @@ def _make_screen(session: SimpleNamespace, checkbox_value: bool = False) -> Mode
     screen._all_models = _text_models(session)
 
     option_list = MagicMock()
+    option_list.highlighted = None
     status_label = MagicMock()
     checkbox = MagicMock()
     checkbox.value = checkbox_value
+    search_input = MagicMock()
+    search_input.value = ""
 
     def _query_one(selector, expect_type=None):
         if selector == "#model-list":
@@ -51,6 +68,8 @@ def _make_screen(session: SimpleNamespace, checkbox_value: bool = False) -> Mode
             return status_label
         if selector == "#clear-context":
             return checkbox
+        if selector == "#model-search":
+            return search_input
         raise AssertionError(f"unexpected selector {selector}")
 
     screen.query_one = _query_one  # type: ignore[method-assign]
@@ -128,3 +147,100 @@ async def test_switcher_selection_resolves_by_index_and_skips_active() -> None:
         OptionList.OptionSelected(screen, Option(""), 0)  # type: ignore[arg-type]
     )
     assert dismissed == [None]
+
+
+def _rendered_text(option: Option) -> str:
+    console = Console(record=True, width=200)
+    console.print(option.prompt)
+    return console.export_text()
+
+
+@pytest.mark.asyncio
+async def test_switcher_sorts_favorites_after_current_with_star() -> None:
+    """Order is current -> favorites -> rest; favorites carry a star badge."""
+    models = [_make_model("alpha-model"), _make_model("beta-model"), _make_model("zeta-model")]
+    session = _make_session(active_model_id="zeta-model", models=models, favorite_models=["beta-model"])
+    screen = _make_screen(session)
+
+    screen._update_list("")  # type: ignore[attr-defined]
+
+    added_options: list[Option] = [call.args[0] for call in screen._stub_option_list.add_option.call_args_list]  # type: ignore[attr-defined]
+    rendered = [_rendered_text(option) for option in added_options]
+    assert "zeta-model" in rendered[0]  # current first
+    assert "beta-model" in rendered[1]  # favorite second
+    assert "★" in rendered[1]
+    assert "alpha-model" in rendered[2]  # non-favorite last
+    assert "★" not in rendered[0]
+    assert "★" not in rendered[2]
+
+
+@pytest.mark.asyncio
+async def test_switcher_toggle_favorite_keeps_highlight_on_model() -> None:
+    """ctrl+f toggles via the session and re-highlights the same model after reorder."""
+    models = [_make_model("alpha-model"), _make_model("beta-model"), _make_model("zeta-model")]
+    session = _make_session(active_model_id="alpha-model", models=models)
+    screen = _make_screen(session)
+    screen._update_list("")  # type: ignore[attr-defined]
+
+    # Highlight beta-model (index 1 in alpha/beta/zeta order) and favorite it.
+    screen._stub_option_list.highlighted = 1  # type: ignore[attr-defined]
+    screen.action_toggle_favorite()  # type: ignore[attr-defined]
+
+    assert session.config.llm.favorite_models == ["beta-model"]
+    # Rebuilt order: alpha (current), beta (favorite), zeta — beta keeps highlight.
+    assert [model.id for model in screen._visible_models] == ["alpha-model", "beta-model", "zeta-model"]  # type: ignore[attr-defined]
+    assert screen._stub_option_list.highlighted == 1  # type: ignore[attr-defined]
+    status_message = screen._stub_status.update.call_args.args[0]  # type: ignore[attr-defined]
+    assert "Added beta-model to favorites" in status_message
+
+    # Toggling again removes the favorite; alphabetical rest order keeps
+    # beta at index 1, but the star badge is gone.
+    screen.action_toggle_favorite()  # type: ignore[attr-defined]
+    assert session.config.llm.favorite_models == []
+    status_message = screen._stub_status.update.call_args.args[0]  # type: ignore[attr-defined]
+    assert "Removed beta-model from favorites" in status_message
+
+
+@pytest.mark.asyncio
+async def test_switcher_toggle_favorite_noop_without_highlight() -> None:
+    """No highlighted option (empty list) -> toggle is a no-op."""
+    session = _make_session(active_model_id="alpha-model", models=[_make_model("alpha-model")])
+    screen = _make_screen(session)
+    screen._update_list("zzz-no-such-model")  # type: ignore[attr-defined]
+
+    screen._stub_option_list.highlighted = None  # type: ignore[attr-defined]
+    screen.action_toggle_favorite()  # type: ignore[attr-defined]
+    assert session.config.llm.favorite_models == []
+
+
+def test_favorite_models_config_roundtrip() -> None:
+    """favorite_models defaults empty and coerces from YAML list or comma string."""
+    from dendrophis.config.schema import LLMConfig
+
+    assert LLMConfig().favorite_models == []
+    assert LLMConfig.from_dict({"favorite_models": ["a/b", "c-d"]}).favorite_models == ["a/b", "c-d"]
+    assert LLMConfig.from_dict({"favorite_models": "a/b, c-d"}).favorite_models == ["a/b", "c-d"]
+
+
+def test_session_toggle_favorite_model_persists() -> None:
+    """Session.toggle_favorite_model mutates config and persists via set_llm_value."""
+    from dendrophis.config.schema import DendrophisConfig
+    from dendrophis.session.session import Session
+
+    persisted: list[tuple[str, list[str]]] = []
+    session = Session.__new__(Session)
+    session.config = DendrophisConfig()
+    session.config_loader = SimpleNamespace(  # type: ignore[assignment]
+        set_llm_value=lambda key, value: persisted.append((key, list(value)))
+    )
+
+    assert session.toggle_favorite_model("openai/gpt-5") is True
+    assert session.config.llm.favorite_models == ["openai/gpt-5"]
+    assert session.toggle_favorite_model("anthropic/claude") is True
+    assert session.toggle_favorite_model("openai/gpt-5") is False
+    assert session.config.llm.favorite_models == ["anthropic/claude"]
+    assert persisted == [
+        ("favorite_models", ["openai/gpt-5"]),
+        ("favorite_models", ["openai/gpt-5", "anthropic/claude"]),
+        ("favorite_models", ["anthropic/claude"]),
+    ]

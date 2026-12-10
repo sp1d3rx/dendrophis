@@ -91,6 +91,8 @@ class LLMConfig(ConfigModel):
     base_url: str = "https://api.deepinfra.com/v1/openai"
     api_key: str = ""
     model: str = "meta-llama/Meta-Llama-3.1-70B-Instruct"
+    # Favorite model IDs: pinned to the top of model pickers (TUI and /model)
+    favorite_models: list[str] = field(default_factory=list)
     # Override model specifically for code-writer subagent
     code_writer_model: str | None = None
     # Override model specifically for code-reviewer subagent

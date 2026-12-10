@@ -10,7 +10,7 @@ from rich.table import Table
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Checkbox, Input, Label, OptionList, Static
+from textual.widgets import Checkbox, Footer, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
 
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("escape", "dismiss_modal", "Cancel"),
+        ("ctrl+f", "toggle_favorite", "Toggle favorite"),
     ]
 
     DEFAULT_CSS = """
@@ -73,6 +74,11 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         text-style: bold;
         margin-bottom: 1;
     }
+    #switcher-hints {
+        color: $text-muted;
+        height: 1;
+        margin: 0 1;
+    }
     """
 
     def __init__(self, session: Session) -> None:
@@ -88,7 +94,11 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
             yield Input(placeholder="Search text models...", id="model-search")
             yield Label("", id="switcher-status")
             yield OptionList(id="model-list")
+            yield Static(
+                "enter: switch \u2022 ctrl+f: \u2605 favorite only (no switch) \u2022 esc: cancel", id="switcher-hints"
+            )
             yield Checkbox("Clear conversation on switch", id="clear-context")
+        yield Footer()
 
     def on_mount(self) -> None:
         """Populate the list and focus the search input on first display."""
@@ -127,14 +137,23 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         finally:
             self._is_loading = False
 
-    def _update_list(self, filter_text: str) -> None:
-        """Rebuild the model list using virtualized Options."""
+    def _update_list(self, filter_text: str, keep_highlight_id: str | None = None) -> None:
+        """Rebuild the model list using virtualized Options.
+
+        Order: current model first, then favorites, then the rest by ID.
+        ``keep_highlight_id`` re-highlights that model after a rebuild
+        (used when toggling a favorite reshuffles the list).
+        """
         option_list = self.query_one("#model-list", OptionList)
         option_list.clear_options()
 
         filter_text = filter_text.lower()
         current_model_id = self._session.config.llm.model
-        sorted_models = sorted(self._all_models, key=lambda model: (model.id != current_model_id, model.id))
+        favorite_ids = set(self._session.config.llm.favorite_models)
+        sorted_models = sorted(
+            self._all_models,
+            key=lambda model: (model.id != current_model_id, model.id not in favorite_ids, model.id),
+        )
         visible_models = [model for model in sorted_models if filter_text in model.id.lower()]
         self._visible_models = visible_models
 
@@ -153,16 +172,27 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
             # Tool support indicator
             tool_str = "[green]✓ tools[/]" if model.supports_tools else "[red]✗ tools[/]"
             current_str = " [bold cyan]● current[/]" if model.id == current_model_id else ""
+            favorite_str = "[yellow]★[/] " if model.id in favorite_ids else ""
 
-            table.add_row(escape(model.id), f"{current_str}{tool_str} [dim]{ctx_str} ctx{price_str}[/dim]")
+            table.add_row(
+                f"{favorite_str}{escape(model.id)}",
+                f"{current_str}{tool_str} [dim]{ctx_str} ctx{price_str}[/dim]",
+            )
             # No Option id: model IDs (e.g. "meta-llama/Llama-3.1-8B") contain
             # characters Textual rejects as DOM ids, and selection resolves via
             # the index-mapped _visible_models list instead.
             option_list.add_option(Option(table))
 
-        # Keep the first (current) model highlighted after every rebuild.
+        # Keep the first (current) model highlighted after every rebuild,
+        # unless a specific model should retain the highlight.
         if visible_models:
-            option_list.highlighted = 0
+            highlight_index = 0
+            if keep_highlight_id is not None:
+                highlight_index = next(
+                    (index for index, model in enumerate(visible_models) if model.id == keep_highlight_id),
+                    0,
+                )
+            option_list.highlighted = highlight_index
         else:
             status = self.query_one("#switcher-status", Label)
             status.update(f"No text models match {filter_text!r}." if filter_text else "No text models available.")
@@ -183,6 +213,19 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
             self.dismiss(None)
             return
         self.dismiss((model.id, clear))
+
+    def action_toggle_favorite(self) -> None:
+        """Toggle the highlighted model as a favorite and rebuild the list."""
+        option_list = self.query_one("#model-list", OptionList)
+        highlighted = option_list.highlighted
+        if highlighted is None or highlighted >= len(self._visible_models):
+            return
+        model = self._visible_models[highlighted]
+        is_favorite = self._session.toggle_favorite_model(model.id)
+        status = self.query_one("#switcher-status", Label)
+        verb = "Added" if is_favorite else "Removed"
+        status.update(f"{verb} {model.id} {'to' if is_favorite else 'from'} favorites.")
+        self._update_list(self.query_one("#model-search", Input).value, keep_highlight_id=model.id)
 
     def action_dismiss_modal(self) -> None:
         """Close the switcher without changing the model."""

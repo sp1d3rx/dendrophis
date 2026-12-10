@@ -266,6 +266,19 @@ class Session:
         if self._chat:
             self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
 
+    def toggle_favorite_model(self, model_id: str) -> bool:
+        """Toggle a model ID in llm.favorite_models and persist; return new state."""
+        favorites = list(self.config.llm.favorite_models)
+        if model_id in favorites:
+            favorites.remove(model_id)
+            is_favorite = False
+        else:
+            favorites.append(model_id)
+            is_favorite = True
+        self.config.llm.favorite_models = favorites
+        self.config_loader.set_llm_value("favorite_models", favorites)
+        return is_favorite
+
     def set_tools(self, registry: Any, executor: Any) -> None:
         """Replace the tool registry and executor (used in tests)."""
         self._tool_registry = registry
