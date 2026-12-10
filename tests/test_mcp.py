@@ -443,3 +443,149 @@ def test_settings_mcp_integration() -> None:
     assert servers_dictionary["postgres"]["command"] == "docker"
     assert servers_dictionary["postgres"]["env"] == {"PORT": "5432"}
     assert servers_dictionary["postgres"]["enabled"] is False
+
+
+# ── McpSyncCompletedEvent ────────────────────────────────────────────────────
+
+
+class FakeBus:
+    """Minimal event bus double: records published events."""
+
+    def __init__(self) -> None:
+        self.published: list[object] = []
+
+    def publish(self, event: object) -> None:
+        self.published.append(event)
+
+
+def _make_connected_session_mock(tool_name: str = "mcp_echo") -> tuple[AsyncMock, AsyncMock]:
+    """Build (stdio_ctx, client_session) mock pair for a healthy MCP server."""
+    mock_stdio_ctx = AsyncMock()
+    mock_stdio_ctx.__aenter__.return_value = (MagicMock(), MagicMock())
+
+    mock_session = AsyncMock()
+    mock_session.initialize = AsyncMock()
+    mock_tool = MagicMock()
+    mock_tool.name = tool_name
+    mock_tool.description = "Test tool"
+    mock_tool.inputSchema = {"type": "object", "properties": {}}
+    mock_tools_result = MagicMock()
+    mock_tools_result.tools = [mock_tool]
+    mock_session.list_tools.return_value = mock_tools_result
+    return mock_stdio_ctx, mock_session
+
+
+@pytest.mark.asyncio
+async def test_initialize_servers_publishes_success_event() -> None:
+    """initialize_servers stays fire-and-forget; a detached reporter publishes
+    the success McpSyncCompletedEvent once connects settle."""
+    from dendrophis.events.types import McpSyncCompletedEvent
+
+    config = DendrophisConfig.from_dict({"mcp_servers": {"test-server": {"command": "python", "args": []}}})
+    registry = ToolRegistry()
+    bus = FakeBus()
+    manager = MCPManager(config, registry, event_bus=bus)
+
+    mock_stdio_ctx, mock_session = _make_connected_session_mock()
+    with (
+        patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx),
+        patch("dendrophis.tools.mcp.ClientSession", return_value=mock_session),
+    ):
+        await manager.initialize_servers()
+        # initialize_servers returned without awaiting the connects; let the
+        # detached reporter task settle.
+        for _ in range(20):
+            if any(isinstance(event, McpSyncCompletedEvent) for event in bus.published):
+                break
+            await asyncio.sleep(0.01)
+
+    sync_events = [event for event in bus.published if isinstance(event, McpSyncCompletedEvent)]
+    assert len(sync_events) == 1
+    assert sync_events[0].success is True
+    assert sync_events[0].error is None
+    assert sync_events[0].connected_servers == ["test-server"]
+    assert sync_events[0].tool_count == 1
+
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_initialize_servers_publishes_failure_event_on_connect_error() -> None:
+    """A failing connect yields a failure event via the reporter, not a crash."""
+    from dendrophis.events.types import McpSyncCompletedEvent
+
+    config = DendrophisConfig.from_dict({"mcp_servers": {"bad-server": {"command": "nonexistent-binary", "args": []}}})
+    registry = ToolRegistry()
+    bus = FakeBus()
+    manager = MCPManager(config, registry, event_bus=bus)
+
+    mock_stdio_ctx = AsyncMock()
+    # AsyncMock.__aenter__ is always the side_effect (return_value is ignored
+    # when a side_effect is set), so the spawn failure surfaces at context entry.
+    mock_stdio_ctx = AsyncMock()
+    mock_stdio_ctx.__aenter__.side_effect = OSError("spawn failed")
+    with patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx):
+        await manager.initialize_servers()  # must not raise
+        for _ in range(20):
+            if any(isinstance(event, McpSyncCompletedEvent) for event in bus.published):
+                break
+            await asyncio.sleep(0.01)
+
+    sync_events = [event for event in bus.published if isinstance(event, McpSyncCompletedEvent)]
+    assert len(sync_events) == 1
+    assert sync_events[0].success is False
+    assert "spawn failed" in (sync_events[0].error or "")
+    assert sync_events[0].connected_servers == []
+
+
+@pytest.mark.asyncio
+async def test_manager_without_bus_publishes_nothing() -> None:
+    """No event bus wired: sync still completes, no reporter spawned (bus-less use)."""
+    config = DendrophisConfig.from_dict({"mcp_servers": {"test-server": {"command": "python", "args": []}}})
+    registry = ToolRegistry()
+    manager = MCPManager(config, registry)
+
+    mock_stdio_ctx, mock_session = _make_connected_session_mock()
+    with (
+        patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx),
+        patch("dendrophis.tools.mcp.ClientSession", return_value=mock_session),
+    ):
+        await manager.initialize_servers()
+
+    assert manager._sync_reporter_task is None
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wedged_connect_does_not_block_initialize_servers() -> None:
+    """A connect that never completes must not make initialize_servers hang.
+
+    Regression guard: the sync outcome is reported by a detached watcher, so
+    a wedged MCP server can never block app startup.
+    """
+    from dendrophis.events.types import McpSyncCompletedEvent
+
+    config = DendrophisConfig.from_dict({"mcp_servers": {"hang-srv": {"url": "http://127.0.0.1:9/mcp"}}})
+    config.debug_log = None
+    bus = FakeBus()
+    manager = MCPManager(config, ToolRegistry(), debug_logger=lambda msg: None, event_bus=bus)
+
+    class _HangingCtx:
+        def __init__(self, url, verify_ssl):
+            self.http_client = None
+            self.stream_ctx = None
+
+        async def __aenter__(self):
+            await asyncio.Event().wait()
+            return (object(), object())
+
+        async def __aexit__(self, *args):
+            pass
+
+    with patch("dendrophis.tools.mcp.HTTPClientContextManager", _HangingCtx):
+        await asyncio.wait_for(manager.initialize_servers(), timeout=2.0)  # must not hang
+
+    # No event yet: the connect never settled.
+    assert not [event for event in bus.published if isinstance(event, McpSyncCompletedEvent)]
+
+    await manager.aclose()

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 from dendrophis.events import (
     ContextUpdatedEvent,
-    PrimerLoadedEvent,
     StatsUpdatedEvent,
 )
 from dendrophis.ui.widgets.chat_view import ChatView
@@ -71,58 +70,26 @@ class MainScreenCommands:
             self._debug_widget.write(f"[NOTIFY ERROR] {error_message}")
             self.notify(error_message, severity="error")
 
-    def _save_primer(self) -> None:
-        """Save a project primer from current session understanding."""
+    def _go_to_origin(self) -> None:
+        """Save the current session and jump to its parent (origin) session."""
         chat = self.query_one(ChatView)
-        save_result = self._session.save_project_primer()
-        if save_result:
-            notification_message = f"Project primer saved for [bold]{save_result}[/bold]"
-            self._debug_widget.write(f"[NOTIFY] {notification_message}")
-            chat.add_system_message(f"Project primer saved: {save_result}")
-            self.notify(notification_message, severity="information")
-            primer_info = self._session.load_project_primer()
-            if primer_info:
-                self._event_bus.publish(
-                    PrimerLoadedEvent(
-                        project_id=primer_info["project_id"],
-                        project_name=primer_info["project_name"],
-                        file_count=primer_info["file_count"],
-                        turn_count=primer_info.get("turn_count", 0),
-                        understanding=primer_info.get("understanding", ""),
-                    )
-                )
-        else:
-            error_message = "Failed to save project primer"
-            self._debug_widget.write(f"[NOTIFY ERROR] {error_message}")
-            self.notify(error_message, severity="error")
-
-    def _load_primer(self) -> None:
-        """Load the project primer and inject into context."""
-        chat = self.query_one(ChatView)
-        primer_info = self._session.load_project_primer()
-        if primer_info:
-            display_parts = [f"Loaded project primer: [bold]{primer_info['project_name']}[/bold]"]
-            display_parts.append(f"  Files tracked: {primer_info['file_count']}")
-            if primer_info["understanding"]:
-                display_parts.append(f"  Understanding: {primer_info['understanding']}")
-            summary_message = "\n".join(display_parts)
-            self._debug_widget.write(f"[NOTIFY] Primer loaded: {primer_info['project_name']}")
-            chat.add_system_message(summary_message)
-            self.notify(f"Primer loaded: {primer_info['file_count']} files", severity="information")
-            self._event_bus.publish(
-                PrimerLoadedEvent(
-                    project_id=primer_info["project_id"],
-                    project_name=primer_info["project_name"],
-                    file_count=primer_info["file_count"],
-                    turn_count=primer_info.get("turn_count", 0),
-                    understanding=primer_info.get("understanding", ""),
-                )
+        if not self._session.parent_session_id:
+            chat.add_system_message("[warning]This session is not a fork — no origin to jump to.[/warning]")
+            return
+        origin_short_id = self._session.parent_session_id[:8]
+        loaded_info = self._session.go_to_origin()
+        if not loaded_info:
+            chat.add_system_message(
+                f"[warning]Origin session [bold]{origin_short_id}[/bold] not found on disk "
+                "(it may have been removed by session retention).[/warning]"
             )
-        else:
-            status_message = "No project primer found for this directory"
-            self._debug_widget.write(f"[NOTIFY] {status_message}")
-            chat.add_system_message(status_message)
-            self.notify(status_message, severity="information")
+            return
+        self.app._update_title()
+        chat.add_system_message(
+            f"🍴 Switched to origin session [bold green]{self._session.session_id[:8]}[/bold green] "
+            f"({loaded_info.get('message_count', 0)} messages)."
+        )
+        self._debug_widget.write(f"[NOTIFY] Switched to origin session {self._session.session_id[:8]}")
 
     def _show_help(self) -> None:
         """Show available slash commands in the chat as a single compact message."""
@@ -144,19 +111,10 @@ class MainScreenCommands:
             [
                 ("  /compact     ", "Manually compact context to reduce token usage"),
                 ("  /fork        ", "Fork current context into a new session branch"),
+                ("  /origin      ", "Switch to the parent (origin) session of a fork"),
                 ("  /export      ", "Export conversation to markdown file"),
             ]
         )
-
-        if primer_enabled:
-            command_list.extend(
-                [
-                    ("  /save-primer ", "Save project primer for future sessions"),
-                    ("  /load-primer ", "Load the project primer and inject it into context"),
-                    ("  /track       ", "Add a file to the project primer"),
-                    ("  /untrack     ", "Remove a file from the project primer"),
-                ]
-            )
 
         command_list.append(("  /set         ", "Override the last assistant response"))
 
@@ -186,8 +144,10 @@ class MainScreenCommands:
                     "On a new session, any saved primer is loaded automatically — tracked\n"
                     "files are re-read from disk and injected into context so the LLM\n"
                     "already knows your project. Changed files are detected via content\n"
-                    "hashing and re-read fresh. Use /save-primer after exploring a project\n"
-                    "to capture it for next time. Use /fresh to start without the primer.",
+                    "hashing and re-read fresh. The primer auto-updates on the first\n"
+                    "file the model edits in a session. Manage tracked files in the\n"
+                    "primer screen (click the Primer panel in the sidebar).\n"
+                    "Use /fresh to start without the primer.",
                 ]
             )
 
@@ -233,57 +193,10 @@ class MainScreenCommands:
                 "Subsequent messages will be saved to this new session branch."
             )
             return
-        if command_string == "/save-primer":
-            if not self._session.config.caching.pr_enabled:
-                chat = self.query_one(ChatView)
-                chat.add_system_message(
-                    "[warning]Project primer is disabled in config "
-                    "(caching.pr_enabled). Enable it in Settings.[/warning]"
-                )
-                return
-            self._save_primer()
-            return
-        if command_string == "/load-primer":
-            if not self._session.config.caching.pr_enabled:
-                chat = self.query_one(ChatView)
-                chat.add_system_message(
-                    "[warning]Project primer is disabled in config "
-                    "(caching.pr_enabled). Enable it in Settings.[/warning]"
-                )
-                return
-            self._load_primer()
+        if command_string == "/origin":
+            self._go_to_origin()
             return
         stripped_input = event.text.strip()
-        if command_string == "/track" or command_string.startswith("/track "):
-            if not self._session.config.caching.pr_enabled:
-                self.notify("Primer feature is disabled in settings.", severity="warning")
-                return
-            track_file_path = stripped_input[6:].strip()
-            if not track_file_path:
-                self.query_one(ChatView).add_system_message("Usage: /track <file_path>")
-                return
-            if self._session.track_file(track_file_path):
-                chat = self.query_one(ChatView)
-                chat.add_system_message(f"Tracking file: [bold]{track_file_path}[/bold]")
-                self.notify(f"Now tracking: {track_file_path}", severity="information")
-            else:
-                self.notify(f"Failed to track: {track_file_path}", severity="error")
-            return
-        if command_string == "/untrack" or command_string.startswith("/untrack "):
-            if not self._session.config.caching.pr_enabled:
-                self.notify("Primer feature is disabled in settings.", severity="warning")
-                return
-            untrack_file_path = stripped_input[8:].strip()
-            if not untrack_file_path:
-                self.query_one(ChatView).add_system_message("Usage: /untrack <file_path>")
-                return
-            if self._session.untrack_file(untrack_file_path):
-                chat = self.query_one(ChatView)
-                chat.add_system_message(f"Stopped tracking: [bold]{untrack_file_path}[/bold]")
-                self.notify(f"Stopped tracking: {untrack_file_path}", severity="information")
-            else:
-                self.notify(f"Failed to untrack: {untrack_file_path}", severity="error")
-            return
         if command_string == "/set" or command_string.startswith("/set "):
             chat = self.query_one(ChatView)
             override_text = stripped_input[4:].strip()
@@ -409,10 +322,6 @@ class MainScreenCommands:
             "compact": self._compact_context,
             "fork": lambda: self._process_input(InputBar.Submitted(command, [])),
             "export": self._export_session,
-            "save-primer": self._save_primer,
-            "load-primer": self._load_primer,
-            "track": lambda: self._process_input(InputBar.Submitted(command, [])),
-            "untrack": lambda: self._process_input(InputBar.Submitted(command, [])),
             "set": lambda: self._process_input(InputBar.Submitted(command, [])),
         }
 

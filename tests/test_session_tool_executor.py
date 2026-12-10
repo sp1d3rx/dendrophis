@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from typing import Any
 
@@ -21,9 +22,19 @@ from dendrophis.session.tools import SessionToolExecutor
 class MockTool:
     """Mock tool implementation for testing."""
 
-    def __init__(self, name: str, self_confirming: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        self_confirming: bool = False,
+        mutates_files: bool = False,
+        requires_confirmation: bool = False,
+        file_path_params: tuple[str, ...] = ("file_path",),
+    ) -> None:
         self.name = name
         self._self_confirming = self_confirming
+        self.mutates_files = mutates_files
+        self.requires_confirmation = requires_confirmation
+        self.file_path_params = file_path_params
         self.silent = False
 
     @property
@@ -504,3 +515,119 @@ async def test_confirmation_cancel_flag_resolves_wait() -> None:
     cancelled_events = [event for event in events_list if isinstance(event, ToolConfirmationCancelledEvent)]
     assert cancelled_events
     assert cancelled_events[0].reason == "cancelled"
+
+
+def _make_event_capturing_executor(events: list, allowed_tools: list[str]):
+    """Build a SessionToolExecutor that records every emitted event."""
+    config = DendrophisConfig()
+    config.permissions.allowed_tools = allowed_tools
+    return SessionToolExecutor(
+        tool_registry=MockToolRegistry(
+            {
+                "read": MockTool("read"),
+                "edit": MockTool("edit", mutates_files=True),
+                "write": MockTool("write", mutates_files=True),
+            }
+        ),
+        tool_executor=MockToolExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations={},
+        confirmation_results={},
+        cancel_flag=threading.Event(),
+        emit=events.append,
+    )
+
+
+@pytest.mark.anyio
+async def test_finished_event_carries_mutation_metadata() -> None:
+    """Finished events carry the tool's raw arguments and mutates_files flag.
+
+    The primer auto-save consumer (PrimerManager) reacts to these fields on
+    the bus, so the executor must not drop them.
+    """
+    events: list[Any] = []
+    executor = _make_event_capturing_executor(events, ["read", "edit"])
+
+    await executor.execute([MockToolCall(id="c1", name="edit", arguments='{"file_path": "src/app.py"}')])
+    finished_events = [event for event in events if isinstance(event, ToolExecutionFinishedEvent)]
+    assert len(finished_events) == 1
+    assert finished_events[0].mutates_files is True
+    assert finished_events[0].arguments == '{"file_path": "src/app.py"}'
+    assert finished_events[0].success is True
+
+
+@pytest.mark.anyio
+async def test_finished_event_marks_read_only_tools_non_mutating() -> None:
+    """Non-mutating tools emit mutates_files=False."""
+    events: list[Any] = []
+    executor = _make_event_capturing_executor(events, ["read"])
+
+    await executor.execute([MockToolCall(id="c1", name="read", arguments='{"file_path": "a.py"}')])
+
+    finished_events = [event for event in events if isinstance(event, ToolExecutionFinishedEvent)]
+    assert len(finished_events) == 1
+    assert finished_events[0].mutates_files is False
+
+
+@pytest.mark.anyio
+async def test_tool_declared_confirmation_triggers_dialog() -> None:
+    """A tool declaring requires_confirmation prompts even when the config list is empty."""
+    tool_registry = MockToolRegistry({"delete_memory": MockTool("delete_memory", requires_confirmation=True)})
+    events_list: list[Any] = []
+    pending_confirmations: dict[str, bool] = {}
+    confirmation_results: dict[str, bool] = {}
+
+    config = DendrophisConfig()  # require_confirmation defaults to empty
+    executor = SessionToolExecutor(
+        tool_registry=tool_registry,
+        tool_executor=MockToolExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations=pending_confirmations,
+        confirmation_results=confirmation_results,
+        cancel_flag=threading.Event(),
+        emit=events_list.append,
+    )
+
+    execute_task = asyncio.create_task(
+        executor.execute([MockToolCall(id="c1", name="delete_memory", arguments='{"memory_id": "m1"}')])
+    )
+
+    while not events_list:
+        await asyncio.sleep(0.01)
+
+    assert isinstance(events_list[0], ToolConfirmationRequestEvent)
+    executor.respond_to_confirmation(events_list[0].request_id, True)
+    results = await execute_task
+    assert "executed delete_memory" in results[0].content
+
+
+@pytest.mark.anyio
+async def test_patch_tool_path_extraction_uses_declared_file_path_params() -> None:
+    """Path extraction follows the tool's file_path_params, including list-item specs.
+
+    Pure-function coverage for the extraction used by PrimerManager's
+    auto-save handler; the save-on-first-mutation behavior itself is covered
+    in tests/test_primer_auto_save.py.
+    """
+    from dendrophis.session.primer import mutation_paths_from_tool_call
+
+    patch_tool = MockTool(
+        "patch",
+        mutates_files=True,
+        file_path_params=("file_path", "edits[].file_path"),
+    )
+    patch_arguments = json.dumps(
+        {
+            "file_path": "main.py",
+            "edits": [
+                {"search": "a", "replace": "b", "file_path": "other.py"},
+                {"search": "c", "replace": "d", "file_path": "third.py"},
+            ],
+        }
+    )
+
+    assert mutation_paths_from_tool_call(patch_tool, patch_arguments) == ["main.py", "other.py", "third.py"]
+    # Non-mutating tools extract nothing.
+    assert mutation_paths_from_tool_call(MockTool("read"), patch_arguments) is None

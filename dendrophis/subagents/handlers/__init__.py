@@ -10,6 +10,8 @@ from .debugger import execute as debugger_execute
 from .planner import PlannerHandler
 from .planner import execute as planner_execute
 from .researcher import ResearcherHandler
+from .scout import ScoutHandler
+from .scout import execute as scout_execute
 from .test_runner import TestRunnerHandler
 
 __all__ = [
@@ -18,8 +20,10 @@ __all__ = [
     "DebuggerHandler",
     "PlannerHandler",
     "ResearcherHandler",
+    "ScoutHandler",
     "TestRunnerHandler",
     "code_reviewer_execute",
     "debugger_execute",
     "planner_execute",
+    "scout_execute",
 ]

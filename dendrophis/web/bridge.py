@@ -21,8 +21,10 @@ from dendrophis.events.types import (
     ErrorEvent,
     FileCreatedEvent,
     FileModifiedEvent,
+    McpSyncCompletedEvent,
     MemoryAssociationEvent,
     MemorySavedEvent,
+    MemorySearchRequest,
     MemorySearchResponse,
     MemoryStatsUpdatedEvent,
     MessageSentEvent,
@@ -201,10 +203,12 @@ class EventBridge:
             (SubagentTaskFinishedEvent, self._handle_subagent_finished),
             # Memory & primer events
             (MemorySavedEvent, self._handle_memory_saved),
+            (MemorySearchRequest, self._handle_memory_search_request),
             (MemoryAssociationEvent, self._handle_memory_association),
             (MemorySearchResponse, self._handle_memory_search),
             (MemoryStatsUpdatedEvent, self._handle_memory_stats),
             (PrimerLoadedEvent, self._handle_primer_loaded),
+            (McpSyncCompletedEvent, self._handle_mcp_sync_completed),
             # Filesystem events
             (TrackFileRequest, self._handle_track_file),
             (UntrackFileRequest, self._handle_untrack_file),
@@ -912,14 +916,25 @@ class EventBridge:
             },
         )
 
+    def _handle_memory_search_request(self, event: MemorySearchRequest) -> None:
+        self.broadcast(
+            "THOUGHT_LOG",
+            {
+                "text": f"\U0001f50d Searching memories: '{event.query[:60]}' (limit {event.limit})",
+                "level": "info",
+            },
+        )
+
     def _handle_memory_search(self, event: MemorySearchResponse) -> None:
         for search_result in event.results[:8]:
             result_tags = search_result.get("tags") if isinstance(search_result, dict) else []
             self.broadcast(
                 "MEMORY_RETRIEVAL",
                 {
-                    "id": str(search_result.get("id", "mem")),
-                    "content": str(search_result.get("content", ""))[:240],
+                    # SearchMemoryTool serializes results as memory_id/summary;
+                    # fall back to the legacy id/content keys for older payloads.
+                    "id": str(search_result.get("memory_id") or search_result.get("id", "mem")),
+                    "content": str(search_result.get("summary") or search_result.get("content", ""))[:240],
                     "relevance": float(search_result.get("score", 0.8)),
                     "action": "retrieved",
                     "tags": result_tags if isinstance(result_tags, list) else [],
@@ -947,6 +962,24 @@ class EventBridge:
             {
                 "text": f"📚 Project primer loaded: {project_name} ({event.file_count} files)",
                 "level": "info",
+            },
+        )
+
+    def _handle_mcp_sync_completed(self, event: McpSyncCompletedEvent) -> None:
+        if event.success:
+            log_level = "info"
+            log_text = (
+                f"\U0001f50c MCP sync complete: {len(event.connected_servers)} server(s) connected, "
+                f"{event.tool_count} tool(s) registered"
+            )
+        else:
+            log_level = "error"
+            log_text = f"\U0001f50c MCP sync failed: {event.error or 'unknown error'}"
+        self.broadcast(
+            "THOUGHT_LOG",
+            {
+                "text": log_text,
+                "level": log_level,
             },
         )
 

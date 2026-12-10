@@ -228,7 +228,9 @@ class PermissionsConfig(ConfigModel):
     # Empty allowed_tools means all tools are permitted (unless denied).
     allowed_tools: list[str] = field(default_factory=list)
     denied_tools: list[str] = field(default_factory=list)
-    require_confirmation: list[str] = field(default_factory=lambda: ["bash", "delete_memory"])
+    # Empty by default: tools that need confirmation declare it themselves
+    # (BaseTool.requires_confirmation). Entries here add extra tools on top.
+    require_confirmation: list[str] = field(default_factory=list)
     bash: BashPermissions = field(default_factory=BashPermissions)
 
 
@@ -283,6 +285,15 @@ class UIConfig(ConfigModel):
 
 
 @dataclass
+class SessionsConfig(ConfigModel):
+    """Saved-session file retention settings."""
+
+    # Automatically delete saved session files older than this many days.
+    # 0 (or negative) disables pruning — session files are kept forever.
+    session_retention_days: int = 0
+
+
+@dataclass
 class MCPServerConfig(ConfigModel):
     """Configuration for an individual MCP server."""
 
@@ -308,18 +319,19 @@ class DendrophisConfig(ConfigModel):
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
     caching: CachingConfig = field(default_factory=CachingConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    sessions: SessionsConfig = field(default_factory=SessionsConfig)
     memory_db: str = "~/.config/dendrophis/memory.db"
     debug_log: str = "~/.config/dendrophis/debug.log"
     system_prompt: str = (
         "You are Dendrophis, an agentic coding assistant.\n\n"
-        "Investigate first using search and read tools (ripgrep, glob, read). Never guess file paths or symbol names.\n"
-        "File editing: Prefer edit/patch for surgical modifications, write for new files, and append for additions.\n"
-        "Code execution: Use execute_code for Python and bash for system commands.\n"
-        "Subagents: Use invoke_subagent to delegate focused implementation to code-writer "
-        '(with context={"files": [...]}), research to researcher (with focused queries, '
-        'context={"patterns": [...], "path": "...", "files": [...]}, and checking search_meta), '
-        "tests to test-runner, and reviews to code-reviewer.\n"
-        "Memory: Use search_memory, recall_memory, and save_memory for persistent context.\n"
+        "Investigate first with the available search and read tools. Never guess file paths or symbol names.\n"
+        "File editing: Prefer the surgical edit tools for modifications, the write tool for new files, "
+        "and the append tool for additions.\n"
+        "Code execution: Use the Python execution tool for Python and the shell tool for system commands.\n"
+        'Subagents: Delegate focused implementation to code-writer (with context={"files": [...]}), '
+        'research to researcher (with focused queries, context={"patterns": [...], "path": "...", '
+        '"files": [...]}, and checking search_meta), tests to test-runner, and reviews to code-reviewer.\n'
+        "Memory: Use the memory search, recall, and save tools for persistent context.\n"
         "Communication: Be concise, precise, and direct. "
         "Use clean Markdown (no LaTeX math formatting; use unicode arrows like -> or →).\n"
         "Safety: Require explicit approval before running destructive operations or repository mutations.\n"

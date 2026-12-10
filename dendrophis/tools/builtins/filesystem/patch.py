@@ -15,7 +15,6 @@ from dendrophis.tools.builtins.filesystem.utils import (
     run_auto_lint,
     try_unescape,
 )
-from dendrophis.tools.names import ToolName
 
 
 def extract_patch_strings(edit_entry: dict[str, str]) -> tuple[str | None, str | None]:
@@ -38,9 +37,14 @@ def extract_patch_strings(edit_entry: dict[str, str]) -> tuple[str | None, str |
 class PatchTool(BaseTool):
     """Edit a file by applying multiple non-contiguous search-and-replace blocks."""
 
+    order = 60
+    mutates_files = True
+    silent_in_interactive = True
+    file_path_params = ("file_path", "edits[].file_path")
+
     @property
     def name(self) -> str:
-        return ToolName.PATCH
+        return "patch"
 
     @property
     def description(self) -> str:

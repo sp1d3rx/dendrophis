@@ -7,7 +7,32 @@ from typing import Any
 
 
 class BaseTool(ABC):
-    """Abstract base class for all Dendrophis tools."""
+    """Abstract base class for all Dendrophis tools.
+
+    Declarative policy metadata: tools describe themselves here so no central
+    file needs to advertise them. Adding or removing a tool is a one-file job.
+    """
+
+    # Registry sort priority (lower sorts earlier).
+    order: int = 1000
+
+    # True for tools that modify files on disk. Drives the primer auto-save
+    # on first mutation in SessionToolExecutor.
+    mutates_files: bool = False
+
+    # Where mutated file paths live in the tool arguments. Dotted keys address
+    # top-level fields; "field[].subkey" addresses items of a list field
+    # (e.g. patch's edits[].file_path).
+    file_path_params: tuple[str, ...] = ("file_path",)
+
+    # Default confirmation requirement. Config permission lists still override.
+    requires_confirmation: bool = False
+
+    # Quiet progress reporting in interactive UIs (edit/write/patch previews).
+    silent_in_interactive: bool = False
+
+    # Hidden from the main-session registry (subagent-only tools).
+    excluded_from_main_session: bool = False
 
     @property
     @abstractmethod

@@ -10,7 +10,6 @@ from typing import Any
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
-from dendrophis.tools.names import ToolName
 
 _EXCLUDED_DIRS = frozenset(
     {
@@ -57,9 +56,12 @@ def _matches_glob(relative_posix: str, filename: str, pattern: str) -> bool:
 class GlobTool(BaseTool):
     """Find files by glob pattern."""
 
+    # Read/search tools sort first.
+    order = 10
+
     @property
     def name(self) -> str:
-        return ToolName.GLOB
+        return "glob"
 
     @property
     def description(self) -> str:

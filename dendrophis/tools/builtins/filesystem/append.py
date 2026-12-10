@@ -14,15 +14,17 @@ from dendrophis.tools.builtins.filesystem.utils import (
     restore_backup_file,
     run_auto_lint,
 )
-from dendrophis.tools.names import ToolName
 
 
 class AppendTool(BaseTool):
     """Append content to the end of a file, creating it if it doesn't exist."""
 
+    order = 90
+    mutates_files = True
+
     @property
     def name(self) -> str:
-        return ToolName.APPEND
+        return "append"
 
     @property
     def description(self) -> str:

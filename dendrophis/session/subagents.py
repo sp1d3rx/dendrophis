@@ -15,6 +15,7 @@ from dendrophis.subagents.handlers import (
     DebuggerHandler,
     PlannerHandler,
     ResearcherHandler,
+    ScoutHandler,
     TestRunnerHandler,
 )
 
@@ -81,9 +82,17 @@ class SubagentBootstrapper:
         )
         registry.register_handler("debugger", debugger.execute)
 
+        # Register scout handler with session's LLM client and config
+        # (used by PrimerManager for background project-understanding snapshots)
+        scout = ScoutHandler(
+            llm_client=self._llm_client,
+            config=self._config,
+        )
+        registry.register_handler("scout", scout.execute)
+
         # Keep handler instances for deterministic cleanup of
         # LLM clients they created themselves (e.g. dedicated models).
-        self._handlers = [researcher, code_writer, test_runner, code_reviewer, planner, debugger]
+        self._handlers = [researcher, code_writer, test_runner, code_reviewer, planner, debugger, scout]
 
         # Register executor globally for tools to access
         set_session_executor(self._executor)

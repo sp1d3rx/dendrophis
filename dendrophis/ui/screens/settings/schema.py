@@ -338,6 +338,12 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 fields=[
                     FieldSpec(("memory_db",), "Memory DB Path", WidgetKind.INPUT),
                     FieldSpec(("debug_log",), "Debug Log Path", WidgetKind.INPUT),
+                    FieldSpec(
+                        ("sessions", "session_retention_days"),
+                        "Session Retention (days, 0 = keep forever)",
+                        WidgetKind.INPUT,
+                        parse=parse_int,
+                    ),
                 ],
             ),
             GroupSpec(

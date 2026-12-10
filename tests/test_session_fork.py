@@ -111,3 +111,75 @@ def test_session_fork_method(
     # Check saved files in tmp_path
     session_files = list(tmp_path.glob("session-*.json*"))
     assert len(session_files) >= 1
+
+
+def _build_session(mock_config: DendrophisConfig, mock_context: ContextManager, tmp_path: Path):
+    """Build a Session wired to a persister writing into tmp_path."""
+    from unittest.mock import MagicMock
+
+    from dendrophis.config.loader import ConfigLoader, ConfigLoadResult
+    from dendrophis.session.session import Session
+
+    session_stats = SessionStats()
+    persister = SessionPersister(context=mock_context, stats=session_stats, config=mock_config)
+    persister.DEFAULT_SESSIONS_DIR = tmp_path
+
+    mock_loader = MagicMock(spec=ConfigLoader)
+    mock_loader.config = mock_config
+    loader_result = ConfigLoadResult(loader=mock_loader, system_prompt_source="default")
+
+    session = Session(
+        config_loader=loader_result,
+        context=mock_context,
+        stats=session_stats,
+        persister=persister,
+    )
+    session._persister = persister
+    return session
+
+
+def test_go_to_origin_loads_parent_session(
+    tmp_path: Path,
+    mock_config: DendrophisConfig,
+    mock_context: ContextManager,
+) -> None:
+    session = _build_session(mock_config, mock_context, tmp_path)
+    base_session_id = session.session_id
+
+    session.fork(name="experiment")
+    fork_session_id = session.session_id
+    assert fork_session_id != base_session_id
+
+    # Diverge: add a fork-only message, then jump back to the origin
+    session.context.append_user("fork-only message")
+    loaded_summary = session.go_to_origin()
+
+    assert loaded_summary is not None
+    assert session.session_id == base_session_id
+    assert session.parent_session_id is None
+    restored_messages = [message["content"] for message in session.context.messages]
+    assert not any("fork-only message" in content for content in restored_messages)
+    assert any("Hello from user" in content for content in restored_messages)
+    # The fork's divergent state was saved before switching
+    fork_files = list(tmp_path.glob(f"session-{fork_session_id[:8]}*.json*"))
+    assert fork_files, "fork branch was not saved before switching to origin"
+
+
+def test_go_to_origin_without_parent_returns_none(
+    tmp_path: Path,
+    mock_config: DendrophisConfig,
+    mock_context: ContextManager,
+) -> None:
+    session = _build_session(mock_config, mock_context, tmp_path)
+    assert session.parent_session_id is None
+    assert session.go_to_origin() is None
+
+
+def test_go_to_origin_missing_parent_file_returns_none(
+    tmp_path: Path,
+    mock_config: DendrophisConfig,
+    mock_context: ContextManager,
+) -> None:
+    session = _build_session(mock_config, mock_context, tmp_path)
+    session.parent_session_id = "deadbeefdeadbeef"
+    assert session.go_to_origin() is None

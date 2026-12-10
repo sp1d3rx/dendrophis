@@ -16,7 +16,6 @@ from dendrophis.tools.builtins.filesystem.utils import (
     restore_backup_file,
     run_auto_lint,
 )
-from dendrophis.tools.names import ToolName
 
 
 class EditFunctionTool(BaseTool):
@@ -27,9 +26,12 @@ class EditFunctionTool(BaseTool):
     indentation, and swaps in the new implementation in a single call.
     """
 
+    order = 70
+    mutates_files = True
+
     @property
     def name(self) -> str:
-        return ToolName.EDIT_FUNCTION
+        return "edit_function"
 
     @property
     def description(self) -> str:

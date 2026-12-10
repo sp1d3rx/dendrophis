@@ -302,6 +302,8 @@ class CodeWriterHandler:
         """Build an isolated context for the CodeWriter agent with system prompt and task content."""
         configuration = copy.deepcopy(self._config) if self._config else DendrophisConfig()
         configuration.system_prompt = CODE_WRITER_SYSTEM_PROMPT
+        # Isolated subagent context: no primer instruction (the subagent does not
+        # own the project manifest).
         context_manager = ContextManager(configuration)
 
         prompt_sections: list[str] = []

@@ -14,15 +14,18 @@ from dendrophis.tools.builtins.filesystem.utils import (
     restore_backup_file,
     run_auto_lint,
 )
-from dendrophis.tools.names import ToolName
 
 
 class WriteTool(BaseTool):
     """Write content to a new or existing file."""
 
+    order = 80
+    mutates_files = True
+    silent_in_interactive = True
+
     @property
     def name(self) -> str:
-        return ToolName.WRITE
+        return "write"
 
     @property
     def description(self) -> str:

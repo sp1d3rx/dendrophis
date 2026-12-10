@@ -8,15 +8,16 @@ from typing import Any
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
-from dendrophis.tools.names import ToolName
 
 
 class ListDirTool(BaseTool):
     """List the contents of a directory."""
 
+    order = 40
+
     @property
     def name(self) -> str:
-        return ToolName.LIST_DIR
+        return "list_dir"
 
     @property
     def description(self) -> str:

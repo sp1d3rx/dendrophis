@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from dendrophis.events import MultipleChoiceRequestEvent, MultipleChoiceResponseEvent
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.names import ToolName
 
 if TYPE_CHECKING:
     from dendrophis.events.protocol import IEventBus
@@ -31,7 +30,7 @@ class AskMultipleChoiceTool(BaseTool):
 
     @property
     def name(self) -> str:
-        return ToolName.ASK_MULTIPLE_CHOICE
+        return "ask_multiple_choice"
 
     @property
     def description(self) -> str:

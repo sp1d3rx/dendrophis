@@ -192,15 +192,11 @@ Sessions are saved automatically on exit to `~/.config/dendrophis/sessions/` as 
 
 ### Project Primer
 
-Dendrophis can remember your project across sessions. After you've explored a project and built up understanding, save a primer:
+Dendrophis can remember your project across sessions. The primer updates automatically: when the model starts work on a task it calls the `save_primer` tool, which tracks the key files involved and kicks off a background "scout" refresh that generates a per-file summary and a short project narrative. Re-saving is idempotent — unchanged files are not re-scouted.
 
-```
-/save-primer
-```
+On subsequent sessions, the primer loads automatically — you'll see a manifest of tracked files with their summaries (full file contents are read on demand). Use `/load-primer` to see the current status.
 
-On subsequent sessions, the primer loads automatically — you'll see a summary of tracked files and any that have changed since last time. Use `/load-primer` to see the current status.
-
-Primers are stored in `~/.config/dendrophis/primers/` and use content hashing to detect file edits made outside Dendrophis. Stale files are flagged so the agent knows to re-read them.
+Primers are stored in `~/.config/dendrophis/primers/` and use content hashing to detect file edits made outside Dendrophis. Stale files are re-scouted automatically on the next primer save. Disable the feature with `caching.pr_enabled: false`.
 
 ## License
 

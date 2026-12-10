@@ -42,14 +42,18 @@ def test_bash_multiple_categories_listed() -> None:
 def test_bash_auto_approved_categories_fall_back_to_tool_level() -> None:
     # 'ls' is filesystem_read, which is auto-approved by default — such a
     # command would not prompt at all; the fallback names the tool-level rule.
+    # Confirmation defaults now come from tool metadata, so the fallback is
+    # the generic tool-level reason rather than a config list entry.
     reason = explain_confirmation(DendrophisConfig(), "bash", _bash_args("ls -la"))
-    assert "require_confirmation" in reason
+    assert "requires confirmation" in reason
 
 
 def test_require_confirmation_tool_reason() -> None:
+    # delete_memory now declares requires_confirmation on the tool itself;
+    # the config-list-based explanation falls back to the generic reason.
     reason = explain_confirmation(DendrophisConfig(), "delete_memory", json.dumps({"key": "k"}))
     assert "delete_memory" in reason
-    assert "require_confirmation" in reason
+    assert "requires confirmation" in reason
 
 
 def test_unknown_tool_generic_reason() -> None:
@@ -59,15 +63,15 @@ def test_unknown_tool_generic_reason() -> None:
 
 
 def test_malformed_arguments_fall_back_without_raising() -> None:
-    assert "require_confirmation" in explain_confirmation(DendrophisConfig(), "bash", "not json")
-    assert "require_confirmation" in explain_confirmation(DendrophisConfig(), "bash", "")
+    assert "requires confirmation" in explain_confirmation(DendrophisConfig(), "bash", "not json")
+    assert "requires confirmation" in explain_confirmation(DendrophisConfig(), "bash", "")
 
 
 def test_custom_auto_approve_categories_change_reason() -> None:
     config = DendrophisConfig()
     config.permissions.bash.auto_approve_categories = ["filesystem_read", "package_manager"]
     reason = explain_confirmation(config, "bash", _bash_args("pip install requests"))
-    assert "require_confirmation" in reason
+    assert "requires confirmation" in reason
     reason = explain_confirmation(config, "bash", _bash_args("curl https://x.com"))
     assert "network" in reason
 
@@ -176,6 +180,7 @@ def test_check_bash_tool_level_deny_rules_still_apply() -> None:
 
 class _StubTool:
     self_confirming = False
+    requires_confirmation = True
     parameters: ClassVar[dict[str, Any]] = {}
     silent = False
 
@@ -231,7 +236,7 @@ async def test_tool_confirmation_event_carries_require_confirmation_reason() -> 
     event = await _run_until_confirmation(executor, events, _StubToolCall("delete_memory", json.dumps({"key": "k"})))
     assert isinstance(event, ToolConfirmationRequestEvent)
     assert "delete_memory" in event.reason
-    assert "require_confirmation" in event.reason
+    assert "requires confirmation" in event.reason
 
 
 async def test_bash_rm_prompts_when_bash_tool_allowed_but_category_not_auto_approved() -> None:

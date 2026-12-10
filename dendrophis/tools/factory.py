@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING
 
 from dendrophis.tools.builtins.todo_manager import TodoManager
@@ -12,9 +13,6 @@ from dendrophis.tools.registry import ToolRegistry
 if TYPE_CHECKING:
     from dendrophis.events.protocol import IEventBus
     from dendrophis.memory import MemoryStore
-
-# ClarifyTool is scoped exclusively to the code-writer subagent, not the main session.
-_MAIN_SESSION_EXCLUDED_CLASSES = frozenset({"InteractiveBaseTool", "BaseTool", "ClarifyTool"})
 
 
 def create_builtin_registry(
@@ -52,7 +50,9 @@ def create_builtin_registry(
 
     instantiated_tools = []
     for tool_class in discovered_classes:
-        if tool_class.__name__ in _MAIN_SESSION_EXCLUDED_CLASSES:
+        # Skip abstract bases and tools that declare themselves out of scope
+        # for the main session (subagent-only tools set excluded_from_main_session).
+        if inspect.isabstract(tool_class) or getattr(tool_class, "excluded_from_main_session", False):
             continue
         tool_instance = resolve_dependencies_and_instantiate(tool_class, dependency_dictionary)
         if tool_instance is not None:
@@ -63,7 +63,7 @@ def create_builtin_registry(
 
     if interactive:
         for tool in interactive_tools:
-            tool.silent = tool.name in ("edit", "write", "patch")
+            tool.silent = bool(getattr(tool, "silent_in_interactive", False))
 
         interactive_names = {tool.name for tool in interactive_tools}
 

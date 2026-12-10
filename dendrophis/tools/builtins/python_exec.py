@@ -9,7 +9,6 @@ import traceback
 from typing import Any
 
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.names import ToolName
 
 OUTPUT_MAX_CHARS = 8_000  # cap for stdout/stderr/exception
 LOCAL_VAR_MAX_CHARS = 2_000  # cap per serialized local variable
@@ -30,7 +29,7 @@ class PythonExecTool(BaseTool):
     @property
     def name(self) -> str:
         """The unique name of the tool."""
-        return ToolName.EXECUTE_CODE
+        return "execute_code"
 
     @property
     def description(self) -> str:

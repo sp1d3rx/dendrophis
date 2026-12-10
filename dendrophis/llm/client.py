@@ -174,6 +174,11 @@ class ModelInfo:
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def is_fallback(self) -> bool:
+        """True for entries of the hardcoded WELL_KNOWN_MODELS fallback catalog."""
+        return bool(self.extra.get("is_fallback"))
+
+    @property
     def is_text_generation(self) -> bool:
         if self.context_window > 0:
             low_id = self.id.lower()
@@ -341,13 +346,34 @@ class ModelInfo:
         )
 
 
+# Fallback catalog used when the /models endpoint is unreachable. Entries carry
+# ``is_fallback=True`` in extra so consumers (e.g. the model switcher) can tell
+# these hardcoded defaults apart from models actually served by the API,
+# without relying on the list's length.
 WELL_KNOWN_MODELS = [
-    ModelInfo(id="gpt-4o", context_window=128000, owned_by="openai"),
-    ModelInfo(id="gpt-4o-mini", context_window=128000, owned_by="openai"),
-    ModelInfo(id="claude-3-5-sonnet-20241022", context_window=200000, owned_by="anthropic"),
-    ModelInfo(id="meta-llama/Meta-Llama-3.1-405B-Instruct", context_window=128000, owned_by="meta"),
-    ModelInfo(id="meta-llama/Meta-Llama-3.1-70B-Instruct", context_window=128000, owned_by="meta"),
-    ModelInfo(id="meta-llama/Meta-Llama-3.1-8B-Instruct", context_window=128000, owned_by="meta"),
+    ModelInfo(id="gpt-4o", context_window=128000, owned_by="openai", extra={"is_fallback": True}),
+    ModelInfo(id="gpt-4o-mini", context_window=128000, owned_by="openai", extra={"is_fallback": True}),
+    ModelInfo(
+        id="claude-3-5-sonnet-20241022", context_window=200000, owned_by="anthropic", extra={"is_fallback": True}
+    ),
+    ModelInfo(
+        id="meta-llama/Meta-Llama-3.1-405B-Instruct",
+        context_window=128000,
+        owned_by="meta",
+        extra={"is_fallback": True},
+    ),
+    ModelInfo(
+        id="meta-llama/Meta-Llama-3.1-70B-Instruct",
+        context_window=128000,
+        owned_by="meta",
+        extra={"is_fallback": True},
+    ),
+    ModelInfo(
+        id="meta-llama/Meta-Llama-3.1-8B-Instruct",
+        context_window=128000,
+        owned_by="meta",
+        extra={"is_fallback": True},
+    ),
 ]
 
 
@@ -428,7 +454,9 @@ class LLMClient:
                     return [ModelInfo.from_api(model_data) for model_data in models_data.get("data", [])]
             except Exception as exc:
                 logger.debug("Failed to fetch models from %s, using built-in list: %s", url, exc)
-            return list(WELL_KNOWN_MODELS)
+            # Deep-ish copy: fresh extra dicts so consumers mutating extra
+            # cannot corrupt the module-level fallback catalog.
+            return [replace(model_info, extra=dict(model_info.extra)) for model_info in WELL_KNOWN_MODELS]
         finally:
             await self._close_retired_http(self._release_http(client))
 

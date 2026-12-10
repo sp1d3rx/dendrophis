@@ -12,6 +12,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static, TextArea
 
+from dendrophis.memory.events import stats_updated_event
 from dendrophis.memory.search import MemorySearcher
 
 if TYPE_CHECKING:
@@ -395,6 +396,8 @@ class MemoryViewerScreen(ModalScreen[None]):
 
         # Update the memory
         self._session.memory_store.update_memory(self._selected_memory_id, content=new_content, tags=new_tags)
+        # Tag edits can shift tag stats; keep bus consumers in sync.
+        self._publish_stats_updated()
 
         # Refresh the list and show detail again
         self._update_list(self.query_one("#memory-search", Input).value)
@@ -425,11 +428,31 @@ class MemoryViewerScreen(ModalScreen[None]):
 
         memory_id = self._selected_memory_id
         self._session.memory_store.delete_memory(memory_id)
+        # The store changed outside the memory tools; publish fresh stats so
+        # web bridge / stats consumers do not drift until the next tool save.
+        self._publish_stats_updated()
 
         # Refresh the list and clear detail
         self._update_list("")
         self._clear_detail()
         self.query_one("#memory-search", Input).focus()
+
+    def _publish_stats_updated(self) -> None:
+        """Publish MemoryStatsUpdatedEvent after a direct store mutation.
+
+        Best-effort: a missing bus or a stats failure must never break the
+        viewer interaction.
+        """
+        event_bus = getattr(self._session, "event_bus", None)
+        memory_store = self._session.memory_store
+        if event_bus is None or memory_store is None:
+            return
+        try:
+            stats_event = stats_updated_event(memory_store)
+            if stats_event is not None:
+                event_bus.publish(stats_event)
+        except Exception:
+            pass
 
     def action_dismiss_modal(self) -> None:
         """Close the memory viewer modal."""

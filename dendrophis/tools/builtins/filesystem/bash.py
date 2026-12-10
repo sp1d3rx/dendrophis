@@ -9,7 +9,6 @@ from typing import Any
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.bash_sandbox import BashSandbox
-from dendrophis.tools.names import ToolName
 
 # Matches /dev/null so it can be ignored by the /dev/* block check.
 _NULL_REDIRECT = re.compile(r"/dev/null\b")
@@ -19,6 +18,8 @@ _DEV_PATH_PATTERN = re.compile(r"(?:^|[\s><=|;&('\"])/dev(?:/|$|\s|['\"])")
 
 class BashTool(BaseTool):
     """Execute a bash command."""
+
+    order = 100
 
     def __init__(self) -> None:
         self._precomputed_simulations: dict[str, Any] = {}
@@ -31,7 +32,7 @@ class BashTool(BaseTool):
 
     @property
     def name(self) -> str:
-        return ToolName.BASH
+        return "bash"
 
     @property
     def description(self) -> str:

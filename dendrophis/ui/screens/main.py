@@ -13,7 +13,7 @@ from textual.screen import Screen
 from textual.widgets import Footer, Header
 from textual.worker import WorkerState
 
-from dendrophis.events import HintEvent, ModelSwitchRequest, WaitingForInputEvent
+from dendrophis.events import ContextUpdatedEvent, HintEvent, ModelSwitchRequest, WaitingForInputEvent
 from dendrophis.ui.screens.main_autocomplete import MainScreenAutocomplete
 from dendrophis.ui.screens.main_commands import MainScreenCommands
 from dendrophis.ui.screens.main_events import MainScreenEventHandler
@@ -141,10 +141,20 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
                 f"Project primer loaded: [bold]{primer_info['project_name']}[/bold] ({primer_info['file_count']} files)"
             ]
             if injection_result["injected"]:
-                output_parts.append(f"[green]  {injection_result['injected']} file(s) injected into context[/green]")
-                injected_files = injection_result.get("injected_files", [])
-                if injected_files:
-                    output_parts.append(f"  [dim]Files: {', '.join(injected_files)}[/dim]")
+                output_parts.append("[green]  Primer manifest injected into context[/green]")
+                manifest_files = injection_result.get("injected_files", [])
+                if manifest_files:
+                    output_parts.append(f"  [dim]Tracked: {', '.join(manifest_files)}[/dim]")
+                # Refresh context panels: injection bumped token_count but the
+                # panels snapshotted it on mount, before this deferred injection.
+                self._event_bus.publish(
+                    ContextUpdatedEvent(
+                        token_count=self._session.context.token_count,
+                        token_pct=self._session.context.token_pct,
+                        turn_count=self._session.context.get_turn_count(),
+                        full_chat_restored=False,
+                    )
+                )
             if primer_info["understanding"]:
                 output_parts.append(f"  {primer_info['understanding']}")
 
@@ -216,6 +226,21 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
             if loaded_info:
                 self.app._update_title()
                 message_count = loaded_info.get("message_count", 0)
+                # Resume replaced the context — re-inject the primer manifest.
+                self._session.load_project_primer()
+                self._session.inject_primer_files()
+                # load_session emitted ContextUpdatedEvent before this re-injection
+                # bumped token_count; emit again so panels show the final count.
+                # full_chat_restored stays False: load_session already replayed the
+                # chat, and this emit only needs to refresh the token panels.
+                self._event_bus.publish(
+                    ContextUpdatedEvent(
+                        token_count=self._session.context.token_count,
+                        token_pct=self._session.context.token_pct,
+                        turn_count=self._session.context.get_turn_count(),
+                        full_chat_restored=False,
+                    )
+                )
                 if as_fork:
                     self.notify(
                         f"Forked session [{self._session.session_id[:8]}] with {message_count} messages",

@@ -6,13 +6,15 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from dendrophis.events.types import MemorySavedEvent, MemorySearchRequest, MemorySearchResponse
+from dendrophis.memory.events import stats_updated_event
 from dendrophis.memory.models import MemorySearchResult
 from dendrophis.memory.scope import current_project_id, default_scope, scope_for_project
 from dendrophis.memory.search import MemorySearcher
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.names import ToolName
 
 if TYPE_CHECKING:
+    from dendrophis.events.protocol import IEventBus
     from dendrophis.memory import MemoryStore
 
 
@@ -22,12 +24,15 @@ DEFAULT_MEMORY_DB = Path.home() / ".config" / "dendrophis" / "memory.db"
 class SaveMemoryTool(BaseTool):
     """Save a memory entry for later retrieval."""
 
-    def __init__(self, store: MemoryStore) -> None:
+    def __init__(self, store: MemoryStore, event_bus: IEventBus | None = None) -> None:
         self._store = store
+        # Optional: the factory DI dict always supplies a bus; tests and
+        # direct construction may not. Publishing is skipped when absent.
+        self._event_bus = event_bus
 
     @property
     def name(self) -> str:
-        return ToolName.SAVE_MEMORY
+        return "save_memory"
 
     @property
     def description(self) -> str:
@@ -36,7 +41,13 @@ class SaveMemoryTool(BaseTool):
             "The memory will be searchable later. "
             "Use this to remember important context, preferences, or facts. "
             "Memories are scoped to the current project by default so they do not "
-            "leak into other projects."
+            "leak into other projects. "
+            "Writing searchable memories: lead with the key noun(s) a future search "
+            "would use (subsystem, feature), include the date and the decision or "
+            "outcome, and avoid saving facts already recorded in the repo (code, "
+            "README, commit messages) \u2014 save the reasoning and the current state "
+            "instead. Delete memories once they are superseded or the issue is "
+            "resolved and verified; a graveyard of closed items drowns out live ones."
         )
 
     @property
@@ -51,7 +62,13 @@ class SaveMemoryTool(BaseTool):
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional tags for categorizing the memory (e.g., ['preference', 'python']).",
+                    "description": (
+                        "Tags for categorization. Recommended convention: one tag for the "
+                        "subsystem or topic (e.g. 'primer', 'ui', 'config', 'llm-client'), "
+                        "plus one for the kind of entry ('bugfix', 'design-decision', "
+                        "'preference', 'todo', 'policy'). Tags enable exact filtering when "
+                        "semantic search misses, so always include at least the topic tag."
+                    ),
                 },
                 "project_id": {
                     "type": "string",
@@ -75,6 +92,18 @@ class SaveMemoryTool(BaseTool):
                 source="auto",
                 project_id=effective_project,
             )
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    MemorySavedEvent(
+                        memory_id=entry.id,
+                        content=content,
+                        tags=list(tags or []),
+                        source="auto",
+                    )
+                )
+                stats_event = await asyncio.to_thread(stats_updated_event, self._store)
+                if stats_event is not None:
+                    self._event_bus.publish(stats_event)
             return {
                 "success": True,
                 "memory_id": entry.id,
@@ -88,12 +117,13 @@ class SaveMemoryTool(BaseTool):
 class SearchMemoryTool(BaseTool):
     """Search saved memories by query, tags, or project."""
 
-    def __init__(self, store: MemoryStore) -> None:
+    def __init__(self, store: MemoryStore, event_bus: IEventBus | None = None) -> None:
         self._store = store
+        self._event_bus = event_bus
 
     @property
     def name(self) -> str:
-        return ToolName.SEARCH_MEMORY
+        return "search_memory"
 
     @property
     def description(self) -> str:
@@ -159,29 +189,49 @@ class SearchMemoryTool(BaseTool):
         limit: int = 5,
     ) -> dict[str, Any]:
         try:
+            if self._event_bus is not None:
+                # Announce search intent so observability consumers see the
+                # request in flight, not just the eventual response.
+                self._event_bus.publish(
+                    MemorySearchRequest(
+                        query=query or tag or "",
+                        limit=limit,
+                        project_id=project_id,
+                        tag=tag,
+                    )
+                )
             results = await asyncio.to_thread(self._run_search, query, tag, project_id, limit)
+            results_payload = [
+                {
+                    "memory_id": result.memory.id,
+                    "project_id": result.memory.project_id,
+                    "summary": (
+                        result.memory.summary
+                        or (
+                            result.memory.content[:200] + "..."
+                            if len(result.memory.content) > 200
+                            else result.memory.content
+                        )
+                    ),
+                    "tags": result.memory.tags,
+                    "source": result.memory.source,
+                    "score": result.score,
+                    "method": result.method,
+                }
+                for result in results
+            ]
+            if self._event_bus is not None:
+                self._event_bus.publish(
+                    MemorySearchResponse(
+                        query=query or tag or "",
+                        results=results_payload,
+                        count=len(results_payload),
+                    )
+                )
             return {
                 "success": True,
-                "results": [
-                    {
-                        "memory_id": result.memory.id,
-                        "project_id": result.memory.project_id,
-                        "summary": (
-                            result.memory.summary
-                            or (
-                                result.memory.content[:200] + "..."
-                                if len(result.memory.content) > 200
-                                else result.memory.content
-                            )
-                        ),
-                        "tags": result.memory.tags,
-                        "source": result.memory.source,
-                        "score": result.score,
-                        "method": result.method,
-                    }
-                    for result in results
-                ],
-                "count": len(results),
+                "results": results_payload,
+                "count": len(results_payload),
             }
         except Exception as error:
             return {"error": f"Failed to search memory: {error}"}
@@ -190,12 +240,15 @@ class SearchMemoryTool(BaseTool):
 class DeleteMemoryTool(BaseTool):
     """Delete a memory entry."""
 
-    def __init__(self, store: MemoryStore) -> None:
+    requires_confirmation = True
+
+    def __init__(self, store: MemoryStore, event_bus: IEventBus | None = None) -> None:
         self._store = store
+        self._event_bus = event_bus
 
     @property
     def name(self) -> str:
-        return ToolName.DELETE_MEMORY
+        return "delete_memory"
 
     @property
     def description(self) -> str:
@@ -218,6 +271,10 @@ class DeleteMemoryTool(BaseTool):
         try:
             success = await asyncio.to_thread(self._store.delete_memory, memory_id)
             if success:
+                if self._event_bus is not None:
+                    stats_event = await asyncio.to_thread(stats_updated_event, self._store)
+                    if stats_event is not None:
+                        self._event_bus.publish(stats_event)
                 return {"success": True, "memory_id": memory_id, "message": "Memory deleted successfully."}
             return {"success": False, "memory_id": memory_id, "message": "Memory not found."}
         except Exception as memory_error:
@@ -232,7 +289,7 @@ class RecallMemoryTool(BaseTool):
 
     @property
     def name(self) -> str:
-        return ToolName.RECALL_MEMORY
+        return "recall_memory"
 
     @property
     def description(self) -> str:

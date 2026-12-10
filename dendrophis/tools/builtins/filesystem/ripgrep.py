@@ -10,15 +10,16 @@ from typing import Any
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
-from dendrophis.tools.names import ToolName
 
 
 class RipgrepTool(BaseTool):
     """Search file contents using ripgrep."""
 
+    order = 20
+
     @property
     def name(self) -> str:
-        return ToolName.RIPGREP
+        return "ripgrep"
 
     @property
     def description(self) -> str:

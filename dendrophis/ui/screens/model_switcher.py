@@ -79,6 +79,7 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         super().__init__()
         self._session = session
         self._all_models = []
+        self._visible_models: list = []
         self._is_loading = False
 
     def compose(self) -> ComposeResult:
@@ -102,8 +103,9 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         else:
             status.update(f"Showing {len(self._all_models)} cached text models.")
             self._update_list("")
-            # Even if we have models, refresh in background if they are just well-known defaults
-            if len(self._session.models) <= 6:  # WELL_KNOWN_MODELS size
+            # Refresh in the background when the cache is just the hardcoded
+            # fallback catalog, so real served models replace it.
+            if self._session.models_are_fallback:
                 self.run_worker(self._load_models())
 
     async def _load_models(self) -> None:
@@ -131,28 +133,39 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         option_list.clear_options()
 
         filter_text = filter_text.lower()
-        sorted_models = sorted(
-            self._all_models, key=lambda model: (model.id != self._session.config.llm.model, model.id)
-        )
+        current_model_id = self._session.config.llm.model
+        sorted_models = sorted(self._all_models, key=lambda model: (model.id != current_model_id, model.id))
+        visible_models = [model for model in sorted_models if filter_text in model.id.lower()]
+        self._visible_models = visible_models
 
-        for model in sorted_models:
-            if filter_text in model.id.lower():
-                # Create a rich table for the label to keep the nice layout
-                table = Table.grid(expand=True)
-                table.add_column()  # ID
-                table.add_column(justify="right")  # Meta
+        for model in visible_models:
+            # Create a rich table for the label to keep the nice layout
+            table = Table.grid(expand=True)
+            table.add_column()  # ID
+            table.add_column(justify="right")  # Meta
 
-                ctx_val = model.context_window
-                ctx_str = f"{ctx_val // 1024}k" if ctx_val > 0 else "?"
+            ctx_val = model.context_window
+            ctx_str = f"{ctx_val // 1024}k" if ctx_val > 0 else "?"
 
-                price_val = model.cost_per_1m
-                price_str = f" • ${price_val:.2f}/1M" if price_val > 0 else " • free"
+            price_val = model.cost_per_1m
+            price_str = f" • ${price_val:.2f}/1M" if price_val > 0 else " • free"
 
-                # Tool support indicator
-                tool_str = "[green]✓ tools[/]" if model.supports_tools else "[red]✗ tools[/]"
+            # Tool support indicator
+            tool_str = "[green]✓ tools[/]" if model.supports_tools else "[red]✗ tools[/]"
+            current_str = " [bold cyan]● current[/]" if model.id == current_model_id else ""
 
-                table.add_row(escape(model.id), f"{tool_str} [dim]{ctx_str} ctx{price_str}[/dim]")
-                option_list.add_option(Option(table, id=model.id))
+            table.add_row(escape(model.id), f"{current_str}{tool_str} [dim]{ctx_str} ctx{price_str}[/dim]")
+            # No Option id: model IDs (e.g. "meta-llama/Llama-3.1-8B") contain
+            # characters Textual rejects as DOM ids, and selection resolves via
+            # the index-mapped _visible_models list instead.
+            option_list.add_option(Option(table))
+
+        # Keep the first (current) model highlighted after every rebuild.
+        if visible_models:
+            option_list.highlighted = 0
+        else:
+            status = self.query_one("#switcher-status", Label)
+            status.update(f"No text models match {filter_text!r}." if filter_text else "No text models available.")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter the model list as the user types."""
@@ -161,9 +174,15 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Dismiss with (model_id, clear_context) tuple."""
-        if event.option.id:
-            clear = self.query_one("#clear-context", Checkbox).value
-            self.dismiss((str(event.option.id), clear))
+        if event.option_index is None or event.option_index >= len(self._visible_models):
+            return
+        model = self._visible_models[event.option_index]
+        clear = self.query_one("#clear-context", Checkbox).value
+        if model.id == self._session.config.llm.model and not clear:
+            # Already active; nothing to switch (don't emit a switch event).
+            self.dismiss(None)
+            return
+        self.dismiss((model.id, clear))
 
     def action_dismiss_modal(self) -> None:
         """Close the switcher without changing the model."""

@@ -9,7 +9,6 @@ from typing import Any
 from dendrophis.events import get_event_bus
 from dendrophis.events.types import TodoRequestEvent
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.names import ToolName
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +22,7 @@ class TodoTool(BaseTool):
 
     @property
     def name(self) -> str:
-        return ToolName.TODO
+        return "todo"
 
     @property
     def description(self) -> str:
