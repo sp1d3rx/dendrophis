@@ -50,6 +50,33 @@ class InteractiveBaseTool(BaseTool):
     def parameters(self) -> dict[str, Any]:
         return self._base_tool.parameters
 
+    # Delegate declarative policy metadata to the wrapped base tool so factory
+    # filtering (order, silent, confirmation, primer auto-save) sees the same
+    # behaviour in interactive and non-interactive modes.
+    @property
+    def order(self) -> int:
+        return self._base_tool.order
+
+    @property
+    def mutates_files(self) -> bool:
+        return self._base_tool.mutates_files
+
+    @property
+    def file_path_params(self) -> tuple[str, ...]:
+        return self._base_tool.file_path_params
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self._base_tool.requires_confirmation
+
+    @property
+    def silent_in_interactive(self) -> bool:
+        return self._base_tool.silent_in_interactive
+
+    @property
+    def excluded_from_main_session(self) -> bool:
+        return self._base_tool.excluded_from_main_session
+
     def _handle_approval_event(self, event: Any) -> None:
         """Callback for when an approval event is received from the event bus."""
         if event.request_id in self._pending_approvals:

@@ -1,4 +1,10 @@
-"""PrimerPanel — displays project primer and understanding phase status."""
+"""PrimerPanel — displays project primer state.
+
+Shows only primer facts (project, tracked files, scout coverage, staleness).
+The old "Context gathering / Context learning" turn-count line was removed:
+it implied a staged understanding phase that no longer exists — context
+comes from the primer manifest plus on-demand file reads from turn 0.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +17,6 @@ from dendrophis.events import (
     EventBus,
     PrimerLoadedEvent,
     PrimerScreenRequest,
-    UnderstandingStatsUpdatedEvent,
     listen,
 )
 from dendrophis.ui.widgets.panels.base import TextPanel
@@ -21,21 +26,18 @@ if TYPE_CHECKING:
 
 
 class PrimerPanel(TextPanel):
-    """Panel showing project primer status and understanding phase detection."""
+    """Panel showing project primer status: project name, tracked files, scout coverage."""
 
     def __init__(self, session: Session, event_bus: EventBus) -> None:
         super().__init__()
         self._session = session
         self._event_bus = event_bus
-        # Local cache for primer info
         self._primer_loaded: bool = False
         self._primer_file_count: int = 0
         self._primer_project_name: str = "?"
-        # Local cache for understanding stats
-        self._understanding_established: bool = False
-        self._understanding_checkpoint: int = -1
-        self._understanding_min_turns: int = 5
-        self._understanding_current_turn: int = 0
+        self._primer_summarised_count: int = 0
+        self._primer_stale_count: int = 0
+        self._primer_manifest_tokens: int = 0
 
     def on_mount(self) -> None:
         self._events = self._event_bus.bind(self)
@@ -51,37 +53,25 @@ class PrimerPanel(TextPanel):
 
     def _update_from_session(self) -> None:
         """Initialize local cache from session state."""
-        # Understanding stats
-        stats = self._session.get_understanding_stats()
-        self._understanding_established = stats.get("established", False)
-        self._understanding_checkpoint = stats.get("checkpoint_turn", -1)
-        self._understanding_min_turns = stats.get("min_turns_required", 5)
-        self._understanding_current_turn = self._session.context.get_turn_count()
-
-        # Primer info
         info = self._session.load_project_primer()
         if info:
             self._primer_loaded = True
             self._primer_file_count = info.get("file_count", 0)
             self._primer_project_name = info.get("project_name", "?")
+            self._primer_summarised_count = info.get("summarised_count", 0)
+            self._primer_stale_count = info.get("stale_count", 0)
+            self._primer_manifest_tokens = info.get("manifest_tokens", 0)
         else:
             self._primer_loaded = False
             self._primer_file_count = 0
             self._primer_project_name = "?"
+            self._primer_summarised_count = 0
+            self._primer_stale_count = 0
+            self._primer_manifest_tokens = 0
 
     @listen
     def _on_context_updated(self, event: ContextUpdatedEvent) -> None:
-        """Update turn count when context changes."""
-        self._understanding_current_turn = event.turn_count
-        self.update_value()
-
-    @listen
-    def _on_understanding_updated(self, event: UnderstandingStatsUpdatedEvent) -> None:
-        """Update understanding stats when they change."""
-        self._understanding_established = event.established
-        self._understanding_checkpoint = event.checkpoint_turn
-        self._understanding_min_turns = event.min_turns_required
-        self._understanding_current_turn = event.current_turn
+        """Refresh staleness view on turn boundaries (hashes are re-verified on load)."""
         self.update_value()
 
     @listen
@@ -90,29 +80,51 @@ class PrimerPanel(TextPanel):
         self._primer_loaded = event.project_id is not None
         self._primer_file_count = event.file_count
         self._primer_project_name = event.project_name or "?"
+        self._primer_summarised_count = event.summarised_count
+        self._primer_stale_count = event.stale_count
+        self._primer_manifest_tokens = event.manifest_tokens
         self.update_value()
 
+    @staticmethod
+    def _format_token_size(token_count: int) -> str:
+        """Render a token count in k-notation (1000 -> '1k', 1200 -> '1.2k')."""
+        if token_count >= 1000:
+            value = f"{token_count / 1000:.1f}"
+            if value.endswith(".0"):
+                value = value[:-2]
+            return f"{value}k"
+        return str(token_count)
+
+    @staticmethod
+    def _bar(done_count: int, total_count: int, width: int = 10) -> str:
+        """Render a small filled/unfilled coverage bar."""
+        filled = min(done_count, total_count) * width // total_count if total_count else 0
+        return "[#94e2d5]" + "█" * filled + "[dim]" + "░" * (width - filled) + "[/]"
+
     def render_value(self) -> str:
-        """Return the primer + understanding status display string."""
-        # ── Understanding phase ──────────────────────────────────────────
-        if self._understanding_established:
-            understanding_line = f"[#a6e3a1]✔ Established[/]  [dim](turn {self._understanding_checkpoint})[/]"
-        elif self._understanding_current_turn >= self._understanding_min_turns:
-            understanding_line = (
-                f"[#f9e2af]⟳ Learning[/]  "
-                f"[dim](turn {self._understanding_current_turn}/{self._understanding_min_turns}+)[/]"
+        """Return the primer status display string."""
+        if not self._primer_loaded:
+            return "[dim]No primer[/dim]\n[dim]Created automatically on the first file edit.[/dim]"
+
+        # Scout coverage line: green when fully summarised, yellow while the
+        # background scout is still working.
+        if self._primer_file_count == 0:
+            coverage_line = "[dim]0 files tracked[/dim]"
+        elif self._primer_summarised_count >= self._primer_file_count:
+            coverage_line = (
+                f"{self._bar(self._primer_summarised_count, self._primer_file_count)} "
+                f"[#94e2d5]{self._primer_file_count}[/] [dim]scouted[/dim]"
             )
         else:
-            understanding_line = (
-                f"[dim]◌ Gathering[/]  "
-                f"[dim](turn {self._understanding_current_turn}/{self._understanding_min_turns}+)[/]"
+            coverage_line = (
+                f"{self._bar(self._primer_summarised_count, self._primer_file_count)} "
+                f"[#f9e2af]{self._primer_summarised_count}/{self._primer_file_count}[/] [dim]scouting…[/dim]"
             )
 
-        # ── Project primer ──────────────────────────────────────────────
-        if not self._primer_loaded:
-            return f"{understanding_line}\n[dim]No primer[/dim]"
+        lines = [f"[bold]{escape(self._primer_project_name)}[/]", coverage_line]
+        if self._primer_stale_count > 0:
+            lines.append(f"[#f9e2af]{self._primer_stale_count} changed[/]")
+        if self._primer_manifest_tokens > 0:
+            lines.append(f"[dim]{self._format_token_size(self._primer_manifest_tokens)} tokens[/dim]")
 
-        return (
-            f"{understanding_line}\n[#94e2d5]{self._primer_file_count} files[/]\n"
-            f"[dim]{escape(self._primer_project_name)}[/]"
-        )
+        return "\n".join(lines)

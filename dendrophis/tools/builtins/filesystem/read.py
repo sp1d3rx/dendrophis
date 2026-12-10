@@ -8,15 +8,16 @@ from typing import Any
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
-from dendrophis.tools.names import ToolName
 
 
 class ReadTool(BaseTool):
     """Read a file or directory."""
 
+    order = 30
+
     @property
     def name(self) -> str:
-        return ToolName.READ
+        return "read"
 
     @property
     def description(self) -> str:

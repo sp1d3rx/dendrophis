@@ -30,7 +30,10 @@ class ContextManager:
 
     MAX_FILE_BYTES = 200_000
 
-    def __init__(self, config: DendrophisConfig) -> None:
+    def __init__(
+        self,
+        config: DendrophisConfig,
+    ) -> None:
         self._config = config
         self.messages: list[dict[str, Any]] = []
         self.token_count: int = 0
@@ -46,12 +49,13 @@ class ContextManager:
 
     def _init_system(self) -> None:
         if self._system_prompt:
-            msg: dict[str, Any] = {"role": "system", "content": self._system_prompt}
+            system_content = self._system_prompt
+            msg: dict[str, Any] = {"role": "system", "content": system_content}
             self.messages = [msg]
             if getattr(self._config.llm, "visual_system_prompt", False):
                 self.token_count = 310
             else:
-                self.token_count = count_tokens(self._system_prompt)
+                self.token_count = count_tokens(system_content)
 
     def update_system_prompt_caching(self, caching_enabled: bool) -> None:
         """Update cache_control on system prompt after model is known.
@@ -83,6 +87,18 @@ class ContextManager:
         """Append a system message (e.g., for memory associations)."""
         msg: dict[str, Any] = {"role": "system", "content": text}
         self.messages.append(msg)
+        self.token_count += count_tokens(text) + 4
+
+    def insert_system_after_prompt(self, text: str) -> None:
+        """Insert a stable system message right after the system prompt (index 1).
+
+        Used for content that belongs to the cacheable prefix (e.g. the primer
+        manifest): placing it early keeps it stable across turns so prompt
+        caching can reuse it.
+        """
+        msg: dict[str, Any] = {"role": "system", "content": text}
+        insert_index = 1 if self.messages and self.messages[0].get("role") == "system" else 0
+        self.messages.insert(insert_index, msg)
         self.token_count += count_tokens(text) + 4
 
     def append_assistant(

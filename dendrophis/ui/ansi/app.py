@@ -128,11 +128,8 @@ SLASH_COMMAND_SPECS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("fresh", "/fresh", "Clear chat without primer", "_cmd_fresh"),
     SlashCommandSpec("compact", "/compact", "Compact older conversation history", "_cmd_compact"),
     SlashCommandSpec("fork", "/fork [name]", "Fork current context into a new session branch", "_cmd_fork"),
+    SlashCommandSpec("origin", "/origin", "Switch to the parent (origin) session of a fork", "_cmd_origin"),
     SlashCommandSpec("export", "/export", "Export conversation to a Markdown file", "_cmd_export"),
-    SlashCommandSpec("save-primer", "/save-primer", "Save project primer for future sessions", "_cmd_save_primer"),
-    SlashCommandSpec("load-primer", "/load-primer", "Load project primer into context", "_cmd_load_primer"),
-    SlashCommandSpec("track", "/track <file>", "Add a file to the project primer", "_cmd_track"),
-    SlashCommandSpec("untrack", "/untrack <file>", "Remove a file from the project primer", "_cmd_untrack"),
     SlashCommandSpec("set", "/set <text>", "Override the last assistant response", "_cmd_set"),
     SlashCommandSpec("normal", "/normal", "Deactivate active skills", "_cmd_normal", aliases=("stop",)),
     SlashCommandSpec("hello", "/hello", "Greeting from Dendrophis", "_cmd_hello"),
@@ -567,16 +564,19 @@ class AnsiApp:
                 self._info(
                     f"{verb} session [{self._session.session_id[:8]}] ({loaded_info.get('message_count', 0)} messages)"
                 )
+                # Resume replaces the context, so re-inject the primer manifest
+                # (in place, replacing any stale copy from the saved session).
+                self._session.load_project_primer()
+                self._session.inject_primer_files()
             else:
                 self._error(f"Failed to load session: {self._session_path}")
         else:
             primer_info = self._session.load_project_primer()
             if primer_info:
-                injection_result = self._session.inject_primer_files()
-                injected_count = injection_result.get("injected", 0)
+                self._session.inject_primer_files()
                 self._info(
                     f"Primer loaded: {primer_info['project_name']} "
-                    f"({injected_count}/{primer_info['file_count']} file(s) injected)"
+                    f"({primer_info['file_count']} file(s), manifest injected)"
                 )
 
         self._startup_info_task = self._spawn_task(self._show_startup_info())
@@ -792,8 +792,7 @@ class AnsiApp:
     def _cmd_clear(self, _argument_text: str) -> None:
         self._session.reset()
         injection_result = self._session.inject_primer_files()
-        injected_count = injection_result.get("injected", 0)
-        suffix = f" ({injected_count} primer file(s) re-injected)" if injected_count else ""
+        suffix = " (primer manifest re-injected)" if injection_result.get("injected") else ""
         self._info(f"Context cleared{suffix}.")
 
     def _cmd_fresh(self, _argument_text: str) -> None:
@@ -814,56 +813,20 @@ class AnsiApp:
         label = f" ({fork_name})" if fork_name else ""
         self._info(f"Forked into new session branch {new_id[:8]}{label}.")
 
+    def _cmd_origin(self, _argument_text: str) -> None:
+        if not self._session.parent_session_id:
+            self._error("This session is not a fork — no origin to jump to.")
+            return
+        origin_short_id = self._session.parent_session_id[:8]
+        loaded_info = self._session.go_to_origin()
+        if not loaded_info:
+            self._error(f"Origin session {origin_short_id} not found on disk (may have been pruned).")
+            return
+        message_count = loaded_info.get("message_count", 0)
+        self._info(f"Switched to origin session {self._session.session_id[:8]} ({message_count} messages).")
+
     def _cmd_export(self, _argument_text: str) -> None:
         self._export_markdown()
-
-    def _cmd_save_primer(self, _argument_text: str) -> None:
-        if not self._session.config.caching.pr_enabled:
-            self._error("Project primer is disabled in config (caching.pr_enabled).")
-            return
-        saved_project = self._session.save_project_primer()
-        if saved_project:
-            self._info(f"Project primer saved: {saved_project}")
-        else:
-            self._error("Failed to save project primer.")
-
-    def _cmd_load_primer(self, _argument_text: str) -> None:
-        if not self._session.config.caching.pr_enabled:
-            self._error("Project primer is disabled in config (caching.pr_enabled).")
-            return
-        primer_info = self._session.load_project_primer()
-        if primer_info:
-            injection_result = self._session.inject_primer_files()
-            self._info(
-                f"Loaded primer {primer_info['project_name']} "
-                f"({injection_result.get('injected', 0)}/{primer_info['file_count']} files injected)"
-            )
-        else:
-            self._info("No project primer found for this directory.")
-
-    def _cmd_track(self, argument_text: str) -> None:
-        if not argument_text:
-            self._info("Usage: /track <file_path>")
-            return
-        if not self._session.config.caching.pr_enabled:
-            self._error("Primer feature is disabled in config.")
-            return
-        if self._session.track_file(argument_text):
-            self._info(f"Now tracking: {argument_text}")
-        else:
-            self._error(f"Failed to track: {argument_text}")
-
-    def _cmd_untrack(self, argument_text: str) -> None:
-        if not argument_text:
-            self._info("Usage: /untrack <file_path>")
-            return
-        if not self._session.config.caching.pr_enabled:
-            self._error("Primer feature is disabled in config.")
-            return
-        if self._session.untrack_file(argument_text):
-            self._info(f"Stopped tracking: {argument_text}")
-        else:
-            self._error(f"Failed to untrack: {argument_text}")
 
     def _cmd_set(self, argument_text: str) -> None:
         if not argument_text:

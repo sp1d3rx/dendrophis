@@ -20,7 +20,6 @@ from dendrophis.events import (
 from dendrophis.permissions import Decision, PermissionPolicy
 from dendrophis.tools.bash_sandbox import BashSandbox, is_heredoc_write_pattern
 from dendrophis.tools.executor import ToolResult, is_tool_error
-from dendrophis.tools.names import ToolName
 
 # Constants for tool execution timeouts
 CONFIRMATION_TIMEOUT = 300.0  # 5 minutes
@@ -163,7 +162,7 @@ class SessionToolExecutor:
                 invalid_tools.append((call_index, tool_call, error_message))
                 continue
 
-            if tool_call.name == ToolName.BASH:
+            if tool_call.name == "bash":
                 self._process_bash_tool(
                     call_index,
                     tool_call,
@@ -319,6 +318,16 @@ class SessionToolExecutor:
     ) -> None:
         """Apply permission policy to non-bash tool calls."""
         decision = policy.check_tool(tool_call.name)
+        tool_object = self._tool_registry.get(tool_call.name) if self._tool_registry else None
+        # Tools self-declare confirmation needs (BaseTool.requires_confirmation);
+        # config lists add extra tools on top. Self-confirming tools (interactive
+        # wrappers) handle approval themselves, so don't double-prompt.
+        if (
+            decision == Decision.ALLOW
+            and getattr(tool_object, "requires_confirmation", False)
+            and not getattr(tool_object, "self_confirming", False)
+        ):
+            decision = Decision.CONFIRM
         if decision == Decision.DENY:
             invalid_tools.append((call_index, tool_call, f"Tool '{tool_call.name}' is not permitted"))
             return
@@ -327,7 +336,6 @@ class SessionToolExecutor:
             return
 
         # CONFIRM — skip generic dialog if tool manages its own confirmation
-        tool_object = self._tool_registry.get(tool_call.name) if self._tool_registry else None
         if tool_object is not None and tool_object.self_confirming:
             approved_tools.append((call_index, tool_call, False))
             return
@@ -545,6 +553,11 @@ class SessionToolExecutor:
         execution_succeeded = (
             single_result.success if hasattr(single_result, "success") else not is_tool_error(single_result.content)
         )
+        # Carry the tool's self-declared mutation metadata on the event so bus
+        # consumers (PrimerManager auto-saves the primer on the first file
+        # mutation) can react without a registry lookup or a direct dependency
+        # on the executor.
+        tool_instance_for_metadata = self._tool_registry.get(tool_call.name) if self._tool_registry else None
         self._emit(
             ToolExecutionFinishedEvent(
                 tool_name=tool_call.name,
@@ -552,6 +565,8 @@ class SessionToolExecutor:
                 tool_call_id=tool_call.id,
                 duration_seconds=duration_seconds,
                 error_message=error_details,
+                arguments=tool_call.arguments or "",
+                mutates_files=bool(getattr(tool_instance_for_metadata, "mutates_files", False)),
             )
         )
         return single_result

@@ -108,3 +108,6 @@ session-*.md
 
 # local dev scripts
 scripts/servers/start_splash_server.sh
+
+# primer data (if ever written inside repo)
+*.primer.json

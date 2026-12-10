@@ -11,7 +11,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
@@ -20,6 +19,26 @@ from textual.widgets.markdown import MarkdownFence
 
 if TYPE_CHECKING:
     from textual.widgets import Static as TextualStatic
+
+
+def _escape_markup_value(value: str) -> str:
+    """Escape every square bracket so Textual renders the value as literal text.
+
+    rich.markup.escape only escapes bracket runs that look like markup tags
+    (``[dim]``, ``[#f00]``, ...). A raw ``[`` inside a JSON value (e.g.
+    ``["a", "b"]``) derails Textual's markup parser, which then leaks a later
+    closing tag (``[/cyan]``) as literal text. Escaping all brackets is safe
+    for both rich and Textual (``\\[`` renders as a literal bracket).
+
+    Textual parses ``\\[`` as an escaped literal bracket (there is no ``\\\\``
+    unescape), so a value ending in a backslash would swallow whatever ``[``
+    follows it — including the closing tag. A trailing space breaks the pair;
+    it is invisible inside the styled span.
+    """
+    escaped = value.replace("[", "\\[").replace("]", "\\]")
+    if escaped.endswith("\\"):
+        escaped += " "
+    return escaped
 
 
 # Tag configuration — order matters: longer/more-specific first.
@@ -100,7 +119,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
             if len(command_string) > 60:
                 command_string = command_string[:57] + "…"
             if command_string:
-                return f" [cyan]{escape(command_string)}[/cyan]"
+                return f" [cyan]{_escape_markup_value(command_string)}[/cyan]"
 
         if tool_name in ("glob", "ripgrep"):
             pattern_string = arguments_data.get("pattern", "")
@@ -110,9 +129,9 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 or arguments_data.get("file_path")
                 or arguments_data.get("search_path")
             )
-            path_suffix = f" [dim]in {escape(str(path_string))}[/dim]" if path_string else ""
+            path_suffix = f" [dim]in {_escape_markup_value(str(path_string))}[/dim]" if path_string else ""
             if pattern_string:
-                return f" [cyan]{escape(str(pattern_string))}[/cyan]{path_suffix}"
+                return f" [cyan]{_escape_markup_value(str(pattern_string))}[/cyan]{path_suffix}"
 
         if tool_name == "search_memory":
             query_input = arguments_data.get("query")
@@ -131,14 +150,14 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 query_string = str(query_input)
                 if len(query_string) > 60:
                     query_string = query_string[:57] + "…"
-                parts_list.append(f"[cyan]{escape(query_string)}[/cyan]")
+                parts_list.append(f"[cyan]{_escape_markup_value(query_string)}[/cyan]")
 
             if tags_string:
-                parts_list.append(f"[dim]({escape(tags_string)})[/dim]")
+                parts_list.append(f"[dim]({_escape_markup_value(tags_string)})[/dim]")
 
             if not query_input and not tags_string:
                 if project_identifier:
-                    parts_list.append(f"[dim]project: {escape(str(project_identifier))}[/dim]")
+                    parts_list.append(f"[dim]project: {_escape_markup_value(str(project_identifier))}[/dim]")
                 if limit_number is not None:
                     parts_list.append(f"[dim]limit: {limit_number}[/dim]")
 
@@ -153,7 +172,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 memory_string = str(memory_identifier)
                 if len(memory_string) > 60:
                     memory_string = memory_string[:57] + "…"
-                return f" [cyan]{escape(memory_string)}[/cyan]"
+                return f" [cyan]{_escape_markup_value(memory_string)}[/cyan]"
 
         if tool_name == "save_memory":
             content_input = arguments_data.get("content") or arguments_data.get("memory") or arguments_data.get("text")
@@ -168,8 +187,8 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                         tags_string = ", ".join(str(item) for item in tags_input)
                     else:
                         tags_string = str(tags_input)
-                    tags_suffix = f" [dim]({escape(tags_string)})[/dim]"
-                return f" [cyan]{escape(content_string)}[/cyan]{tags_suffix}"
+                    tags_suffix = f" [dim]({_escape_markup_value(tags_string)})[/dim]"
+                return f" [cyan]{_escape_markup_value(content_string)}[/cyan]{tags_suffix}"
 
         if tool_name == "ask_multiple_choice":
             question_input = arguments_data.get("question") or arguments_data.get("prompt")
@@ -177,7 +196,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 question_string = str(question_input)
                 if len(question_string) > 60:
                     question_string = question_string[:57] + "…"
-                return f" [cyan]{escape(question_string)}[/cyan]"
+                return f" [cyan]{_escape_markup_value(question_string)}[/cyan]"
 
         if tool_name == "invoke_subagent":
             agent_name = (
@@ -192,7 +211,9 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
             task_string = str(task_description)
             if len(task_string) > 50:
                 task_string = task_string[:47] + "…"
-            return f" [cyan]{escape(str(agent_name))}[/cyan] [dim]{escape(task_string)}[/dim]"
+            escaped_agent = _escape_markup_value(str(agent_name))
+            escaped_task = _escape_markup_value(task_string)
+            return f" [cyan]{escaped_agent}[/cyan] [dim]{escaped_task}[/dim]"
 
         if tool_name in ("execute_code", "python_exec"):
             code_snippet = arguments_data.get("code") or arguments_data.get("script") or arguments_data.get("command")
@@ -200,12 +221,14 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 code_string = str(code_snippet)
                 if len(code_string) > 60:
                     code_string = code_string[:57] + "…"
-                return f" [cyan]{escape(code_string)}[/cyan]"
+                return f" [cyan]{_escape_markup_value(code_string)}[/cyan]"
 
         if tool_name == "todo":
             action_type = arguments_data.get("action", "")
             item_text = arguments_data.get("text") or arguments_data.get("todo_id", "")
-            return f" [cyan]{escape(str(action_type))}[/cyan] [dim]{escape(str(item_text))}[/dim]"
+            escaped_action = _escape_markup_value(str(action_type))
+            escaped_item = _escape_markup_value(str(item_text))
+            return f" [cyan]{escaped_action}[/cyan] [dim]{escaped_item}[/dim]"
 
         if tool_name == "compact_context":
             previous_tokens = arguments_data.get("previous_token_count")
@@ -221,7 +244,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 return f" [dim]({int(original_tokens):,} tokens)[/dim]"
             failure_reason = arguments_data.get("reason")
             if failure_reason:
-                return f" [dim]({escape(str(failure_reason))})[/dim]"
+                return f" [dim]({_escape_markup_value(str(failure_reason))})[/dim]"
 
         if tool_name in (
             "read",
@@ -304,7 +327,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                     if function_name:
                         suffix_text = f" [dim]({function_name})[/dim]"
 
-                return f" [cyan]{escape(relative_path)}[/cyan]{suffix_text}"
+                return f" [cyan]{_escape_markup_value(relative_path)}[/cyan]{suffix_text}"
 
         # Fallback 1: check common primary keys
         common_keys = (
@@ -329,7 +352,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 value_string = str(value_data)
                 if len(value_string) > 60:
                     value_string = value_string[:57] + "…"
-                return f" [cyan]{escape(value_string)}[/cyan]"
+                return f" [cyan]{_escape_markup_value(value_string)}[/cyan]"
 
         # Fallback 2: key-value summary for any other tool with arguments
         fallback_items = []
@@ -342,7 +365,9 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                 value_string = str(argument_value)
             if len(value_string) > 40:
                 value_string = value_string[:37] + "…"
-            fallback_items.append(f"[dim]{escape(str(argument_key))}=[/dim][cyan]{escape(value_string)}[/cyan]")
+            fallback_items.append(
+                f"[dim]{_escape_markup_value(str(argument_key))}=[/dim][cyan]{_escape_markup_value(value_string)}[/cyan]"
+            )
             if len(fallback_items) >= 3:
                 break
 
@@ -665,7 +690,7 @@ class AssistantMessage(Vertical):
         if self._model_id:
             # Shorten common model names
             model_short = self._model_id.split("/")[-1]
-            label_text += f" [dim]({escape(model_short)})[/dim]"
+            label_text += f" [dim]({_escape_markup_value(model_short)})[/dim]"
         yield AssistantLabel(label_text)
         if self._loading:
             yield self._loading
@@ -1333,7 +1358,7 @@ class ToolResultMessage(Vertical):
             returncode = self._parsed_bash.get("returncode", 0)
             exit_str = " [green](exit: 0)[/green]" if returncode == 0 else f" [red](exit: {returncode})[/red]"
 
-        escaped_description = escape(self._description) if self._description else ""
+        escaped_description = _escape_markup_value(self._description) if self._description else ""
 
         label = f"{self._tool_name}{display_args}{exit_str}"
         if escaped_description:

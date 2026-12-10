@@ -26,6 +26,7 @@ from dendrophis.events import (
     ConfigReloadedEvent,
     ContextUpdatedEvent,
     EventBus,
+    McpSyncCompletedEvent,
     ModelSwitchedEvent,
     PrimerLoadedEvent,
     SessionResetEvent,
@@ -80,6 +81,15 @@ class Session:
         # DI-provided or default
         self.context = context or ContextManager(self.config)
         self.llm = llm or LLMClient(self.config.llm)
+        # Live config watcher state: mtime of the config file at last check,
+        # and whether the polling watcher is active (stopped in aclose()).
+        # Seeded from the loaded file so a first poll is a no-op unless the
+        # file changed since launch.
+        self._config_mtime: int | None = None
+        with contextlib.suppress(OSError):
+            self._config_mtime = config_loader.path.stat().st_mtime_ns
+        self._config_watcher_active = False
+        self._config_watcher_interval = 0.0
         # LLM clients retired by reload_config(); released in aclose().
         self._retired_llm_clients: list[LLMClient] = []
         # Background MCP config sync started by reload_config(); observed by
@@ -171,6 +181,12 @@ class Session:
         return self._memory_store
 
     @property
+    def event_bus(self) -> EventBus | None:
+        """Public accessor for the session event bus (UI surfaces that mutate
+        shared state, e.g. the memory viewer, publish through this)."""
+        return self._event_bus
+
+    @property
     def skill_manager(self) -> SkillManager | None:
         """Public accessor for the skill manager used by UI frontends."""
         return self._skill_manager
@@ -207,6 +223,7 @@ class Session:
         """Fetch available models and update context_limit from active model's context_window."""
         self.models = await self.llm.fetch_models()
         self.models_by_id = {model_info.id: model_info for model_info in self.models}
+        self.models_are_fallback = bool(self.models) and all(model_info.is_fallback for model_info in self.models)
         if self._chat:
             self._chat.models = self.models
             self._chat.models_by_id = self.models_by_id
@@ -290,12 +307,17 @@ class Session:
         """
         if fork_name is not None:
             self.fork_name = fork_name
-        return self._persister.save(
+        saved_path = self._persister.save(
             self.session_id,
             self._session_file,
             fork_name=self.fork_name,
             parent_session_id=self.parent_session_id,
         )
+        # Record the written path so subsequent saves update the same file
+        # instead of spawning a new timestamped file each time.
+        if saved_path is not None:
+            self._session_file = saved_path
+        return saved_path
 
     def fork(self, name: str | None = None) -> str:
         """Fork the current session context into a new session branch.
@@ -324,6 +346,22 @@ class Session:
         # Immediately save new session branch
         self.save_session()
         return self.session_id
+
+    def go_to_origin(self) -> dict[str, Any] | None:
+        """Save the current session and load its parent (origin) in place.
+
+        Returns:
+            The loaded session summary dict, or None if this session has no
+            parent or the origin file is no longer on disk (e.g. pruned by
+            session retention).
+        """
+        if not self.parent_session_id:
+            return None
+        origin_file = self._persister.find_saved_session_file(self.parent_session_id)
+        if origin_file is None:
+            return None
+        self.save_session()
+        return self.load_session(str(origin_file))
 
     def load_session(self, path: str, fork: bool = False) -> dict[str, Any] | None:
         """Load a session from a JSON file.
@@ -381,12 +419,12 @@ class Session:
     # Project Primer (Delegated to PrimerManager)
     # =========================================================================
 
-    def save_project_primer(self) -> str | None:
+    def save_project_primer(self, extra_files: list[str] | None = None) -> str | None:
         """Capture current project understanding as a primer file."""
         if not self.config.caching.pr_enabled:
             return None
         if self._primer_manager:
-            project_id = self._primer_manager.save_project_primer()
+            project_id = self._primer_manager.save_project_primer(extra_files=extra_files)
             if project_id is not None:
                 self._publish_primer_loaded()
             return project_id
@@ -450,6 +488,9 @@ class Session:
                         file_count=primer_summary["file_count"],
                         turn_count=primer_summary.get("turn_count", 0),
                         understanding=primer_summary.get("understanding", ""),
+                        summarised_count=primer_summary.get("summarised_count", 0),
+                        stale_count=primer_summary.get("stale_count", 0),
+                        manifest_tokens=primer_summary.get("manifest_tokens", 0),
                     )
                 )
             else:
@@ -479,10 +520,70 @@ class Session:
 
         self._emit(SessionResetEvent())
 
-    def reload_config(self) -> None:
-        """Re-read config from disk and reinitialise the LLM client."""
+    def reload_config(self, external: bool = False) -> None:
+        """Re-read config from disk and reinitialise the LLM client.
+
+        ``external`` marks reloads triggered by the config-file watcher so
+        listeners can distinguish hand edits from settings-UI saves.
+        """
         self.config_loader.reload()
-        self._apply_loaded_config()
+        self._apply_loaded_config(external=external)
+
+    def start_config_watcher(self, interval_seconds: float = 2.0) -> None:
+        """Begin polling the config file for external changes (e.g. hand edits).
+
+        When the file's mtime changes, the new config is applied live via the
+        same path as reload_config() — no restart required. Idempotent; the
+        watcher is stopped in aclose().
+        """
+        if self._config_watcher_active:
+            return
+        self._config_watcher_active = True
+        self._config_mtime = self._current_config_mtime()
+        self._config_watcher_interval = interval_seconds
+
+    def poll_config_changes(self) -> bool:
+        """One-shot config check for external pollers (e.g. a UI timer).
+
+        Returns True when a reload was applied. Inert when the watcher was
+        never started.
+        """
+        if not self._config_watcher_active:
+            return False
+        return self.check_config_changes()
+
+    def _current_config_mtime(self) -> int | None:
+        """Return the config file's mtime in nanoseconds, or None if unreadable.
+
+        Nanosecond granularity: float seconds can collide on coarse
+        filesystems and would miss rapid successive edits.
+        """
+        try:
+            return self.config_loader.path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def check_config_changes(self) -> bool:
+        """Apply the on-disk config when the file changed since last check.
+
+        Returns True if a reload was applied. Tolerates transient read
+        failures (e.g. the file being rewritten) without raising.
+        """
+        current_mtime = self._current_config_mtime()
+        if current_mtime is None:
+            return False
+        # Reload when the mtime moved in either direction — a rewind (e.g. an
+        # external editor restoring a backup) is still a change.
+        if self._config_mtime is not None and current_mtime == self._config_mtime:
+            return False
+        try:
+            self.reload_config(external=True)
+        except Exception as reload_error:
+            logger.warning("Live config reload failed, keeping current config: %s", reload_error)
+            self._config_mtime = current_mtime
+            return False
+        self._config_mtime = current_mtime
+        return True
 
     def switch_config(self, config_path: str | Path) -> None:
         """Point the session at a different config file and reinitialise from it."""
@@ -490,7 +591,7 @@ class Session:
         self.config_loader = result.loader
         self._apply_loaded_config()
 
-    def _apply_loaded_config(self) -> None:
+    def _apply_loaded_config(self, external: bool = False) -> None:
         """Propagate the loader's current config to clients, context, and handlers."""
         self.config = self.config_loader.config
         # Build the replacement first: if construction fails, the current
@@ -516,6 +617,11 @@ class Session:
             self._event_handler._llm = new_llm
         if self._subagent_bootstrapper:
             self._subagent_bootstrapper.update_runtime(new_llm, self.config)
+        if self._primer_manager is not None:
+            # Keep the primer's scout executor pointing at the live executor
+            self._primer_manager._subagent_executor = (
+                self._subagent_bootstrapper.executor if self._subagent_bootstrapper else None
+            )
 
         if getattr(self, "mcp_manager", None):
             if hasattr(self.mcp_manager, "config"):
@@ -529,13 +635,16 @@ class Session:
                 self._mcp_sync_task = sync_task
                 sync_task.add_done_callback(self._on_mcp_sync_done)
 
-        self._emit(ConfigReloadedEvent())
+        self._emit(ConfigReloadedEvent(external=external))
 
     def _on_mcp_sync_done(self, task: asyncio.Task) -> None:
         """Done callback: observe the outcome of the background MCP sync task.
 
         Retrieves the task's exception so a failed sync is logged instead of
-        silently swallowed (asyncio's 'Task exception was never retrieved').
+        silently swallowed (asyncio's 'Task exception was never retrieved'),
+        and notifies UI consumers. Per-server connect failures never raise out
+        of sync_servers (the manager publishes McpSyncCompletedEvent itself),
+        so reaching here with an exception means sync itself blew up.
         Cancellation (e.g. from aclose) is expected and not logged.
         """
         if task.cancelled():
@@ -543,9 +652,12 @@ class Session:
         exception = task.exception()
         if exception is not None:
             logger.warning("MCP config sync failed: %s", exception)
+            self._emit(McpSyncCompletedEvent(success=False, error=str(exception)))
 
     async def aclose(self) -> None:
         """Close the LLM client and release resources."""
+        # Deactivate the live config watcher so it cannot reload mid-shutdown.
+        self._config_watcher_active = False
         # Drain any in-flight MCP config sync before closing the manager, so it
         # cannot spawn new connect tasks after cleanup has begun. Its outcome
         # was already observed by _on_mcp_sync_done; suppress here so a failed
@@ -556,6 +668,9 @@ class Session:
             sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await sync_task
+        # Cancel any in-flight background scout refresh (primer summaries).
+        if self._primer_manager is not None:
+            await self._primer_manager.cancel_scout_refresh()
         if getattr(self, "mcp_manager", None):
             await self.mcp_manager.aclose()
         for retired_client in self._retired_llm_clients:

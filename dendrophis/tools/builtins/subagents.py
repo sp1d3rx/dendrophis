@@ -6,7 +6,6 @@ from typing import Any
 
 from dendrophis.subagents import get_session_executor
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.names import ToolName
 
 
 class InvokeSubagentTool(BaseTool):
@@ -23,7 +22,7 @@ class InvokeSubagentTool(BaseTool):
 
     @property
     def name(self) -> str:
-        return ToolName.INVOKE_SUBAGENT
+        return "invoke_subagent"
 
     @property
     def description(self) -> str:
@@ -125,9 +124,11 @@ class InvokeSubagentTool(BaseTool):
 class ClarifyTool(BaseTool):
     """Tool for the code-writer to ask the orchestrator for clarification."""
 
+    excluded_from_main_session = True
+
     @property
     def name(self) -> str:
-        return ToolName.CLARIFY
+        return "clarify"
 
     @property
     def description(self) -> str:

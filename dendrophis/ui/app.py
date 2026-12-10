@@ -96,6 +96,10 @@ class DendrophisApp(App):
         # Subscribe to events
         self._setup_event_handlers()
 
+        # Watch the config file for external (hand) edits and apply them live.
+        self._session.start_config_watcher()
+        self.set_interval(2.0, self._poll_config_changes)
+
         # Update title with session ID and model
         self._update_title()
 
@@ -168,6 +172,9 @@ class DendrophisApp(App):
         """Re-apply theme colors and title when configuration is saved."""
         self._apply_colors()
         self._update_title()
+        # An external config edit applied live — tell the user what changed.
+        if getattr(event, "external", False):
+            self.notify("Config reloaded from disk", severity="information")
 
     @listen
     def _on_auth_failed(self, event: AuthFailedEvent) -> None:
@@ -191,6 +198,13 @@ class DendrophisApp(App):
 
         # Check calibration for initial model
         self.call_later(self._check_and_prompt_calibration, self._session.config.llm.model)
+
+    def _poll_config_changes(self) -> None:
+        """Timer tick: apply external config file edits to the live session."""
+        # The toast is emitted by _on_config_reloaded via ConfigReloadedEvent;
+        # notifying here too would double every reload toast.
+        if self._session.poll_config_changes() and self._debug_widget:
+            self._debug_widget.write("[NOTIFY] Config reloaded from disk")
 
     async def on_unmount(self) -> None:
         # Stop the web observability server so its uvicorn task doesn't keep the

@@ -57,3 +57,26 @@ def test_format_tool_args_empty_arguments() -> None:
     assert formatted_result == ""
     formatted_result_empty_object = _format_tool_args("search_memory", "{}")
     assert formatted_result_empty_object == ""
+
+
+def test_format_tool_args_escapes_json_array_brackets() -> None:
+    """Raw [ in a value derails Textual's markup parser and leaks closing tags."""
+    arguments_json = json.dumps({"files": ["dendrophis/session/primer.py", "dendrophis/memory/project.py"]})
+    formatted_result = _format_tool_args("save_memory", arguments_json)
+    assert "\\[" in formatted_result
+    # Every bracket inside the styled value must be escaped so the parser
+    # never mistakes value content for a tag.
+    value_segment = formatted_result.split("[cyan]", 1)[1].rsplit("[/cyan]", 1)[0]
+    assert "[" not in value_segment.replace("\\[", "")
+    assert "]" not in value_segment.replace("\\]", "")
+
+
+def test_format_tool_args_trailing_backslash_does_not_swallow_close_tag() -> None:
+    """A value ending in backslash would escape the following '[', leaking the tag."""
+    arguments_json = json.dumps({"command": "echo hi\\"})
+    formatted_result = _format_tool_args("bash", arguments_json)
+    assert formatted_result.endswith("[/cyan]")
+    # The backslash must not sit directly before the closing tag's bracket.
+    assert "\\[" not in formatted_result.split("[/cyan]")[-1]
+    closing_tag_index = formatted_result.index("[/cyan]")
+    assert formatted_result[closing_tag_index - 1] != "\\"

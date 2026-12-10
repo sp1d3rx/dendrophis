@@ -17,6 +17,7 @@ class SubagentRequest:
         "code-reviewer",
         "test-runner",
         "debugger",
+        "scout",
     ]
     task_id: str
     payload: dict[str, Any]

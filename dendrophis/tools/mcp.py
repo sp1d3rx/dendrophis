@@ -16,6 +16,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from dendrophis.config.schema import DendrophisConfig
+from dendrophis.events.protocol import IEventBus
+from dendrophis.events.types import McpSyncCompletedEvent
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.registry import ToolRegistry
 
@@ -104,13 +106,25 @@ class MCPManager:
         config: DendrophisConfig,
         tool_registry: ToolRegistry,
         debug_logger: Callable[[str], None] | None = None,
+        event_bus: IEventBus | None = None,
     ) -> None:
         self.config = config
         self.tool_registry = tool_registry
         self.debug_logger = debug_logger
+        # Optional: used to publish McpSyncCompletedEvent when a sync or
+        # initialization pass finishes. Wiring keeps the manager bus-free in
+        # tests; session UI consumers get the event via SessionFactory.
+        self._event_bus = event_bus
         self._sessions: dict[str, ClientSession] = {}
         self._contexts: dict[str, Any] = {}
         self._tasks: list[asyncio.Task[None]] = []
+        # Per-server connect failures from the current sync pass, so
+        # initialize_servers can report an aggregate outcome without changing
+        # _connect_server's log-and-swallow contract.
+        self._connect_errors: dict[str, str] = {}
+        # Detached watcher task that publishes McpSyncCompletedEvent once the
+        # current connect batch settles (see _spawn_sync_reporter).
+        self._sync_reporter_task: asyncio.Task | None = None
         self._launch_configs: dict[str, tuple[str, tuple[str, ...], tuple[tuple[str, str], ...], str | None]] = {}
 
     def log(self, message: str) -> None:
@@ -119,6 +133,24 @@ class MCPManager:
         else:
             logger.info("[MCP] %s", message)
 
+    def _publish_sync_completed(self, success: bool, error: str | None = None) -> None:
+        """Publish McpSyncCompletedEvent describing the post-sync state."""
+        if self._event_bus is None:
+            return
+        connected = sorted(self._sessions.keys())
+        tool_count = sum(1 for tool in self.tool_registry.all() if isinstance(tool, MCPTool))
+        try:
+            self._event_bus.publish(
+                McpSyncCompletedEvent(
+                    success=success,
+                    error=error,
+                    connected_servers=connected,
+                    tool_count=tool_count,
+                )
+            )
+        except Exception as publish_error:
+            self.log(f"Failed to publish MCP sync completion event: {publish_error}")
+
     async def initialize_servers(self) -> None:
         """Start and connect to all configured MCP servers."""
         if not self.config.mcp_servers:
@@ -126,11 +158,41 @@ class MCPManager:
             return
 
         self._tasks = [task for task in self._tasks if not task.done()]
+        self._connect_errors.clear()
         for name, cfg in self.config.mcp_servers.items():
             if not cfg.enabled:
                 self.log(f"MCP server '{name}' is disabled in configuration.")
                 continue
             self._tasks.append(asyncio.create_task(self._connect_server(name, cfg)))
+        # Report the aggregate outcome once all per-server connects settle so
+        # UI consumers refresh against the final state, not a partial one.
+        # _connect_server keeps its log-and-swallow contract; failures are
+        # collected in _connect_errors and surfaced via the event instead.
+        # Report the aggregate outcome in a detached watcher rather than
+        # awaiting the connect tasks here. MCP handshakes can hang on a wedged
+        # server, and initialize_servers is awaited during startup; awaiting
+        # the tasks would let one bad server block the whole app. The watcher
+        # self-cancels once every connect settles (or when it is cancelled),
+        # so it never keeps the process alive.
+        if self._tasks and self._event_bus is not None:
+            self._spawn_sync_reporter(list(self._tasks))
+
+    def _spawn_sync_reporter(self, connect_tasks: list[asyncio.Task]) -> None:
+        """Publish McpSyncCompletedEvent once the given connect tasks settle."""
+
+        async def _report() -> None:
+            try:
+                await asyncio.gather(*connect_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                # Shutdown/cancel: nothing left to report.
+                return
+            if self._connect_errors:
+                first_name, first_error = next(iter(self._connect_errors.items()))
+                self._publish_sync_completed(success=False, error=f"{first_name}: {first_error}")
+            else:
+                self._publish_sync_completed(success=True)
+
+        self._sync_reporter_task = asyncio.create_task(_report())
 
     @staticmethod
     def _open_debug_log(debug_log_path: str):
@@ -210,6 +272,7 @@ class MCPManager:
 
         except Exception as error:
             self.log(f"Failed to connect to MCP server '{name}': {error}")
+            self._connect_errors[name] = str(error)
             await self._cleanup_server(name)
 
     async def execute_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any:
@@ -284,6 +347,13 @@ class MCPManager:
 
     async def aclose(self) -> None:
         self.log("Closing all MCP servers...")
+        # Stop the sync reporter first: it gathers the connect tasks and would
+        # otherwise outlive cleanup.
+        if self._sync_reporter_task is not None and not self._sync_reporter_task.done():
+            self._sync_reporter_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._sync_reporter_task
+        self._sync_reporter_task = None
         pending_tasks = [task for task in self._tasks if not task.done()]
         for task in pending_tasks:
             task.cancel()

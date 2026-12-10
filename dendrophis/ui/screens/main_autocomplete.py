@@ -12,7 +12,7 @@ from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
 if TYPE_CHECKING:
     from dendrophis.session.session import Session
 
-_ARGUMENT_COMMANDS = frozenset({"/track", "/untrack", "/set", "/fork"})
+_ARGUMENT_COMMANDS = frozenset({"/set", "/fork"})
 _find_matching_files = find_matching_files
 
 
@@ -50,19 +50,10 @@ class MainScreenAutocomplete:
             [
                 ("/compact", "Manually compact context to reduce token usage"),
                 ("/fork", "Fork current context into a new session branch"),
+                ("/origin", "Switch to the parent (origin) session of a fork"),
                 ("/export", "Export conversation to markdown file"),
             ]
         )
-
-        if primer_enabled:
-            commands.extend(
-                [
-                    ("/save-primer", "Save project primer for future sessions"),
-                    ("/load-primer", "Load the project primer and inject it into context"),
-                    ("/track", "Add a file to the project primer"),
-                    ("/untrack", "Remove a file from the project primer"),
-                ]
-            )
 
         commands.append(("/set", "Override the last assistant response"))
 

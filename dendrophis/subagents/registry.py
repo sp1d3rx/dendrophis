@@ -65,6 +65,12 @@ class SubagentRegistry:
                 modifies_files=False,
                 spec_path=self.specs_dir / "debugger.md",
             ),
+            "scout": AgentDefinition(
+                name="scout",
+                description="Produce structured project understanding for primers",
+                modifies_files=False,
+                spec_path=self.specs_dir / "scout.md",
+            ),
         }
 
     def get(self, name: str) -> AgentDefinition | None:

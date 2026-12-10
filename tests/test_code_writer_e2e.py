@@ -145,7 +145,7 @@ Keep the existing old_func function unchanged."""
 @pytest.mark.anyio
 async def test_code_writer_read_only_task(code_writer: CodeWriterHandler) -> None:
     """Test a read-only task: describe a function."""
-    task = """Read the file dendrophis/tools/names.py and list all tool names defined there."""
+    task = """Read the file dendrophis/tools/base.py and describe what the BaseTool class declares."""
 
     request = SubagentRequest(
         agent="code-writer",

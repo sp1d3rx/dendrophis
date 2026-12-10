@@ -4,34 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from dendrophis.tools.names import ToolName
-
 if TYPE_CHECKING:
     from dendrophis.tools.base import BaseTool
 
 
-PREFERRED_TOOL_ORDER: tuple[str, ...] = (
-    ToolName.GLOB,
-    ToolName.RIPGREP,
-    ToolName.READ,
-    ToolName.LIST_DIR,
-    ToolName.EDIT,
-    ToolName.PATCH,
-    ToolName.EDIT_FUNCTION,
-    ToolName.WRITE,
-    ToolName.APPEND,
-    ToolName.BASH,
-)
-
-
-PREFERRED_TOOL_ORDER_INDEX: dict[str, int] = {
-    tool_name: tool_order_index for tool_order_index, tool_name in enumerate(PREFERRED_TOOL_ORDER)
-}
-
-
-def _tool_sort_key(tool: BaseTool) -> int:
-    """Sort key for tools according to PREFERRED_TOOL_ORDER."""
-    return PREFERRED_TOOL_ORDER_INDEX.get(tool.name, len(PREFERRED_TOOL_ORDER_INDEX))
+def _tool_sort_key(tool: BaseTool) -> tuple[int, str]:
+    """Sort key from each tool's self-declared order metadata, name as tiebreak."""
+    return (getattr(tool, "order", 1000), tool.name)
 
 
 class ToolRegistry:

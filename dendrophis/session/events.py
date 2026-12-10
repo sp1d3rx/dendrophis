@@ -19,7 +19,6 @@ from dendrophis.events import (
     ModelSwitchRequest,
     PrimerInjectRequest,
     PrimerLoadRequest,
-    PrimerSaveRequest,
     ReasoningEffortChangedEvent,
     ReasoningEffortChangeRequest,
     SendMessageRequest,
@@ -169,11 +168,6 @@ class SessionEventHandler:
     async def _on_compact_request(self, event: CompactRequest) -> None:
         """Handle compaction request from UI."""
         await self._session.compact()
-
-    @listen
-    def _on_primer_save_request(self, event: PrimerSaveRequest) -> None:
-        """Handle primer save request from UI."""
-        self._session.save_project_primer()
 
     @listen
     def _on_primer_load_request(self, event: PrimerLoadRequest) -> None:

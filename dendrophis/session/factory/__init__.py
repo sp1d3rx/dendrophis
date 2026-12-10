@@ -90,7 +90,7 @@ class SessionFactory:
         # 4c. MCP Manager
         from dendrophis.tools.mcp import MCPManager
 
-        mcp_manager = MCPManager(config, tool_registry, debug_logger)
+        mcp_manager = MCPManager(config, tool_registry, debug_logger, event_bus=bus)
 
         # 4b. Subagent Bootstrapper
         subagent_bootstrapper = SubagentBootstrapper(
@@ -106,10 +106,17 @@ class SessionFactory:
         )
 
         # 5b. Session Persistence & Primer
+        # The auto-save subscription lives here: the manager reacts to
+        # ToolExecutionFinishedEvent (mutates_files metadata) and calls the
+        # session's primer saver directly — no module-global seam needed.
+        # The saver bound post-construction below (session does not exist yet).
         primer_manager = PrimerManager(
             context=context,
             understanding_detector=understanding_detector,
             debug_logger=debug_logger,
+            subagent_executor=subagent_bootstrapper.executor,
+            event_bus=bus,
+            tool_registry=tool_registry,
         )
         persister = SessionPersister(
             context=context,
@@ -175,6 +182,12 @@ class SessionFactory:
             subagent_bootstrapper=subagent_bootstrapper,
             mcp_manager=mcp_manager,
         )
+
+        # Background scout refreshes re-publish primer state so the UI panel
+        # reflects new summaries once the scout finishes.
+        primer_manager._scout_refresh_done_callback = session._publish_primer_loaded
+        # Auto-save seam: first file mutation triggers a primer save.
+        primer_manager._saver = session.save_project_primer
 
         # Wire remaining reference objects
         session._pending_confirmations = pending_confirmations

@@ -19,7 +19,7 @@ Event Hierarchy:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # =============================================================================
@@ -323,13 +323,21 @@ class ToolExecutionStartedEvent(ToolExecutionEvent):
 
 @dataclass(frozen=True, slots=True)
 class ToolExecutionFinishedEvent(ToolExecutionEvent):
-    """A tool has finished execution."""
+    """A tool has finished execution.
+
+    ``arguments`` carries the raw JSON arguments and ``mutates_files`` the
+    tool's self-declared mutation flag, so bus consumers (e.g. the primer
+    auto-save in PrimerManager) can react to mutations without a registry
+    lookup or a direct dependency on the tool executor.
+    """
 
     tool_name: str
     success: bool
     tool_call_id: str = ""
     duration_seconds: float = 0.0
     error_message: str | None = None
+    arguments: str = ""
+    mutates_files: bool = False
 
 
 # =============================================================================
@@ -557,9 +565,13 @@ class PythonExecApprovalEvent(ConfirmationEvent):
 
 @dataclass(frozen=True, slots=True)
 class ConfigReloadedEvent(ConfigEvent):
-    """Configuration has been reloaded from disk."""
+    """Configuration has been reloaded from disk.
 
-    pass
+    ``external`` is True when the reload was triggered by the config-file
+    watcher (a hand edit on disk) rather than the settings UI saving.
+    """
+
+    external: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,6 +580,21 @@ class ConfigChangeRequest(ConfigEvent):
 
     key: str
     value: Any
+
+
+@dataclass(frozen=True, slots=True)
+class McpSyncCompletedEvent(ConfigEvent):
+    """A background MCP server sync/initialization pass has finished.
+
+    ``ConfigReloadedEvent`` fires when the config is applied, but server
+    connections happen in the background afterwards; this event reports the
+    outcome so UI can refresh against post-sync state and surface failures.
+    """
+
+    success: bool
+    error: str | None = None
+    connected_servers: list[str] = field(default_factory=list)
+    tool_count: int = 0
 
 
 # =============================================================================
@@ -658,13 +685,6 @@ class CancelStreamingRequest(RequestEvent):
 
 
 @dataclass(frozen=True, slots=True)
-class PrimerSaveRequest(PrimerEvent):
-    """Request to save project primer."""
-
-    pass
-
-
-@dataclass(frozen=True, slots=True)
 class PrimerLoadRequest(PrimerEvent):
     """Request to load project primer."""
 
@@ -680,13 +700,16 @@ class PrimerInjectRequest(PrimerEvent):
 
 @dataclass(frozen=True, slots=True)
 class PrimerLoadedEvent(PrimerEvent):
-    """Project primer has been loaded."""
+    """Project primer has been loaded or updated."""
 
     project_id: str | None
     project_name: str | None
     file_count: int
     turn_count: int
     understanding: str | None
+    summarised_count: int = 0
+    stale_count: int = 0
+    manifest_tokens: int = 0
 
 
 # =============================================================================
@@ -941,6 +964,7 @@ AnyEvent = (
     | PythonExecApprovalEvent
     # Config events
     | ConfigReloadedEvent
+    | McpSyncCompletedEvent
     # Request events
     | ModelSwitchRequest
     | ReasoningEffortChangedEvent
@@ -955,7 +979,6 @@ AnyEvent = (
     | ConfigChangeRequest
     | CancelStreamingRequest
     # Primer events
-    | PrimerSaveRequest
     | PrimerLoadRequest
     | PrimerInjectRequest
     | PrimerLoadedEvent

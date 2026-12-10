@@ -1,0 +1,702 @@
+"""Tests for the scout-driven primer: background summary refresh + manifest injection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+import dendrophis.memory.project as project_module
+import dendrophis.session.primer as primer_module
+from dendrophis.memory.project import FileEntry, ProjectPrimer, save_primer
+from dendrophis.session.primer import PrimerManager, _python_structure_evidence
+from dendrophis.subagents.executor import ExecutionResult, SubagentExecutor
+from dendrophis.subagents.handlers.scout import ScoutHandler
+from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
+
+
+@pytest.fixture
+def primer_dir(tmp_path, monkeypatch):
+    """Redirect the primer storage directory into tmp_path."""
+    monkeypatch.setattr(project_module, "_PRIMER_DIR", tmp_path / "primers")
+    return project_module._PRIMER_DIR
+
+
+@pytest.fixture
+def project_root(tmp_path, monkeypatch):
+    """Create a fake project root with a git marker and chdir into it."""
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "alpha.py").write_text("def alpha() -> int:\n    'Alpha helper.'\n    return 1\n")
+    (root / "beta.py").write_text(
+        "class Beta:\n    'Beta class.'\n\n    def method(self, x: int) -> str:\n        return str(x)\n"
+    )
+    monkeypatch.chdir(root)
+    return root
+
+
+class FakeUnderstandingDetector:
+    """Minimal understanding detector stub."""
+
+    def is_established(self) -> bool:
+        return False
+
+    def get_understanding_checkpoint_turn(self) -> int:
+        return 0
+
+
+class FakeContext:
+    """Minimal context stub capturing appended manifest text."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict] = [{"role": "system", "content": "You are a coding assistant."}]
+        self.appended_user: list[str] = []
+
+    def get_turn_count(self) -> int:
+        return 3
+
+    def append_user(self, text: str) -> None:
+        self.appended_user.append(text)
+
+    def insert_system_after_prompt(self, text: str) -> None:
+        self.messages.insert(1, {"role": "system", "content": text})
+
+    def recalculate_tokens(self) -> None:
+        pass
+
+
+def make_manager(project_root: Path, executor=None) -> tuple[PrimerManager, FakeContext]:
+    context = FakeContext()
+    manager = PrimerManager(
+        context=context,
+        understanding_detector=FakeUnderstandingDetector(),
+        subagent_executor=executor,
+    )
+    return manager, context
+
+
+# ── Structure evidence ──────────────────────────────────────────────────────
+
+
+def test_python_structure_evidence_captures_classes_and_signatures():
+    source = (
+        "'''Module doc.'''\n"
+        "def top(a: int, *, flag: bool = False) -> str:\n"
+        "    'Top doc.'\n"
+        "    return ''\n"
+        "class Widget(Base):\n"
+        "    'Widget doc.'\n"
+        "    async def run(self, x):\n"
+        "        'Run doc.'\n"
+        "        return x\n"
+    )
+    evidence = _python_structure_evidence(source)
+    assert "module docstring: Module doc." in evidence
+    assert "def top(a: int, *, flag: bool) -> str" in evidence
+    assert "class Widget(Base)" in evidence
+    assert "async def run(self, x)" in evidence
+    assert "Top doc." in evidence
+
+
+def test_python_structure_evidence_handles_syntax_error():
+    assert _python_structure_evidence("def broken(:") == ""
+
+
+# ── Save + background scout refresh ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_save_schedules_scout_refresh_and_merges_summaries(primer_dir, project_root):
+    """save_project_primer fires a background scout task; results merge by path."""
+
+    async def fake_execute(agent, payload, context=None):
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "A two-module project.",
+                    "files": [
+                        {"path": "alpha.py", "summary": "Returns one."},
+                        {"path": "beta.py", "summary": "Class with a method."},
+                    ],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+
+    manager, _ = make_manager(project_root, executor)
+    # Simulate conversation references so files get tracked
+    manager._context.messages = [
+        {"role": "user", "content": f"[File: {project_root / 'alpha.py'}]"},
+        {"role": "user", "content": f"[File: {project_root / 'beta.py'}]"},
+    ]
+
+    project_id = manager.save_project_primer()
+    assert project_id is not None
+
+    # Let the background task run
+    await asyncio.sleep(0.05)
+
+    from dendrophis.memory.project import load_primer
+
+    primer = load_primer(project_id)
+    assert primer is not None
+    summaries = {entry.path: entry.summary for entry in primer.key_files}
+    assert summaries == {"alpha.py": "Returns one.", "beta.py": "Class with a method."}
+    assert primer.understanding == "A two-module project."
+
+
+@pytest.mark.asyncio
+async def test_save_without_executor_is_safe(primer_dir, project_root):
+    """No executor wired → save still succeeds, no scout task scheduled."""
+    manager, _ = make_manager(project_root, executor=None)
+    manager._context.messages = [{"role": "user", "content": f"[File: {project_root / 'alpha.py'}]"}]
+    project_id = manager.save_project_primer()
+    assert project_id is not None
+    await asyncio.sleep(0)  # no tasks pending
+
+
+@pytest.mark.asyncio
+async def test_refresh_is_hash_gated(primer_dir, project_root):
+    """Only files without summaries or with changed hashes are re-scouted."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    root = project_root
+    project_id = _project_id(root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(root), project_name=root.name)
+    primer.add_file("alpha.py", (root / "alpha.py").read_text(), summary="Already summarized.")
+    primer.add_file("beta.py", (root / "beta.py").read_text(), summary="")
+    save_primer(primer)
+
+    executor = MagicMock(spec=SubagentExecutor)
+    captured_payloads: list[dict] = []
+
+    async def fake_execute(agent, payload, context=None):
+        captured_payloads.append(payload)
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={"understanding": "", "files": [{"path": "beta.py", "summary": "Fresh summary."}]},
+            ),
+        )
+
+    executor.execute = fake_execute
+    manager, _ = make_manager(root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["scouted"] == 1
+    assert result["skipped"] == 1
+    # Only beta.py (no summary) was sent to the scout
+    assert [evidence["path"] for evidence in captured_payloads[0]["files"]] == ["beta.py"]
+
+    refreshed = load_primer(project_id)
+    assert refreshed.key_files[0].summary == "Already summarized."
+    assert refreshed.key_files[1].summary == "Fresh summary."
+
+
+def test_resave_does_not_duplicate_key_directories(primer_dir, project_root):
+    """Re-saving must not accumulate duplicate top-level directory entries."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    (project_root / "subdir").mkdir()
+    manager, _ = make_manager(project_root)
+
+    project_id = manager.save_project_primer()
+    manager.save_project_primer()
+    reloaded = load_primer(project_id)
+    assert len(reloaded.key_directories) == len(set(reloaded.key_directories))
+    assert "subdir" in reloaded.key_directories
+
+
+def test_save_project_primer_tracks_extra_files(primer_dir, project_root):
+    """extra_files (root-relative) are tracked even with an empty conversation."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    manager, _ = make_manager(project_root)
+    project_id = manager.save_project_primer(extra_files=["alpha.py", "beta.py", "missing.py"])
+    reloaded = load_primer(project_id)
+    assert sorted(entry.path for entry in reloaded.key_files) == ["alpha.py", "beta.py"]
+
+
+def test_file_marker_with_timestamp_prefix_is_tracked(primer_dir, project_root):
+    """make_user_message prefixes '[timestamp] ' — the [File: ...] marker must still be found."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    manager, _ = make_manager(project_root)
+    manager._context.messages = [
+        {"role": "user", "content": f"[2026-12-09 18:17] [File: {project_root / 'alpha.py'}]"},
+    ]
+
+    project_id = manager.save_project_primer()
+    reloaded = load_primer(project_id)
+    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+
+
+@pytest.mark.asyncio
+async def test_resave_unchanged_files_preserves_summaries(primer_dir, project_root):
+    """Re-saving unchanged files must not wipe scout summaries — hash gate stays green."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    scout_calls: list[list[str]] = []
+
+    async def fake_execute(agent, payload, context=None):
+        scouted_paths = [item["path"] for item in payload["files"]]
+        scout_calls.append(scouted_paths)
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "A two-module project.",
+                    "files": [{"path": path, "summary": f"Summary of {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+    manager._context.messages = [
+        {"role": "user", "content": f"[File: {project_root / 'alpha.py'}]"},
+        {"role": "user", "content": f"[File: {project_root / 'beta.py'}]"},
+    ]
+
+    project_id = manager.save_project_primer()
+    assert project_id is not None
+    await manager._scout_refresh_task
+    assert scout_calls == [["alpha.py", "beta.py"]]
+
+    # Re-save with unchanged content: summaries survive, scout is not re-invoked.
+    calls_before_resave = len(scout_calls)
+    manager.save_project_primer()
+    await manager._scout_refresh_task
+    assert len(scout_calls) == calls_before_resave, "unchanged files must not be re-scouted"
+
+    reloaded = load_primer(project_id)
+    summaries_by_path = {entry.path: entry.summary for entry in reloaded.key_files}
+    assert summaries_by_path == {"alpha.py": "Summary of alpha.py", "beta.py": "Summary of beta.py"}
+
+
+@pytest.mark.asyncio
+async def test_resave_changed_file_rescouts_only_that_file(primer_dir, project_root):
+    """A changed file loses its summary and is re-scouted; unchanged siblings are skipped."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    scout_calls: list[list[str]] = []
+
+    async def fake_execute(agent, payload, context=None):
+        scouted_paths = [item["path"] for item in payload["files"]]
+        scout_calls.append(scouted_paths)
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "A two-module project.",
+                    "files": [
+                        {"path": path, "summary": f"Summary v{len(scout_calls)} of {path}"} for path in scouted_paths
+                    ],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+    manager._context.messages = [
+        {"role": "user", "content": f"[File: {project_root / 'alpha.py'}]"},
+        {"role": "user", "content": f"[File: {project_root / 'beta.py'}]"},
+    ]
+
+    project_id = manager.save_project_primer()
+    await manager._scout_refresh_task
+
+    # Modify alpha.py only, then re-save.
+    (project_root / "alpha.py").write_text("def alpha() -> int:\n    'Alpha v2.'\n    return 2\n")
+    manager.save_project_primer()
+    await manager._scout_refresh_task
+
+    assert scout_calls[-1] == ["alpha.py"]
+    reloaded = load_primer(project_id)
+    summaries_by_path = {entry.path: entry.summary for entry in reloaded.key_files}
+    assert summaries_by_path["alpha.py"] == "Summary v2 of alpha.py"
+    assert summaries_by_path["beta.py"] == "Summary v1 of beta.py"
+
+
+@pytest.mark.asyncio
+async def test_refresh_handles_scout_failure(primer_dir, project_root):
+    """Scout invocation failure returns an error result without corrupting the primer."""
+    from dendrophis.memory.project import _project_id
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
+    primer.add_file("alpha.py", "x = 1", summary="")
+    save_primer(primer)
+
+    async def fake_execute(agent, payload, context=None):
+        return ExecutionResult(success=False, error="LLM endpoint unreachable")
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+    assert result["error"] == "LLM endpoint unreachable"
+
+
+@pytest.mark.asyncio
+async def test_refresh_chunks_large_stale_sets(primer_dir, project_root, monkeypatch):
+    """Stale files are sent in bounded batches; each chunk is a separate scout call."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    monkeypatch.setattr(primer_module, "_SCOUT_CHUNK_MAX_FILES", 5)
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
+    for file_index in range(13):
+        primer.add_file(f"mod_{file_index:02d}.py", "x = 1", summary="")
+    save_primer(primer)
+
+    scout_calls: list[list[str]] = []
+
+    async def fake_execute(agent, payload, context=None):
+        scouted_paths = [item["path"] for item in payload["files"]]
+        scout_calls.append(scouted_paths)
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "",
+                    "files": [{"path": path, "summary": f"Sum of {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["scouted"] == 13
+    assert result["chunks"] == 3  # 5 + 5 + 3
+    assert [len(call) for call in scout_calls] == [5, 5, 3]
+
+    reloaded = load_primer(project_id)
+    summaries = {entry.path: entry.summary for entry in reloaded.key_files}
+    assert all(summary for summary in summaries.values())
+
+
+@pytest.mark.asyncio
+async def test_refresh_skipped_files_stay_stale_and_are_retried(primer_dir, project_root):
+    """Files the scout silently omits keep their old hash/summary and get retried."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
+    primer.add_file("alpha.py", "x = 1", summary="Old summary.")
+    save_primer(primer)
+    # Change alpha.py on disk so it becomes stale.
+    (project_root / "alpha.py").write_text("x = 2\n")
+
+    call_count = 0
+
+    async def fake_execute(agent, payload, context=None):
+        nonlocal call_count
+        call_count += 1
+        scouted_paths = [item["path"] for item in payload["files"]]
+        if call_count == 1:
+            # Scout omits alpha.py entirely this cycle.
+            return ExecutionResult(
+                success=True,
+                response=SubagentResponse(agent="scout", task_id="t1", status="success", result={"files": []}),
+            )
+        # Second cycle: summarize it properly.
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={"files": [{"path": path, "summary": "New summary."} for path in scouted_paths]},
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+
+    first = await manager.refresh_primer_summaries(project_id)
+    assert first["scouted"] == 0
+    assert "error" in first
+
+    stale_after_first = load_primer(project_id)
+    assert stale_after_first is not None
+    assert stale_after_first.verify_files(project_root) == ["alpha.py"], "un-summarized changed file must stay stale"
+
+    second = await manager.refresh_primer_summaries(project_id)
+    assert second["scouted"] == 1
+
+    final = load_primer(project_id)
+    assert final is not None
+    assert final.key_files[0].summary == "New summary."
+
+
+@pytest.mark.asyncio
+async def test_refresh_chunk_failure_keeps_other_chunk_progress(primer_dir, project_root, monkeypatch):
+    """A failed chunk does not discard summaries produced by other chunks."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    monkeypatch.setattr(primer_module, "_SCOUT_CHUNK_MAX_FILES", 2)
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
+    for file_index in range(4):
+        primer.add_file(f"mod_{file_index:02d}.py", "x = 1", summary="")
+    save_primer(primer)
+
+    call_index = 0
+
+    async def fake_execute(agent, payload, context=None):
+        nonlocal call_index
+        call_index += 1
+        scouted_paths = [item["path"] for item in payload["files"]]
+        if call_index == 2:
+            return ExecutionResult(success=False, error="transient failure")
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "",
+                    "files": [{"path": path, "summary": f"Sum of {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["chunks"] == 2
+    assert result["scouted"] == 2  # chunk 1 survived the chunk 2 failure
+    assert result["error"] == "transient failure"
+
+    reloaded = load_primer(project_id)
+    assert reloaded is not None
+    summaries = {entry.path: entry.summary for entry in reloaded.key_files}
+    assert summaries["mod_00.py"] == "Sum of mod_00.py"
+    assert summaries["mod_01.py"] == "Sum of mod_01.py"
+    assert summaries["mod_02.py"] == ""  # failed chunk not persisted
+
+
+@pytest.mark.asyncio
+async def test_cancel_scout_refresh(primer_dir, project_root):
+    """cancel_scout_refresh cancels an in-flight task and is safe when idle."""
+    manager, _ = make_manager(project_root, executor=None)
+    await manager.cancel_scout_refresh()  # no task → no-op
+
+    async def slow_task():
+        await asyncio.sleep(10)
+
+    manager._scout_refresh_task = asyncio.create_task(slow_task())
+    await manager.cancel_scout_refresh()
+    assert manager._scout_refresh_task is None
+
+
+# ── Manifest injection ──────────────────────────────────────────────────────
+
+
+def test_inject_primer_files_emits_manifest_not_contents(primer_dir, project_root):
+    from dendrophis.memory.project import _project_id
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    primer.add_file("alpha.py", "content", summary="Alpha summary.")
+    primer.add_file("beta.py", "content", summary="")
+    save_primer(primer)
+
+    manager, context = make_manager(project_root)
+    result = manager.inject_primer_files()
+
+    assert result["injected"] == 1
+    assert result["total"] == 2
+    # Manifest lands in the stable system prefix, right after the system prompt
+    assert context.messages[1]["role"] == "system"
+    assert context.messages[1]["content"].startswith("[Primer: project manifest")
+    manifest = context.messages[1]["content"]
+    assert "Alpha summary." in manifest
+    assert "(no summary yet)" in manifest
+    # Full file contents must NOT be injected anymore — only structure evidence
+    manifest_body = manifest.split("Tracked files:")[-1]
+    assert "return 1" not in manifest_body
+    assert "return str(x)" not in manifest_body
+    # Structure evidence is a fallback for unsummarised files only: Beta has
+    # no summary so its signatures appear; Alpha HAS a summary so its
+    # structure must not bloat the manifest.
+    assert "class Beta" in manifest_body
+    assert "def alpha" not in manifest_body
+    assert result["structure_refreshed"] == 2
+
+
+def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root):
+    """Re-injection (e.g. after /clear) replaces the manifest instead of stacking."""
+    from dendrophis.memory.project import _project_id
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    primer.add_file("alpha.py", "content", summary="Alpha summary.")
+    save_primer(primer)
+
+    manager, context = make_manager(project_root)
+    manager.inject_primer_files()
+    # Simulate a stale manifest already sitting in the context
+    context.messages.insert(1, {"role": "system", "content": "[Primer: project manifest for proj — old]"})
+    result = manager.inject_primer_files()
+
+    assert result["injected"] == 1
+    manifest_messages = [
+        message
+        for message in context.messages
+        if isinstance(message.get("content"), str) and message["content"].startswith("[Primer: project manifest")
+    ]
+    assert len(manifest_messages) == 1
+    assert manifest_messages[0]["role"] == "system"
+
+
+def test_inject_primer_files_budget_omits_overflow(primer_dir, project_root, monkeypatch):
+    """Large primers stay within the manifest budget; overflow is path-only."""
+    from dendrophis.memory.project import _project_id
+    from dendrophis.session.primer import _MANIFEST_BUDGET_CHARS
+
+    monkeypatch.setattr(primer_module, "_MANIFEST_BUDGET_CHARS", 500)
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    for file_index in range(20):
+        primer.add_file(f"mod_{file_index:02d}.py", "content", summary=f"Summary {file_index}. " + "x" * 80)
+    save_primer(primer)
+
+    manager, context = make_manager(project_root)
+    result = manager.inject_primer_files()
+
+    assert result["injected"] == 1
+    assert result["total"] == 20
+    assert result["omitted_files"] > 0
+    manifest = context.messages[1]["content"]
+    assert "omitted to keep the manifest" in manifest
+    # Every file is still listed by path; only detail is dropped
+    for file_index in range(20):
+        assert f"mod_{file_index:02d}.py" in manifest
+    manifest_body = manifest.split("Tracked files:")[-1]
+    assert len(manifest_body) < _MANIFEST_BUDGET_CHARS + 2000  # generous slack for path lines + note
+
+
+def test_inject_primer_files_no_primer(primer_dir, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    manager, context = make_manager(tmp_path)
+    result = manager.inject_primer_files()
+    assert result == {
+        "injected": 0,
+        "total": 0,
+        "injected_files": [],
+        "structure_refreshed": 0,
+        "omitted_files": 0,
+    }
+    assert len(context.messages) == 1  # only the system prompt
+
+
+# ── Scout handler ───────────────────────────────────────────────────────────
+
+
+class FakeStreamClient:
+    """LLM client stub yielding a canned JSON response."""
+
+    def __init__(self, response_text: str):
+        self._response_text = response_text
+
+    async def stream_chat(self, messages, tools=None):
+        from dendrophis.events import TextDeltaEvent
+
+        yield TextDeltaEvent(delta=self._response_text)
+
+
+@pytest.mark.asyncio
+async def test_scout_handler_parses_json_result():
+    handler = ScoutHandler(
+        llm_client=FakeStreamClient('{"understanding": "Narrative.", "files": [{"path": "a.py", "summary": "Sum."}]}')
+    )
+    request = SubagentRequest(
+        agent="scout",
+        task_id="t1",
+        payload={"project_name": "p", "files": [{"path": "a.py", "language": "python", "content": "x=1"}]},
+    )
+    response = await handler.execute(request)
+    assert response.status == "success"
+    assert response.result["understanding"] == "Narrative."
+    assert response.result["files"][0]["summary"] == "Sum."
+
+
+@pytest.mark.asyncio
+async def test_scout_handler_rejects_missing_files():
+    handler = ScoutHandler(llm_client=FakeStreamClient("{}"))
+    request = SubagentRequest(agent="scout", task_id="t1", payload={"files": []})
+    response = await handler.execute(request)
+    assert response.status == "failure"
+    assert "No files" in response.result["error"]
+
+
+@pytest.mark.asyncio
+async def test_scout_handler_invalid_json_is_failure():
+    handler = ScoutHandler(llm_client=FakeStreamClient("not json at all"))
+    request = SubagentRequest(
+        agent="scout",
+        task_id="t1",
+        payload={"files": [{"path": "a.py", "content": "x=1"}]},
+    )
+    response = await handler.execute(request)
+    assert response.status == "failure"
+    assert "JSON" in response.result["error"]
+
+
+def test_scout_registered_in_registry():
+    from dendrophis.subagents.registry import get_registry
+
+    registry = get_registry()
+    definition = registry.get("scout")
+    assert definition is not None
+    assert definition.name == "scout"
+    assert definition.modifies_files is False
+
+
+def test_system_prompt_has_no_primer_tool_instruction():
+    """Primer saving is code-enforced; no save_primer tool instruction in the system prompt."""
+    from dendrophis.config.schema import DendrophisConfig
+    from dendrophis.context.manager import ContextManager
+
+    config = DendrophisConfig()
+    config.system_prompt = "Custom persona prompt."
+    context = ContextManager(config)
+    system_content = context.messages[0]["content"]
+    assert system_content == "Custom persona prompt."
+    assert "save_primer" not in system_content

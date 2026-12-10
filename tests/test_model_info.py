@@ -82,3 +82,26 @@ async def test_fetch_models_fallback_returns_copy_not_module_constant() -> None:
     original_len = len(WELL_KNOWN_MODELS)
     result.pop()
     assert len(WELL_KNOWN_MODELS) == original_len
+
+
+def test_fallback_models_are_flagged() -> None:
+    """WELL_KNOWN_MODELS entries carry is_fallback so consumers can detect them."""
+    assert all(model_info.is_fallback for model_info in WELL_KNOWN_MODELS)
+
+
+def test_is_fallback_false_for_api_models() -> None:
+    """Models parsed from a real /models response are not flagged as fallback."""
+    model_info = ModelInfo.from_api({"id": "my-local-model", "max_model_len": 32768})
+    assert model_info.is_fallback is False
+
+
+async def test_fetch_models_fallback_copies_extra_dicts() -> None:
+    """Mutating extra of returned fallback models must not corrupt the constant."""
+    config = LLMConfig(base_url="http://127.0.0.1:9/v1", api_key="k", model="gpt-4o")
+    client = LLMClient(config=config, http_client=_FailingHttpClient())
+
+    result = await client.fetch_models()
+
+    assert result[0].extra is not WELL_KNOWN_MODELS[0].extra
+    result[0].extra["injected"] = True
+    assert "injected" not in WELL_KNOWN_MODELS[0].extra

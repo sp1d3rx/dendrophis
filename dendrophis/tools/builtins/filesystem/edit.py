@@ -16,15 +16,18 @@ from dendrophis.tools.builtins.filesystem.utils import (
     run_auto_lint,
     try_unescape,
 )
-from dendrophis.tools.names import ToolName
 
 
 class EditTool(BaseTool):
     """Edit a file by replacing exact text."""
 
+    order = 50
+    mutates_files = True
+    silent_in_interactive = True
+
     @property
     def name(self) -> str:
-        return ToolName.EDIT
+        return "edit"
 
     @property
     def description(self) -> str:

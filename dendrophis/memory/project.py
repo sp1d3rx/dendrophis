@@ -6,7 +6,7 @@ import configparser
 import hashlib
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +90,10 @@ class FileEntry:
     language: str = ""
     summary: str = ""
     size_bytes: int = 0
+    # Cached structural evidence (function/class signatures for Python).
+    # Derived locally from the file's own content, so it is invalidated by
+    # the same content_hash gate as the summary — no LLM involved.
+    structure: str = ""
 
 
 @dataclass
@@ -107,8 +111,6 @@ class ProjectPrimer:
     key_files: list[FileEntry] = field(default_factory=list)
 
     understanding: str = ""
-    patterns: list[str] = field(default_factory=list)
-    tech_stack: list[str] = field(default_factory=list)
 
     _stale_files: set[str] = field(default_factory=set, repr=False)
 
@@ -123,6 +125,11 @@ class ProjectPrimer:
         payload = dict(data)
         file_entries = [FileEntry(**entry) for entry in payload.pop("key_files", [])]
         payload.pop("_stale_files", None)
+        # Tolerate keys from older primer schemas (e.g. the removed
+        # "patterns"/"tech_stack" fields) so existing JSONs still load.
+        known_fields = {field.name for field in fields(cls)}
+        for unknown_key in payload.keys() - known_fields:
+            payload.pop(unknown_key)
         primer = cls(**payload)
         primer.key_files = file_entries
         return primer
@@ -155,7 +162,7 @@ class ProjectPrimer:
     def mark_all_fresh(self) -> None:
         self._stale_files.clear()
 
-    def add_file(self, path: str, content: str, summary: str = "") -> None:
+    def add_file(self, path: str, content: str, summary: str = "", structure: str = "") -> None:
         """Add or update a tracked file."""
         ext = Path(path).suffix.lstrip(".")
         lang = _EXTENSION_MAP.get(ext, ext)
@@ -165,9 +172,17 @@ class ProjectPrimer:
             language=lang,
             summary=summary,
             size_bytes=len(content.encode()),
+            structure=structure,
         )
         for existing_index, existing_entry in enumerate(self.key_files):
             if existing_entry.path == path:
+                # Preserve the scout summary when content is unchanged so the
+                # hash-gated refresh can skip the file; a changed hash means
+                # the old summary is stale and gets regenerated. Same rule
+                # for cached structure evidence.
+                if existing_entry.content_hash == entry.content_hash:
+                    entry.summary = existing_entry.summary or summary
+                    entry.structure = existing_entry.structure or structure
                 self.key_files[existing_index] = entry
                 return
         self.key_files.append(entry)

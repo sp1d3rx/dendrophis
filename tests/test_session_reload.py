@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -203,3 +204,60 @@ async def test_reload_successful_sync_not_flagged(config_file: Path, caplog) -> 
     # Contract unchanged: reload still retired the previous client.
     assert session.llm is not original_client
     assert session._retired_llm_clients == [original_client]
+
+
+# ---------------------------------------------------------------------------
+# Live config sync: external edits to the config YAML apply without restart
+# ---------------------------------------------------------------------------
+
+
+def test_check_config_changes_applies_external_yaml_edit(config_file: Path) -> None:
+    """An mtime change on the config file applies the new config live."""
+    session = _make_session(config_file)
+    assert session.config.llm.model == "model-before"
+
+    _write_config(config_file, "model-external")
+    # Ensure the mtime differs even on coarse-grained filesystems.
+    future_mtime = config_file.stat().st_mtime + 2
+    os.utime(config_file, (future_mtime, future_mtime))
+
+    session.check_config_changes()
+
+    assert session.config.llm.model == "model-external"
+
+
+def test_check_config_changes_noop_without_mtime_change(config_file: Path) -> None:
+    """Without an mtime change, no reload happens (no client churn)."""
+    session = _make_session(config_file)
+    original_client = session.llm
+
+    session.check_config_changes()
+
+    assert session.llm is original_client
+    assert session._retired_llm_clients == []
+
+
+def test_check_config_changes_tolerates_unreadable_config(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient read failure (e.g. mid-write) must not raise or reload."""
+
+    def _raise(*_args, **_kwargs):
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr(session_module.ConfigLoader, "reload", _raise)
+    session = _make_session(config_file)
+    original_client = session.llm
+
+    session.check_config_changes()  # must not raise
+
+    assert session.llm is original_client
+
+
+async def test_config_watcher_starts_and_stops_with_session(config_file: Path) -> None:
+    """Starting the watcher registers a callback; closing the session removes it."""
+    session = _make_session(config_file)
+    try:
+        session.start_config_watcher()
+        assert session._config_watcher_active is True
+    finally:
+        await session.aclose()
+    assert session._config_watcher_active is False

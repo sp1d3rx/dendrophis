@@ -12,7 +12,6 @@ import ruamel.yaml as yaml
 
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
-from dendrophis.tools.names import ToolName
 
 
 class FunctionAnalyzerTool(BaseTool):
@@ -21,7 +20,7 @@ class FunctionAnalyzerTool(BaseTool):
     @property
     def name(self) -> str:
         """The unique name of the tool."""
-        return ToolName.ANALYZE_FUNCTIONS
+        return "analyze_functions"
 
     @property
     def description(self) -> str:

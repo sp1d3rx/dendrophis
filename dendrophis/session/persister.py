@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import lzma
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime
@@ -26,6 +27,29 @@ if TYPE_CHECKING:
     from dendrophis.session.session import SessionStats
 
 logger = logging.getLogger(__name__)
+
+
+def prune_old_sessions(sessions_directory: Path, retention_days: int) -> int:
+    """Delete session files older than ``retention_days``. Returns count removed.
+
+    A retention of 0 or less disables pruning. Uses the file's mtime as the
+    age (session files are written once and never edited in place).
+    """
+    if retention_days <= 0 or not sessions_directory.exists():
+        return 0
+
+    cutoff_timestamp = time.time() - retention_days * 86400
+    removed_count = 0
+    for session_file in sessions_directory.glob("session-*.json*"):
+        try:
+            if session_file.stat().st_mtime < cutoff_timestamp:
+                session_file.unlink()
+                removed_count += 1
+        except OSError as stat_error:
+            logger.debug("Skipping session file during retention prune %s: %s", session_file, stat_error)
+    if removed_count:
+        logger.info("Session retention pruned %d file(s) older than %d days", removed_count, retention_days)
+    return removed_count
 
 
 def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -193,12 +217,37 @@ class SessionPersister:
             with lzma.open(filepath, "wb", preset=0) as file_handle:
                 file_handle.write(data)
             ensure_secure_file(filepath)
-            return filepath
         except Exception as save_error:
             # A failed save means the session did not persist — record why instead
             # of dropping the error silently (the caller only sees None).
             self._log(f"save_session failed for {filepath}: {save_error!s}")
             return None
+
+        # Enforce retention: drop saved sessions older than the configured age.
+        # Runs only AFTER the current session is safely on disk, and prune
+        # failures must never affect the save result — a broken prune must not
+        # cost the user their session file.
+        try:
+            prune_old_sessions(self.DEFAULT_SESSIONS_DIR, getattr(self._config.sessions, "session_retention_days", 0))
+        except Exception as prune_error:
+            self._log(f"prune_old_sessions failed: {prune_error!s}")
+
+        return filepath
+
+    def find_saved_session_file(self, session_id: str) -> Path | None:
+        """Return the most recent saved file for a session ID, or None.
+
+        Matches the ``session-{short_id}`` file naming, preferring the
+        newest file by modification time when multiple saves exist.
+        """
+        if not session_id:
+            return None
+        candidate_files = sorted(
+            self.DEFAULT_SESSIONS_DIR.glob(f"session-{session_id[:8]}*.json*"),
+            key=lambda candidate: candidate.stat().st_mtime,
+            reverse=True,
+        )
+        return candidate_files[0] if candidate_files else None
 
     def load(
         self,
