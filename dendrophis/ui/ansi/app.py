@@ -394,6 +394,7 @@ class AnsiApp:
         self._in_flight_tools: list[tuple[str, str]] = []
         self._should_exit = False
         self._sigint_pending = False
+        self._pending_read_task: asyncio.Task[str] | None = None
 
     # ── Output primitives ─────────────────────────────────────────────────────
 
@@ -503,6 +504,13 @@ class AnsiApp:
                 self._should_exit = True
                 self._ensure_newline()
                 self._writeln(f"{YELLOW}^C Exiting...{RESET}")
+                # Unblock the REPL: it is parked awaiting the prompt read, and
+                # only checks _should_exit once a line finishes. Cancel the read
+                # (daemon-threaded, so it cannot block shutdown) and restore the
+                # terminal out of cbreak mode immediately.
+                self._reader.abort()
+                if self._pending_read_task is not None and not self._pending_read_task.done():
+                    self._pending_read_task.cancel()
                 return
             self._sigint_pending = True
             self._ensure_newline()
@@ -655,11 +663,18 @@ class AnsiApp:
                 await startup_info_task
 
         while not self._should_exit:
+            read_task = asyncio.create_task(self._reader.read_prompt(self._build_prompt_label()))
+            self._pending_read_task = read_task
             try:
-                raw_input = await self._reader.read_prompt(self._build_prompt_label())
+                raw_input = await read_task
             except (EOFError, KeyboardInterrupt):
                 self._ensure_newline()
                 break
+            except asyncio.CancelledError:
+                # Double-Ctrl+C exit: the signal handler cancelled the prompt read.
+                break
+            finally:
+                self._pending_read_task = None
 
             stripped_input = raw_input.strip()
             if not stripped_input:
@@ -1339,20 +1354,29 @@ class AnsiApp:
         async with self._approval_lock:
             self._close_active_stream_block()
             self._clear_transient()
-            self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
-            for option_index, option_text in enumerate(event.options, start=1):
-                self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
-            self._writeln(f"  {DIM}0. Cancel{RESET}")
 
             selected_option: str | None = None
-            try:
-                raw_choice = (await self._reader.read_line(f"Select [1-{len(event.options)}, 0=cancel]: ")).strip()
-                if raw_choice and raw_choice != "0":
-                    choice_number = int(raw_choice)
-                    if 1 <= choice_number <= len(event.options):
-                        selected_option = event.options[choice_number - 1]
-            except (ValueError, EOFError, KeyboardInterrupt):
-                selected_option = None
+            menu_active = bool(getattr(sys.stdin, "isatty", lambda: False)())
+            menu_choice: str | None = None
+            if menu_active:
+                menu_choice = await self._reader.read_choice(f"{BOLD}{CYAN}? {event.question}{RESET}", event.options)
+            if menu_choice is not None:
+                selected_option = menu_choice
+            else:
+                # Non-TTY stdin, or Escape dismissed the arrow menu:
+                # fall back to the plain numbered prompt.
+                self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
+                for option_index, option_text in enumerate(event.options, start=1):
+                    self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
+                self._writeln(f"  {DIM}0. Cancel{RESET}")
+                try:
+                    raw_choice = (await self._reader.read_line(f"Select [1-{len(event.options)}, 0=cancel]: ")).strip()
+                    if raw_choice and raw_choice != "0":
+                        choice_number = int(raw_choice)
+                        if 1 <= choice_number <= len(event.options):
+                            selected_option = event.options[choice_number - 1]
+                except (ValueError, EOFError, KeyboardInterrupt):
+                    selected_option = None
 
             self._render_in_flight_tools_transient()
             self._event_bus.publish(

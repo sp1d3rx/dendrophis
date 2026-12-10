@@ -13,9 +13,12 @@ Completion behavior:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import functools
 import re
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -98,6 +101,41 @@ class AnsiInputReader:
         self._completion_matches = []
         self._ghost_suffix = ""
 
+    def abort(self) -> None:
+        """Abort an in-flight line read (restores terminal state on TTYs).
+
+        Used by the double-Ctrl+C exit path so the app can leave a blocked
+        prompt without waiting for Enter.
+        """
+        if self._line_editor is not None:
+            self._line_editor.abort()
+
+    def _spawn_line_read(self, prompt_label: str) -> concurrent.futures.Future[str]:
+        """Run the blocking line read on a daemon thread.
+
+        Daemon (not asyncio.to_thread) so an abandoned read — cancelled when
+        the user double-Ctrl+C's out — can never block interpreter shutdown.
+        The worker thread stays parked on stdin until it wakes; its late result
+        is discarded because the future is already cancelled.
+        """
+        future: concurrent.futures.Future[str] = concurrent.futures.Future()
+
+        def _worker() -> None:
+            try:
+                line = self._read_one_line(prompt_label)
+            except BaseException as read_error:
+                if not future.cancelled():
+                    future.set_exception(read_error)
+                return
+            if not future.cancelled():
+                future.set_result(line)
+
+        threading.Thread(target=_worker, daemon=True, name="ansi-line-read").start()
+        return future
+
+    async def _read_line_async(self, prompt_label: str) -> str:
+        return await asyncio.wrap_future(self._spawn_line_read(prompt_label))
+
     def save_history(self) -> None:
         """Persist history to disk with restricted permissions."""
         if self._line_editor is not None:
@@ -173,7 +211,7 @@ class AnsiInputReader:
         - Trailing ``\\`` on a line to continue onto the next line.
         - Starting with ``\"\"\"`` or ``'''`` to enter a multi-line block until matching delimiter.
         """
-        first_line = await asyncio.to_thread(self._read_one_line, prompt_label)
+        first_line = await self._read_line_async(prompt_label)
 
         stripped_first = first_line.strip()
         for fence_delimiter in ('"""', "'''"):
@@ -183,7 +221,7 @@ class AnsiInputReader:
                     return remainder[: -len(fence_delimiter)].strip()
                 collected_lines = [first_line[first_line.find(fence_delimiter) + len(fence_delimiter) :]]
                 while True:
-                    next_line = await asyncio.to_thread(self._read_one_line, "... ")
+                    next_line = await self._read_line_async("... ")
                     if next_line.rstrip().endswith(fence_delimiter):
                         closing_part = next_line.rstrip()[: -len(fence_delimiter)]
                         if closing_part:
@@ -196,7 +234,7 @@ class AnsiInputReader:
         current_line = first_line
         while current_line.endswith("\\"):
             collected_lines.append(current_line[:-1])
-            current_line = await asyncio.to_thread(self._read_one_line, "... ")
+            current_line = await self._read_line_async("... ")
         collected_lines.append(current_line)
         return "\n".join(collected_lines)
 
@@ -211,6 +249,24 @@ class AnsiInputReader:
             return line
         return self._input_fn(prompt_label)
 
+    async def read_choice(
+        self,
+        prompt_label: str,
+        choices: list[str],
+        cancel_label: str | None = None,
+    ) -> str | None:
+        """Arrow-key choice menu on TTYs; returns None when unavailable/cancelled.
+
+        Returns None for non-TTY stdin or Escape/Cancel so the caller can fall
+        back to a plain numeric prompt.
+        """
+        if self._input_fn is not input or not self._use_line_editor():
+            return None
+        editor = self._ensure_line_editor()
+        return await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(editor.read_choice, prompt_label, choices, cancel_label)
+        )
+
     async def read_line(self, prompt_label: str) -> str:
         """Read a single raw answer line (used for confirmation prompts)."""
-        return await asyncio.to_thread(self._read_one_line, prompt_label)
+        return await self._read_line_async(prompt_label)

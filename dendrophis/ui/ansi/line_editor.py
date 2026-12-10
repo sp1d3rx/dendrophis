@@ -14,7 +14,10 @@ Falls back to stdlib input when stdin is not a TTY.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import select
 import sys
 import termios
 import tty
@@ -26,14 +29,16 @@ from dendrophis.ui.common import find_matching_files
 _HISTORY_LIMIT = 1000
 _GHOST_MIN_LENGTH = 2
 
-_ANSI_ESCAPE_RE = re.compile(r"\x01|\x02")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x01|\x02")
 _CLEAR_LINE = "\r\x1b[2K"
 _DIM = "\x1b[2m"
 _RESET = "\x1b[0m"
+_BOLD_TEXT = "\x1b[1m"
 
 
 def _strip_ansi_markers(text: str) -> str:
-    """Strip readline-style non-printing markers from a prompt label."""
+    """Strip readline-style non-printing markers AND real CSI escape sequences
+    (colors etc.) so ``len()`` yields the display column width of a prompt."""
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
@@ -65,6 +70,8 @@ class LineEditor:
         self._tab_count = 0
         self._last_tab_root = ""
         self._list_active = False
+        self._active_fd: int | None = None
+        self._saved_termios = None
         self._load_history()
 
     # ── history persistence ─────────────────────────────────────────────────
@@ -153,7 +160,8 @@ class LineEditor:
         return self._prompt.lstrip("\r\n")
 
     def _cursor_column_sequence(self) -> str:
-        return f"\r\x1b[{len(_strip_ansi_markers(self._display_prompt())) + self._cursor + 1}C"
+        # After \r, CSI n C lands at 0-based column n: prompt display width + cursor.
+        return f"\r\x1b[{len(_strip_ansi_markers(self._display_prompt())) + self._cursor}C"
 
     def _redraw(self) -> None:
         """Full repaint: prompt + buffer, with grey ghost hint and list line."""
@@ -348,22 +356,24 @@ class LineEditor:
             self._write(_CLEAR_LINE)
             self._redraw()
             return True
-        if sequence is not None:  # Escape sequence (final byte + remainder)
-            if sequence in ("[D", "OD"):  # Left
+        if sequence is not None:  # Escape sequence (with or without leading ESC)
+            if not sequence.startswith("\x1b"):
+                sequence = "\x1b" + sequence
+            if sequence in ("\x1b[D", "\x1bOD"):  # Left
                 self._move(-1)
-            elif sequence in ("[C", "OC"):  # Right: accept ghost or move
+            elif sequence in ("\x1b[C", "\x1bOC"):  # Right: accept ghost or move
                 if not self._accept_ghost():
                     self._move(1)
-            elif sequence == "[F":  # End: accept ghost or move to end
+            elif sequence == "\x1b[F":  # End: accept ghost or move to end
                 if not self._accept_ghost():
                     self._move(len(self._buffer))
-            elif sequence in ("[H", "[1~"):  # Home
+            elif sequence in ("\x1b[H", "\x1b[1~"):  # Home
                 self._move(-len(self._buffer))
-            elif sequence in ("[A", "OA"):  # Up
+            elif sequence in ("\x1b[A", "\x1bOA"):  # Up
                 self._history_move(-1)
-            elif sequence in ("[B", "OB"):  # Down
+            elif sequence in ("\x1b[B", "\x1bOB"):  # Down
                 self._history_move(1)
-            elif sequence == "[3~":  # Delete
+            elif sequence == "\x1b[3~":  # Delete
                 self._delete()
             # Unknown sequences are ignored.
             return True
@@ -374,6 +384,185 @@ class LineEditor:
         return True
 
     # ── main loop ───────────────────────────────────────────────────────────
+
+    def abort(self) -> None:
+        """Restore the terminal when an in-flight read is abandoned (e.g. the
+        double-Ctrl+C exit path cancels the read). The blocked worker thread
+        will re-apply the same attributes idempotently if it ever wakes."""
+        if self._active_fd is None or self._saved_termios is None:
+            return
+        with contextlib.suppress(termios.error):
+            termios.tcsetattr(self._active_fd, termios.TCSADRAIN, self._saved_termios)
+        self._active_fd = None
+        self._saved_termios = None
+
+    @staticmethod
+    def _wait_for_input(stdin, fd: int, timeout: float) -> bool:
+        """Return True when stdin has a byte available within *timeout* seconds.
+
+        Uses select() on the underlying file descriptor (falling back to a
+        plain read when that is not possible, e.g. non-fd stdin in tests).
+        """
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+            return bool(ready)
+        except (OSError, ValueError):
+            # Fallback: block on a real read (no lone-ESC discrimination).
+            return True
+
+    @staticmethod
+    def _read_key_byte(fd: int, stdin) -> str | None:
+        """Read one keypress byte straight from the terminal device.
+
+        Reading via the buffered ``sys.stdin`` TextIOWrapper is unsafe while
+        ``select()`` gates the loop: a single ``read(1)`` can pull the whole
+        available chunk (an entire arrow sequence, even the next keypress)
+        into userspace, where select() on the fd can no longer see it. The
+        menu would then act on keys one press late. ``os.read`` keeps the
+        kernel the single source of truth; fall back to the file object only
+        when the fd is unusable (e.g. test doubles).
+        """
+        try:
+            raw = os.read(fd, 1)
+        except OSError:
+            return stdin.read(1)
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="replace")
+
+    def read_choice(
+        self,
+        prompt: str,
+        choices: list[str],
+        cancel_label: str | None = None,
+    ) -> str | None:
+        """Interactive single-choice menu in cbreak mode.
+
+        Up/Down (or j/k) move the highlight; Enter selects; a digit key jumps
+        straight to that choice; Escape, 'q', or Ctrl+C cancels (returns
+        None). Escape handling is unambiguous in both directions: once ESC is
+        seen, following bytes are buffered until an escape sequence completes
+        (arrows move; anything else is ignored), so arrow presses split
+        across reads are never mistaken for a lone ESC. 'q' and Ctrl+C always
+        cancel.
+        The menu renders once, then repaints in place as the highlight moves.
+        Returns None when cancelled or stdin is not a TTY (caller should fall
+        back to a plain prompt).
+        """
+        stdin = sys.stdin
+        if not stdin.isatty():
+            return None
+
+        entries = list(choices)
+        if cancel_label is not None:
+            entries.append(cancel_label)
+        total = len(entries)
+        highlighted = 0
+        rendered_once = False
+
+        def _menu_lines() -> list[str]:
+            option_lines = []
+            for entry_index, entry_text in enumerate(entries):
+                if entry_index == highlighted:
+                    option_lines.append(f"  {_DIM}\u276f{_RESET} {_BOLD_TEXT}{entry_text}{_RESET}")
+                else:
+                    option_lines.append(f"    {entry_text}")
+            return [
+                prompt.rstrip(),
+                *option_lines,
+                f"  {_DIM}(\u2191/\u2193 move \u00b7 Enter select \u00b7 Esc cancel){_RESET}",
+            ]
+
+        def _render() -> None:
+            nonlocal rendered_once
+            menu_lines = _menu_lines()
+            if not rendered_once:
+                parts = [_CLEAR_LINE, menu_lines[0], *(f"\n{line}" for line in menu_lines[1:-1])]
+                parts.append(f"\n{menu_lines[-1]}\x1b[J")
+                self._write("".join(parts))
+                rendered_once = True
+                return
+            # Repaint in place: move up to the prompt line, then overwrite
+            # each row (clearing stale tail text) so only the highlight moves.
+            parts = [f"\x1b[{len(menu_lines) - 1}A"]
+            for line in menu_lines[:-1]:
+                parts.append(f"{_CLEAR_LINE}{line}\n")
+            parts.append(f"{_CLEAR_LINE}{menu_lines[-1]}\x1b[J")
+            self._write("".join(parts))
+
+        fd = stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        self._active_fd = fd
+        self._saved_termios = old_attrs
+        try:
+            tty.setcbreak(fd)
+            _render()
+            escape_sequence: list[str] = []
+            while True:
+                if not self._wait_for_input(stdin, fd, timeout=0.3):
+                    continue
+                char = self._read_key_byte(fd, stdin)
+                if not char:
+                    self._write("\n")
+                    return None
+                if escape_sequence:
+                    # Buffering an escape sequence. Terminals may deliver the
+                    # bytes of one keypress in separate reads, so never infer
+                    # a lone ESC from timing; only Enter (while pending) or a
+                    # completed sequence acts.
+                    if char in ("\r", "\n"):
+                        # Enter while a sequence is pending: lone ESC press.
+                        self._write("\n")
+                        return None
+                    escape_sequence.append(char)
+                    sequence = "".join(escape_sequence)
+                    if len(sequence) == 3 and sequence[1] == "O":
+                        complete = True
+                    elif sequence[1] == "[":
+                        complete = "\x40" <= char <= "\x7e" and char != "["
+                    else:
+                        complete = False
+                    if not complete:
+                        continue
+                    escape_sequence = []
+                    if sequence in ("\x1b[A", "\x1bOA"):
+                        highlighted = (highlighted - 1) % total
+                        _render()
+                    elif sequence in ("\x1b[B", "\x1bOB"):
+                        highlighted = (highlighted + 1) % total
+                        _render()
+                    elif sequence == "\x1b[Z":  # Shift+Tab
+                        highlighted = (highlighted - 1) % total
+                        _render()
+                    # Unrecognized sequence (Alt-chord, etc.): ignore it.
+                    continue
+                if char == "\x1b":
+                    escape_sequence = [char]
+                    continue
+                if char in ("\r", "\n"):
+                    self._write("\n")
+                    if highlighted == total - 1 and cancel_label is not None:
+                        return None
+                    return entries[highlighted]
+                if char in ("\x03", "\x04", "q", "Q"):
+                    self._write("\n")
+                    return None
+                if char.isdigit():
+                    choice_number = int(char)
+                    if 1 <= choice_number <= total:
+                        highlighted = choice_number - 1
+                        _render()
+                elif char in ("j", "J"):
+                    highlighted = (highlighted + 1) % total
+                    _render()
+                elif char in ("k", "K"):
+                    highlighted = (highlighted - 1) % total
+                    _render()
+                # Any other printable char: ignore.
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            self._active_fd = None
+            self._saved_termios = None
 
     def read_line(self, prompt: str) -> str:
         """Read one line in cbreak mode. Returns the finished line (no newline)."""
@@ -392,12 +581,14 @@ class LineEditor:
 
         fd = stdin.fileno()
         old_attrs = termios.tcgetattr(fd)
+        self._active_fd = fd
+        self._saved_termios = old_attrs
         try:
             tty.setcbreak(fd)
             self._write(self._prompt)
             escape_sequence: list[str] = []  # chars collected after ESC
             while True:
-                char = stdin.read(1)
+                char = self._read_key_byte(fd, stdin)
                 if not char:
                     self._write("\n")
                     return "".join(self._buffer)
@@ -426,3 +617,5 @@ class LineEditor:
                     return "".join(self._buffer)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            self._active_fd = None
+            self._saved_termios = None

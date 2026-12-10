@@ -152,8 +152,20 @@ def test_typing_redraws_in_place_without_newline(tmp_path: Path) -> None:
     output = editor._output_stream.getvalue()
     assert output.startswith("\r\x1b[2K")
     assert "\n" not in output, "redraw re-emitted the prompt newline"
-    # Cursor column counts display prompt only: len("> ") + cursor(1) + 1 = 4.
-    assert "\x1b[4C" in output
+    # Cursor column counts display prompt only: len("> ") + cursor(1) = 3.
+    assert "\x1b[3C" in output
+
+
+def test_cursor_column_ignores_ansi_escape_sequences(tmp_path: Path) -> None:
+    """Prompt carries \x01/\x02 markers around real CSI color codes (the shape
+    AnsiApp._build_prompt_label emits). The cursor column must count display
+    columns only — escape bytes are not columns."""
+    editor = _editor(tmp_path)
+    editor._prompt = "\n\x01\x1b[2m\x02\x01\x1b[0m\x1b[1m\x1b[34m\x02>\x01\x1b[0m\x02 "
+    editor._handle_key("a", None)
+    output = editor._output_stream.getvalue()
+    # Display prompt is "> " (2 cols) + cursor(1) = column 3.
+    assert "\x1b[3C" in output
 
 
 def test_match_listing_does_not_erase_itself(tmp_path: Path) -> None:
@@ -228,6 +240,63 @@ def test_line_editor_pty_smoke(tmp_path: Path) -> None:
     os.waitpid(pid, 0)
     decoded = out.decode(errors="replace")
     assert "GOT:/help" in decoded
+
+
+def test_read_choice_pty_keys_are_unbuffered(tmp_path: Path) -> None:
+    """Menu keys must act immediately, not one press late.
+
+    Regression: select()-gated reads via the buffered TextIOWrapper hid
+    read-ahead bytes from select(), so the first arrow appeared to do nothing
+    and Enter could be swallowed mid-sequence. Keys must come straight from
+    the kernel so select() and the reads see the same byte stream.
+    """
+    child_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from dendrophis.ui.ansi.line_editor import LineEditor\n"
+        "editor = LineEditor(history_path=Path(sys.argv[2]), output_stream=sys.stdout)\n"
+        "choice = editor.read_choice('Q?', ['alpha', 'beta', 'gamma'])\n"
+        "sys.stdout.write('GOT:' + (choice or '<none>') + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(sys.executable, [sys.executable, "-c", child_code, repo_root, str(tmp_path / "hist")])
+
+    def read_available(timeout: float = 0.5) -> bytes:
+        chunks = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks += chunk
+        return chunks
+
+    time.sleep(0.5)
+    os.write(fd, b"\x1b[B")  # Down
+    time.sleep(0.4)
+    after_down = read_available(0.5)
+    os.write(fd, b"\r")  # Enter selects the highlighted option
+    time.sleep(0.5)
+    rest = read_available(1.0)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, 9)
+    os.waitpid(pid, 0)
+
+    # The caret must move on the Down press itself, before any later input.
+    assert "\x1b[1mbeta" in after_down.decode(errors="replace"), (
+        f"highlight did not move immediately on Down: {after_down!r}"
+    )
+    assert "GOT:beta" in (after_down + rest).decode(errors="replace")
 
 
 if __name__ == "__main__":
