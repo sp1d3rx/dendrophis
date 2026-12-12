@@ -25,6 +25,7 @@ from dendrophis.events import (
     ContextUpdatedEvent,
     ErrorEvent,
     EventBus,
+    MemoryAssociationEvent,
     MessageSentEvent,
     ReasoningDeltaEvent,
     StatsUpdatedEvent,
@@ -414,6 +415,39 @@ class ChatOrchestrator:
         if skill_instruction_block:
             self.context.append_system(f"[System: Active Skills Instructions]\n{skill_instruction_block}")
 
+    def _record_surface(self, association: MemoryAssociationEvent) -> None:
+        """Append one JSONL line per surfaced memory when surface logging is on.
+
+        Developer observability only (memory.surface_log_enabled): records the
+        trigger, the memory that surfaced, its score/confidence, and whether
+        it was injected into context, so association thresholds can be tuned
+        against real turns. Never raises into the turn loop.
+        """
+        surface_log_config = getattr(self.config.memory, "surface_log_enabled", False)
+        if not surface_log_config:
+            return
+        try:
+            surface_log_path = Path(
+                getattr(self.config.memory, "surface_log_path", "")
+                or (Path.home() / ".config" / "dendrophis" / "surface_log.jsonl")
+            ).expanduser()
+            surface_log_path.parent.mkdir(parents=True, exist_ok=True)
+            surface_record = {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "session_id": self.session_id,
+                "trigger": association.trigger,
+                "memory_id": association.memory_id,
+                "memory_summary": association.memory_summary,
+                "relevance_score": round(association.relevance_score, 4),
+                "confidence": association.confidence,
+                "source": association.source,
+                "injected": True,
+            }
+            with surface_log_path.open("a", encoding="utf-8") as surface_log_file:
+                surface_log_file.write(json.dumps(surface_record, ensure_ascii=False) + "\n")
+        except OSError as surface_log_error:
+            self._log(f"Surface log write failed: {surface_log_error}")
+
     @staticmethod
     def _is_stale_skill_activation(message: Any, active_skill_names: set[str]) -> bool:
         """True for user messages announcing activation of a still-active skill."""
@@ -507,6 +541,7 @@ class ChatOrchestrator:
                         memory_id = association.memory_id[:8]
                         self.context.append_system(f"[Memory surfaced (ID: {memory_id}): {summary}]")
                         self._emit(association)
+                        self._record_surface(association)
                 except Exception as association_error:
                     self._log(f"Memory association failed: {association_error}")
 

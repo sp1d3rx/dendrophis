@@ -185,6 +185,12 @@ class MemoryConfig(ConfigModel):
     model: str = "Qwen3-Embedding-0.6B-8bit"
     # Output vector dimension of the configured model (1024 for Qwen3-Embedding-0.6B)
     dimension: int = 1024
+    # Developer observability: append every memory association surfaced per
+    # turn (trigger, memory id, score, confidence, injected flag) to a JSONL
+    # file. Off by default - only useful when tuning association thresholds.
+    surface_log_enabled: bool = False
+    # Path of the JSONL surface log ("" = default ~/.config/dendrophis/surface_log.jsonl)
+    surface_log_path: str = ""
 
 
 @dataclass
