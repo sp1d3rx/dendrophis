@@ -159,3 +159,33 @@ def test_screen_routes_skill_clicked(monkeypatch) -> None:
     monkeypatch.setattr(screen, "_execute_slash_command", executed.append)
     screen.on_skills_panel_skill_clicked(SkillsPanel.SkillClicked(skill_name="caveman"))
     assert executed == ["/caveman"]
+
+
+def test_session_reset_clears_active_skills(tmp_path: Path) -> None:
+    """/clear and /fresh go through Session.reset(), which must deactivate skills."""
+    from dendrophis.config.loader import ConfigLoader, ConfigLoadResult
+    from dendrophis.config.schema import DendrophisConfig
+    from dendrophis.context.manager import ContextManager
+    from dendrophis.session.session import Session, SessionStats
+
+    manager = _build_manager(
+        tmp_path,
+        ("alpha.md", "---\nname: alpha\ndescription: First\n---\nAlpha body\n"),
+    )
+    assert manager.activate("alpha")
+
+    config = DendrophisConfig()
+    config.llm.model = "test-model"
+    mock_loader = MagicMock(spec=ConfigLoader)
+    mock_loader.config = config
+    session = Session(
+        config_loader=ConfigLoadResult(loader=mock_loader, system_prompt_source="default"),
+        context=ContextManager(config),
+        stats=SessionStats(),
+        skill_manager=manager,
+    )
+
+    session.reset()
+
+    assert not manager.is_active("alpha")
+    assert manager.active_skills == {}

@@ -520,10 +520,12 @@ class Session:
     # =========================================================================
     # Configuration & Cleanup
     def reset(self) -> None:
-        """Synchronously reset the session context, stats, and understanding detector."""
+        """Synchronously reset context, stats, understanding, and active skills."""
         self.context.reset()
         self.stats.reset()
         self._understanding_detector.reset()
+        if self._skill_manager is not None:
+            self._skill_manager.clear_active()
         self.context.update_system_prompt_caching(
             self.config.caching.enabled and supports_caching_by_id(self.config.llm.model)
         )
