@@ -374,9 +374,56 @@ class ChatOrchestrator:
 
         Serialized by compaction_lock: a manual /compact and a turn-loop auto
         compaction must never summarize the same messages concurrently.
+
+        Active skills survive compaction: their activation message would
+        otherwise be folded into the summary, leaving the skill marked active
+        in the UI while the model receives no instructions. Old activation
+        messages are dropped and one fresh instruction block is appended.
         """
         async with self.compaction_lock:
-            return await self.compactor(self.context, self.llm, enable_caching=self.config.caching.enabled)
+            compaction_result = await self.compactor(self.context, self.llm, enable_caching=self.config.caching.enabled)
+            if compaction_result.get("compacted"):
+                self._restore_active_skill_instructions()
+            return compaction_result
+
+    def _restore_active_skill_instructions(self) -> None:
+        """Re-anchor active skills in context after compaction.
+
+        Removes superseded '[System: Skill ... activated]' messages (any that
+        leaked into the kept tail or survived pinning) and appends one fresh
+        block built from the skill manager, so the instructions the model
+        sees always match the skills the UI shows as active.
+        """
+        if not self.skill_manager:
+            return
+        active_skill_names = set(self.skill_manager.active_skills)
+        if not active_skill_names:
+            return
+
+        retained_messages = [
+            message
+            for message in self.context.messages
+            if not self._is_stale_skill_activation(message, active_skill_names)
+        ]
+        removed_message_count = len(self.context.messages) - len(retained_messages)
+        if removed_message_count:
+            self.context.messages = retained_messages
+            self.context.recalculate_tokens()
+
+        skill_instruction_block = self.skill_manager.get_instructions()
+        if skill_instruction_block:
+            self.context.append_system(f"[System: Active Skills Instructions]\n{skill_instruction_block}")
+
+    @staticmethod
+    def _is_stale_skill_activation(message: Any, active_skill_names: set[str]) -> bool:
+        """True for user messages announcing activation of a still-active skill."""
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return False
+        content = message.get("content")
+        if not isinstance(content, str) or not content.startswith("[System: Skill '"):
+            return False
+        quoted_skill_name = content[len("[System: Skill '") :].split("'", 1)[0]
+        return quoted_skill_name in active_skill_names
 
     async def send_message(self, text: str) -> None:
         """Send a user message and orchestrate response streaming and tool execution."""

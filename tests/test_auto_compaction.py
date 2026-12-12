@@ -57,6 +57,10 @@ class _FakeContext:
         self.token_count += 10
         self._turn_count += 1
 
+    def append_system(self, text: str) -> None:
+        self.messages.append({"role": "system", "content": text})
+        self.token_count += 10
+
     def append_assistant(self, content: str, tool_calls=None, reasoning_content: str | None = None) -> None:
         self.messages.append({"role": "assistant", "content": content})
         self.token_count += 10
@@ -218,3 +222,98 @@ async def test_pruning_pass_runs_before_compaction_and_can_avert_it() -> None:
     tool_msgs = [m for m in context.messages if m.get("role") == "tool"]
     assert any(m["content"].startswith("[TOOL:bash]") and "pruned" in m["content"] for m in tool_msgs)
     assert not context.needs_compaction()
+
+
+@pytest.mark.anyio
+async def test_compaction_restores_active_skill_instructions() -> None:
+    """Active skills must survive compaction.
+
+    Skill activation injects a '[System: Skill ... activated]' user message.
+    Compaction folds it into the summary, so afterwards the model receives no
+    instructions while the skills panel still shows the skill active. The
+    orchestrator must drop stale activation messages and append one fresh
+    instruction block after a successful compaction.
+    """
+    recorder = _Recorder()
+    context = _FakeContext()
+    context.messages.extend(
+        [
+            {"role": "user", "content": "[System: Skill 'py-style' activated]\nold instructions body"},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "[System: Skill 'caveman' activated (intensity: full)]\ncaveman body"},
+        ]
+    )
+
+    skill = SimpleNamespace(name="py-style", raw_content="---\nname: py-style\n---\n# fresh py-style body")
+    other_skill = SimpleNamespace(name="caveman", raw_content="---\nname: caveman\n---\n# fresh caveman body")
+    skill_manager = SimpleNamespace(
+        active_skills={"py-style": skill, "caveman": other_skill},
+        get_instructions=lambda: "# fresh py-style body\n# fresh caveman body",
+    )
+
+    async def compactor(ctx, llm_client, enable_caching=False) -> dict:
+        ctx.messages = [{"role": "assistant", "content": "[Context summary]"}, {"role": "user", "content": "tail"}]
+        return {"compacted": True, "messages_compacted": 3, "kept_recent": 1}
+
+    orchestrator = _orchestrator(recorder, context, None, compactor)
+    orchestrator.skill_manager = skill_manager
+
+    result = await orchestrator.compact()
+
+    assert result["compacted"] is True
+    appended_system_messages = [
+        message
+        for message in context.messages
+        if message.get("role") == "system" and "Active Skills" in str(message.get("content", ""))
+    ]
+    assert len(appended_system_messages) == 1, context.messages
+    assert "# fresh py-style body" in appended_system_messages[0]["content"]
+    assert "# fresh caveman body" in appended_system_messages[0]["content"]
+
+
+@pytest.mark.anyio
+async def test_compaction_without_active_skills_no_skill_block() -> None:
+    recorder = _Recorder()
+    context = _FakeContext()
+    context.messages.append({"role": "user", "content": "[System: Skill 'py-style' activated]\nbody"})
+
+    async def compactor(ctx, llm_client, enable_caching=False) -> dict:
+        ctx.messages = [{"role": "assistant", "content": "[Context summary]"}]
+        return {"compacted": True, "messages_compacted": 1, "kept_recent": 0}
+
+    orchestrator = _orchestrator(recorder, context, None, compactor)
+    orchestrator.skill_manager = SimpleNamespace(active_skills={}, get_instructions=lambda: "")
+
+    await orchestrator.compact()
+
+    assert not any("Active Skills" in str(message.get("content", "")) for message in context.messages)
+
+
+@pytest.mark.anyio
+async def test_compaction_drops_stale_activation_in_kept_tail() -> None:
+    """An activation message that survived inside the kept tail is removed."""
+    recorder = _Recorder()
+    context = _FakeContext()
+
+    async def compactor(ctx, llm_client, enable_caching=False) -> dict:
+        # Simulate a tail that still contains the activation message.
+        ctx.messages = [
+            {"role": "assistant", "content": "[Context summary]"},
+            {"role": "user", "content": "[System: Skill 'py-style' activated]\nstale body"},
+            {"role": "user", "content": "real recent message"},
+        ]
+        return {"compacted": True, "messages_compacted": 2, "kept_recent": 2}
+
+    skill = SimpleNamespace(name="py-style", raw_content="---\nname: py-style\n---\nfresh body")
+    orchestrator = _orchestrator(recorder, context, None, compactor)
+    orchestrator.skill_manager = SimpleNamespace(
+        active_skills={"py-style": skill},
+        get_instructions=lambda: "# fresh body",
+    )
+
+    await orchestrator.compact()
+
+    assert not any(str(message.get("content", "")).startswith("[System: Skill '") for message in context.messages), (
+        context.messages
+    )
+    assert any("Active Skills" in str(message.get("content", "")) for message in context.messages)
