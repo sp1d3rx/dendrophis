@@ -106,6 +106,9 @@ class ChatView(VerticalScroll):
         self._scroll_pending = False
         # Banner shown when content grows while the user reads scrollback.
         self._follow_prompt: FollowPrompt | None = None
+        # Set when the user scrolls away from the bottom; cleared only when
+        # they return to the bottom (banner click, input focus, or scroll).
+        self._user_scrolled_away = False
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -137,11 +140,25 @@ class ChatView(VerticalScroll):
         the _at_bottom() check would read stale geometry and wrongly bail
         out. During streaming the user is expected to be following, so we
         scroll directly; the post-layout _do_scroll check then verifies.
+        An explicit user scroll-away suppresses this until they return to
+        the bottom — revealing content must never yank them back.
         """
-        if self._active_bubble is not None:
+        if self._active_bubble is not None and not self._user_scrolled_away:
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
         self._schedule_follow_check()
+
+    def on_mouse_scroll_up(self, event) -> None:
+        """Wheel scroll up is explicit user intent: stop following."""
+        self._user_scrolled_away = True
+
+    def on_key(self, event) -> None:
+        """Keyboard scroll keys are explicit user intent."""
+        if event.key in ("pageup", "home", "up"):
+            self._user_scrolled_away = True
+        elif event.key in ("pagedown", "end", "down") and self._at_bottom():
+            self._user_scrolled_away = False
+            self._hide_follow_prompt()
 
     def _schedule_follow_check(self) -> None:
         """Defer one follow check until after layout settles.
@@ -170,7 +187,13 @@ class ChatView(VerticalScroll):
         auto-follow stops until they return to the bottom. New user actions
         (sending a message) and turn end pass ``force=True`` to jump back.
         """
-        if force or self._at_bottom():
+        if force:
+            self._user_scrolled_away = False
+            self._hide_follow_prompt()
+            self.scroll_end(animate=False)
+            return
+        if self._at_bottom():
+            self._user_scrolled_away = False
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
             return
@@ -194,6 +217,7 @@ class ChatView(VerticalScroll):
 
         Called when the banner is clicked or the user focuses the input line.
         """
+        self._user_scrolled_away = False
         if self._follow_prompt is not None:
             self._hide_follow_prompt()
         self.scroll_end(animate=False)

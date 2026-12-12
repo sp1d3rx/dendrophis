@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import pytest
+from textual import events
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
 from dendrophis.ui.widgets.chat.message_widgets import UserMessage
 from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
+
+MouseScrollUp = events.MouseScrollUp
 
 
 class _TrackingChat(ChatView):
@@ -222,15 +225,63 @@ async def test_follow_continues_through_async_markdown_render():
         await pilot.pause()
         offset_before = chat.scroll_offset.y
 
-        # Stream a long response: text accumulates, markdown renders async
+        # Stream a long response: text accumulates, markdown renders async.
+        # The render worker is async, so give it generous time even under
+        # load — a fixed short pause races the worker's completion.
         chat.append_text_delta("Here is a detailed answer. " * 30)
-        await pilot.pause(0.15)  # 0.05s render throttle fires, worker runs
-        await pilot.pause()
-        await pilot.pause()
+        for _ in range(20):
+            await pilot.pause(0.05)
+            if chat.scroll_offset.y + chat.size.height >= chat.virtual_size.height:
+                break
 
         assert chat.scroll_offset.y >= offset_before, "markdown render broke follow"
         assert chat._at_bottom(), (
             f"lost follow after async markdown: offset={chat.scroll_offset.y}, "
             f"virtual={chat.virtual_size.height}, viewport={chat.size.height}"
         )
+        assert chat._follow_prompt is None
+
+
+@pytest.mark.asyncio
+async def test_scroll_away_stops_follow_during_stream():
+    """User scrolling up mid-stream must stop follow; reveals must not yank back.
+
+    Regression: _follow_if_streaming scrolled unconditionally during active
+    turns, so a tool result or thought reveal yanked the user back down.
+    """
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(20):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+
+        # User scrolls up to read scrollback mid-stream (wheel = explicit
+        # user intent; programmatic scroll_to is NOT treated as such because
+        # layout settling nudges scroll_y on its own during streaming)
+        chat.post_message(
+            MouseScrollUp(widget=chat, x=20, y=6, delta_x=0, delta_y=-1, button=0, shift=False, meta=False, ctrl=False)
+        )
+        chat.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        assert chat._user_scrolled_away is True
+
+        # Streaming continues: reveals must NOT yank the view back down
+        chat.start_assistant_message(model_id="test", loading=False)
+        bubble = chat._active_bubble
+        assert bubble is not None
+        await pilot.pause()
+        bubble.show_generating(3.0)
+        await pilot.pause()
+        await pilot.pause()
+        assert chat.scroll_offset.y == 0, f"yanked back: offset={chat.scroll_offset.y}"
+        assert chat._follow_prompt is not None, "banner should show while reading scrollback"
+
+        # Returning to the bottom via the user path (banner click / input
+        # focus -> snap_to_latest) re-arms follow
+        chat.snap_to_latest()
+        await pilot.pause()
+        assert chat._user_scrolled_away is False
         assert chat._follow_prompt is None
