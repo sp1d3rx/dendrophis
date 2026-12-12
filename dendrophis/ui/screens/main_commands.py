@@ -16,6 +16,7 @@ from dendrophis.ui.widgets.input_bar import InputBar
 if TYPE_CHECKING:
     from dendrophis.events import EventBus
     from dendrophis.session.session import Session
+    from dendrophis.ui.widgets.panels.skills_panel import SkillsPanel
 
 
 class MainScreenCommands:
@@ -307,7 +308,7 @@ class MainScreenCommands:
 
         self.run_worker(do_compact(), exclusive=True, exit_on_error=False)
 
-    def on_skills_panel_skill_clicked(self, event) -> None:
+    def on_skills_panel_skill_clicked(self, event: SkillsPanel.SkillClicked) -> None:
         """Activate a skill clicked in the SkillsPanel with full chat feedback."""
         self._execute_slash_command(f"/{event.skill_name}")
 
