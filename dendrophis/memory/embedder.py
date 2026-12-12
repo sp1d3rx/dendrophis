@@ -98,6 +98,7 @@ class OpenAIEmbedder(BaseEmbedder):
         self._base_url = base_url
         self._api_key = api_key
         self._http_client: httpx.Client | None = None
+        self._failure_warned = False
 
         if model in self.MODEL_DIMENSIONS:
             if dimension is not None and dimension != self.MODEL_DIMENSIONS[model]:
@@ -133,11 +134,27 @@ class OpenAIEmbedder(BaseEmbedder):
                 embedding = self._fetch_embedding_httpx(text)
 
             if embedding is None:
+                self._warn_failure("endpoint returned no embedding")
                 return None
+            self._failure_warned = False
             return np.array(embedding, dtype=np.float32)
         except Exception as exc:
-            logger.debug("Embedding failed (model=%s): %s", self._model, exc)
+            self._warn_failure(str(exc))
             return None
+
+    def _warn_failure(self, detail: str) -> None:
+        """Warn once per outage so a broken embedder is visible - semantic search
+        silently degrades to keyword-only while embed() keeps returning None.
+        Repeat failures stay at debug until an embed succeeds again."""
+        if self._failure_warned:
+            logger.debug("Embedding failed (model=%s): %s", self._model, detail)
+        else:
+            logger.warning(
+                "Embedding failed (model=%s): %s - semantic memory search degrades to keyword-only until this recovers",
+                self._model,
+                detail,
+            )
+            self._failure_warned = True
 
     def _fetch_embedding_httpx(self, text: str) -> list[float] | None:
         """Fetch embedding using a persistent httpx client."""

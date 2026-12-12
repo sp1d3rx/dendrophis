@@ -322,18 +322,34 @@ def _cmd_doctor(config_path: str | None = None) -> None:
     else:
         if not mem_base.endswith("/v1"):
             mem_base += "/v1"
+        headers = {"Authorization": f"Bearer {mem_key}"}
         try:
-            resp = httpx.get(f"{mem_base}/models", headers={"Authorization": f"Bearer {mem_key}"}, timeout=5.0)
+            resp = httpx.get(f"{mem_base}/models", headers=headers, timeout=5.0)
             resp.raise_for_status()
             models = [m.get("id", "?") for m in resp.json().get("data", [])]
-            if config.memory.model in models:
-                record("Embeddings", True, f"{config.memory.base_url} — model '{config.memory.model}' available")
-            elif models:
+            if models and config.memory.model not in models:
                 record(
-                    "Embeddings", False, f"Model '{config.memory.model}' not found. Available: {', '.join(models[:5])}"
+                    "Embeddings",
+                    False,
+                    f"{config.memory.base_url} — model '{config.memory.model}' not found. "
+                    f"Available: {', '.join(models[:5])}",
                 )
             else:
-                record("Embeddings", True, f"{config.memory.base_url} reachable (no model list)")
+                # A model in /models is not proof the endpoint can embed — send a real probe.
+                probe = httpx.post(
+                    f"{mem_base}/embeddings",
+                    headers=headers,
+                    json={"model": config.memory.model, "input": "dendrophis doctor probe"},
+                    timeout=10.0,
+                )
+                probe.raise_for_status()
+                vector = probe.json()["data"][0]["embedding"]
+                record(
+                    "Embeddings",
+                    True,
+                    f"{config.memory.base_url} — model '{config.memory.model}' embedded a probe "
+                    f"({len(vector)}-dim vector)",
+                )
         except Exception as embed_error:
             record("Embeddings", False, f"{config.memory.base_url} — {embed_error}")
 

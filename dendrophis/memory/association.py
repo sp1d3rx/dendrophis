@@ -17,6 +17,7 @@ from dendrophis.memory.search import MemorySearcher
 
 if TYPE_CHECKING:
     from dendrophis.memory.memory import MemoryStore
+    from dendrophis.memory.models import MemoryEntry
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,11 @@ class MemoryAssociationGenerator:
     sometimes surfaces random memories when nothing fits.
     Always frames them with uncertainty and narrative voice.
     """
+
+    # Cosine thresholds for the semantic path (raw cosine against stored
+    # embeddings, so they are not comparable to the hybrid scores in search()).
+    SEMANTIC_STRONG_THRESHOLD = 0.5
+    SEMANTIC_WEAK_THRESHOLD = 0.35
 
     def __init__(self, store: MemoryStore) -> None:
         self._store = store
@@ -58,37 +64,41 @@ class MemoryAssociationGenerator:
         # memories don't leak into this session's associations.
         scope = default_scope()
 
-        # Try to find something relevant first
-        results = self._searcher.search(trigger, limit=3, min_score=0.3, project_ids=scope)
+        # Semantic first: embed the turn once, cosine against stored vectors.
+        # This is the channel where the embeddings actually earn their keep.
+        semantic = self._searcher.search_semantic(
+            trigger, limit=3, min_score=self.SEMANTIC_WEAK_THRESHOLD, project_ids=scope
+        )
+        if semantic:
+            top = semantic[0]
+            confidence = "strong" if top.score >= self.SEMANTIC_STRONG_THRESHOLD else "weak"
+            return self._build_event(trigger, top.memory, top.score, confidence)
 
-        if results and results[0].score > 0.6:
-            # Strong match - confident but not certain
-            memory = results[0].memory
-            return MemoryAssociationEvent(
-                trigger=trigger[:100],  # Keep it brief
-                memory_content=memory.content,
-                memory_summary=memory.summary or self._truncate(memory.content, 120),
-                memory_id=memory.id,
-                relevance_score=results[0].score,
-                confidence="strong",
-                when=self._humanize_time(memory.created_at),
-                source=memory.source,
-            )
-        if results and results[0].score > 0.4:
-            # Weak match - uncertain framing
-            memory = results[0].memory
-            return MemoryAssociationEvent(
-                trigger=trigger[:100],
-                memory_content=memory.content,
-                memory_summary=memory.summary or self._truncate(memory.content, 120),
-                memory_id=memory.id,
-                relevance_score=results[0].score,
-                confidence="weak",
-                when=self._humanize_time(memory.created_at),
-                source=memory.source,
-            )
-        # No good match - random memory with "my mind wandered" framing
+        if semantic is None:
+            # Embedder unavailable (none configured or endpoint down) - degrade
+            # to the hybrid keyword search rather than surfacing nothing.
+            results = self._searcher.search(trigger, limit=3, min_score=0.3, project_ids=scope)
+            if results and results[0].score > 0.6:
+                return self._build_event(trigger, results[0].memory, results[0].score, "strong")
+            if results and results[0].score > 0.4:
+                return self._build_event(trigger, results[0].memory, results[0].score, "weak")
+
+        # Embeddings say nothing is close - random memory with "my mind wandered" framing
         return self._random_association(trigger)
+
+    def _build_event(
+        self, trigger: str, memory: MemoryEntry, relevance_score: float, confidence: str
+    ) -> MemoryAssociationEvent:
+        return MemoryAssociationEvent(
+            trigger=trigger[:100],  # Keep it brief
+            memory_content=memory.content,
+            memory_summary=memory.summary or self._truncate(memory.content, 120),
+            memory_id=memory.id,
+            relevance_score=relevance_score,
+            confidence=confidence,
+            when=self._humanize_time(memory.created_at),
+            source=memory.source,
+        )
 
     def _random_association(self, trigger: str) -> MemoryAssociationEvent | None:
         """Pick a random memory when nothing seems relevant."""
@@ -97,17 +107,7 @@ class MemoryAssociationGenerator:
         if not memories:
             return None
 
-        memory = random.choice(memories)
-        return MemoryAssociationEvent(
-            trigger=trigger[:100],
-            memory_content=memory.content,
-            memory_summary=memory.summary or self._truncate(memory.content, 120),
-            memory_id=memory.id,
-            relevance_score=0.0,
-            confidence="random",
-            when=self._humanize_time(memory.created_at),
-            source=memory.source,
-        )
+        return self._build_event(trigger, random.choice(memories), 0.0, "random")
 
     @staticmethod
     def _truncate(text: str, max_len: int) -> str:

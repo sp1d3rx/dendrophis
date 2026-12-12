@@ -72,9 +72,42 @@ def test_doctor_checks_run(tmp_path, monkeypatch) -> None:
         calls.append(url)
         return _FakeResponse({"data": [{"id": "test-model"}, {"id": "test-embed"}]})
 
+    def _fake_post(url, **kwargs):
+        calls.append(url)
+        return _FakeResponse({"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+
     monkeypatch.setattr("httpx.get", _fake_get)
+    monkeypatch.setattr("httpx.post", _fake_post)
 
     with pytest.raises(SystemExit) as exc_info:
         _cmd_doctor(config_path=str(config_file))
     assert exc_info.value.code == 0
-    assert len(calls) == 2  # LLM + embeddings probes
+    assert len(calls) == 3  # LLM models probe + embeddings models probe + embeddings probe
+
+
+def test_doctor_fails_when_embedding_probe_fails(tmp_path, monkeypatch) -> None:
+    """A reachable /models list is not enough - a failing POST /embeddings must fail doctor."""
+    config_file = tmp_path / "test.yaml"
+    config_file.write_text(
+        "llm:\n"
+        "  base_url: http://localhost:9999/v1\n"
+        "  api_key: test\n"
+        "  model: test-model\n"
+        "memory:\n"
+        "  base_url: http://localhost:9999/v1\n"
+        "  model: test-embed\n"
+        f"memory_db: {tmp_path}/memory.db\n"
+    )
+
+    def _fake_get(url, **kwargs):
+        return _FakeResponse({"data": [{"id": "test-model"}, {"id": "test-embed"}]})
+
+    def _fake_post(url, **kwargs):
+        raise ConnectionError("embedding endpoint down")
+
+    monkeypatch.setattr("httpx.get", _fake_get)
+    monkeypatch.setattr("httpx.post", _fake_post)
+
+    with pytest.raises(SystemExit) as exc_info:
+        _cmd_doctor(config_path=str(config_file))
+    assert exc_info.value.code == 1
