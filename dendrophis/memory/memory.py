@@ -246,13 +246,10 @@ class MemoryStore:
                 finally:
                     cursor.close()
 
-            final_score = 0.0
-            try:
-                self.increment_score(entry_id)
-                final_score = 1.0
-            except sqlite3.Error as score_error:
-                logger.warning("Failed to increment score for memory %s: %s", entry_id, score_error)
-
+            # Score is a usage counter (see increment_score / usage_score in
+            # search). A freshly saved memory has never been reused, so it
+            # starts at 0.0 — bumping it here would give every memory an
+            # identical baseline and make the signal meaningless.
             return MemoryEntry(
                 id=entry_id,
                 content=content,
@@ -262,7 +259,7 @@ class MemoryStore:
                 session_id=session_id,
                 created_at=now,
                 updated_at=now,
-                score=final_score,
+                score=0.0,
             )
         except Exception as save_error:
             raise RuntimeError(f"Failed to save memory: {save_error!s}") from save_error

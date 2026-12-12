@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC
 from pathlib import Path
 from typing import ClassVar
@@ -9,6 +10,7 @@ import numpy as np
 import pytest
 
 from dendrophis.memory.embedder import (
+    BaseEmbedder,
     NullEmbedder,
     OpenAIEmbedder,
     SpacyEmbedder,
@@ -65,6 +67,25 @@ def store_with_fake_nlp(tmp_path):
 
     db_file = tmp_path / "test_memory_with_nlp.db"
     return MemoryStore(str(db_file), nlp=FakeNLP())
+
+
+class StaticEmbedder(BaseEmbedder):
+    """Deterministic embedder for semantic-path tests: exact text -> fixed vector."""
+
+    def __init__(self, vectors: dict[str, list[float]], default: list[float] | None = None):
+        self._vectors = {text: np.array(vec, dtype=np.float32) for text, vec in vectors.items()}
+        self._default = np.array(default, dtype=np.float32) if default is not None else None
+
+    def embed(self, text: str) -> np.ndarray | None:
+        return self._vectors.get(text, self._default)
+
+    @property
+    def dimension(self) -> int:
+        return 3
+
+    @property
+    def name(self) -> str:
+        return "static"
 
 
 class TestVectorBlobHelpersAndEntry:
@@ -201,13 +222,13 @@ class TestMemoryStoreStatsTagsAndScoring:
         assert tag_counts_updated.get("tag2", 0) == 0
 
     def test_scoring_increments(self, store):
-        """Verify entry score increments correctly."""
+        """A new memory starts at 0.0; score is a usage counter, not relevance."""
         entry = store.save_memory(content="score test")
-        assert entry.score == 1.0
+        assert entry.score == 0.0
         store.increment_score(entry.id, amount=1.5)
         updated = store.get_memory(entry.id)
         assert updated is not None
-        assert updated.score == 2.5
+        assert updated.score == 1.5
 
 
 class TestMemoryStoreEmbeddingsAndSearch:
@@ -599,3 +620,181 @@ def test_humanize_time_accepts_tz_aware_timestamps():
     aware_days_ago = (datetime.now(UTC) - timedelta(days=3)).isoformat()
     expected = (datetime.now() - timedelta(days=3)).strftime("%A")
     assert MemoryAssociationGenerator._humanize_time(aware_days_ago) == expected
+
+
+class TestSearchSemantic:
+    """MemorySearcher.search_semantic - pure cosine over stored vectors."""
+
+    def test_returns_none_without_embedder(self, store):
+        """NullEmbedder -> None (signal that embeddings are unavailable, not 'no matches')."""
+        store.save_memory(content="anything")
+        assert MemorySearcher(store).search_semantic("anything") is None
+
+    def test_cosine_ranking_method_and_min_score(self, tmp_path):
+        embedder = StaticEmbedder(
+            {
+                "fruit query": [1.0, 0.0, 0.0],
+                "fruit salad recipe": [1.0, 0.0, 0.0],  # cosine 1.0
+                "fruit nutrition facts": [0.9, 0.1, 0.0],  # high cosine
+                "quantum entanglement": [0.0, 1.0, 0.0],  # cosine 0.0
+            }
+        )
+        store = MemoryStore(str(tmp_path / "semantic.db"), embedder=embedder)
+        exact_id = store.save_memory(content="fruit salad recipe").id
+        store.save_memory(content="fruit nutrition facts")
+        store.save_memory(content="quantum entanglement")
+
+        searcher = MemorySearcher(store)
+        results = searcher.search_semantic("fruit query", limit=5, min_score=0.0)
+        assert results is not None
+        assert all(result.method == "semantic" for result in results)
+        assert results[0].memory.id == exact_id
+        assert results[0].score == pytest.approx(1.0)
+        assert results[-1].score == pytest.approx(0.0)  # orthogonal ranks last
+
+        filtered = searcher.search_semantic("fruit query", limit=5, min_score=0.5)
+        assert filtered is not None
+        assert all(result.score >= 0.5 for result in filtered)
+        assert all(result.memory.content != "quantum entanglement" for result in filtered)
+
+    def test_skips_entries_without_vectors(self, tmp_path):
+        embedder = StaticEmbedder({"query": [1.0, 0.0, 0.0], "vec memory": [1.0, 0.0, 0.0]})
+        store = MemoryStore(str(tmp_path / "mixed.db"), embedder=embedder)
+        store.save_memory(content="vec memory")  # stored with a vector
+        store.embedder = NullEmbedder()
+        store.save_memory(content="no vec memory")  # stored with NULL embedding
+        store.embedder = embedder
+
+        results = MemorySearcher(store).search_semantic("query", min_score=0.0)
+        assert results is not None
+        assert [result.memory.content for result in results] == ["vec memory"]
+
+    def test_project_ids_scoping(self, tmp_path):
+        embedder = StaticEmbedder({"query": [1.0, 0.0, 0.0], "a memory": [1.0, 0.0, 0.0], "b memory": [1.0, 0.0, 0.0]})
+        store = MemoryStore(str(tmp_path / "scoped.db"), embedder=embedder)
+        store.save_memory(content="a memory", project_id="proj_a")
+        store.save_memory(content="b memory", project_id="proj_b")
+
+        results = MemorySearcher(store).search_semantic("query", project_ids=["proj_a"])
+        assert results is not None
+        assert [result.memory.project_id for result in results] == ["proj_a"]
+
+
+class TestAssociationSemantic:
+    """on_turn is semantic when the embedder works; keyword hybrid only as fallback."""
+
+    @staticmethod
+    def _force_trigger(generator):
+        generator._turns_since_last = 0
+        generator._next_trigger = 1
+
+    def test_semantic_match_without_keyword_overlap(self, tmp_path):
+        from dendrophis.memory.association import MemoryAssociationGenerator
+
+        embedder = StaticEmbedder(
+            {
+                "tell me about boats": [1.0, 0.0, 0.0],
+                # cosine 1.0 with the trigger but shares no words with it
+                "sailing dinghy purchase decision": [1.0, 0.0, 0.0],
+                "unrelated tax note": [0.0, 1.0, 0.0],
+            }
+        )
+        store = MemoryStore(str(tmp_path / "assoc.db"), embedder=embedder)
+        store.save_memory(content="sailing dinghy purchase decision", project_id="global")
+        store.save_memory(content="unrelated tax note", project_id="global")
+
+        generator = MemoryAssociationGenerator(store)
+        self._force_trigger(generator)
+        event = generator.on_turn("tell me about boats")
+        assert event is not None
+        assert event.confidence == "strong"
+        assert event.memory_content == "sailing dinghy purchase decision"
+        assert event.relevance_score == pytest.approx(1.0)
+
+    def test_weak_tier_for_moderate_cosine(self, tmp_path):
+        from dendrophis.memory.association import MemoryAssociationGenerator
+
+        # cosine ~0.41: above the weak floor (0.35), below strong (0.5)
+        embedder = StaticEmbedder(
+            {"trigger words": [1.0, 0.0, 0.0], "some memory": [0.4, 0.9, 0.0], "other memory": [0.0, 1.0, 0.0]}
+        )
+        store = MemoryStore(str(tmp_path / "assoc_weak.db"), embedder=embedder)
+        store.save_memory(content="some memory", project_id="global")
+        store.save_memory(content="other memory", project_id="global")
+
+        generator = MemoryAssociationGenerator(store)
+        self._force_trigger(generator)
+        event = generator.on_turn("trigger words")
+        assert event is not None
+        assert event.confidence == "weak"
+        assert event.memory_content == "some memory"
+
+    def test_below_weak_threshold_goes_random(self, tmp_path):
+        from dendrophis.memory.association import MemoryAssociationGenerator
+
+        embedder = StaticEmbedder({"zzz qqq": [0.0, 0.0, 1.0], "some memory": [1.0, 0.0, 0.0]})
+        store = MemoryStore(str(tmp_path / "assoc_random.db"), embedder=embedder)
+        store.save_memory(content="some memory", project_id="global")
+
+        generator = MemoryAssociationGenerator(store)
+        self._force_trigger(generator)
+        event = generator.on_turn("zzz qqq")
+        assert event is not None
+        assert event.confidence == "random"  # cosine 0.0 < weak floor -> mind wanders
+        assert event.memory_content == "some memory"
+
+    def test_keyword_fallback_when_embedder_unavailable(self, tmp_path):
+        from dendrophis.memory.association import MemoryAssociationGenerator
+
+        store = MemoryStore(str(tmp_path / "assoc_fallback.db"), nlp=None)  # NullEmbedder
+        store.save_memory(content="python programming language notes", project_id="global")
+
+        generator = MemoryAssociationGenerator(store)
+        self._force_trigger(generator)
+        event = generator.on_turn("python programming language")
+        assert event is not None
+        assert event.confidence in ("strong", "weak")
+        assert "python programming language notes" in event.memory_content
+
+
+class TestOpenAIEmbedderFailureSignal:
+    """A broken embedder must be visible: one warning per outage, not silent debug."""
+
+    def test_warns_once_per_outage_and_resets_on_success(self, caplog):
+        class FakeFailingClient:
+            def embeddings(self):
+                return self
+
+            def create(self, model, input):
+                raise RuntimeError("API error")
+
+        class FakeEmbeddingData:
+            embedding: ClassVar[list] = [1.0, 2.0, 3.0]
+
+        class FakeResponse:
+            data: ClassVar[list] = [FakeEmbeddingData()]
+
+        class FakeEmbeddings:
+            def create(self, model, input):
+                return FakeResponse()
+
+        class FakeWorkingClient:
+            embeddings = FakeEmbeddings()
+
+        embedder = OpenAIEmbedder(FakeFailingClient(), model="text-embedding-3-small")
+        with caplog.at_level(logging.DEBUG, logger="dendrophis.memory.embedder"):
+            assert embedder.embed("a") is None
+            assert embedder.embed("b") is None
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "degrades to keyword-only" in warnings[0].getMessage()
+
+        # A success clears the flag, so the next outage warns again.
+        embedder._client = FakeWorkingClient()
+        with caplog.at_level(logging.DEBUG, logger="dendrophis.memory.embedder"):
+            assert embedder.embed("c") is not None
+            assert embedder._failure_warned is False
+            embedder._client = FakeFailingClient()
+            assert embedder.embed("d") is None
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 2

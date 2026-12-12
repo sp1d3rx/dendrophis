@@ -109,25 +109,6 @@ def test_tag_failure_logs_and_still_saves(store: MemoryStore, caplog: pytest.Log
     assert any("Failed to link tag" in message for message in messages)
 
 
-def test_score_failure_logs_and_still_saves(
-    store: MemoryStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def boom(memory_id: str, amount: float = 1.0) -> None:
-        raise sqlite3.OperationalError("simulated score update failure")
-
-    monkeypatch.setattr(MemoryStore, "increment_score", boom)
-
-    with caplog.at_level(logging.WARNING, logger="dendrophis.memory.memory"):
-        entry = store.save_memory("remember score failure", tags=["x"])
-
-    assert entry is not None
-    fetched = store.get_memory(entry.id)
-    assert fetched is not None
-    assert fetched.content == "remember score failure"
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("Failed to increment score" in message for message in messages)
-
-
 # --- B: remaining silent swallowing -------------------------------------------
 #
 # Same class of bug as F11-F13: a failure path drops the exception with no
