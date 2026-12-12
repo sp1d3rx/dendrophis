@@ -31,8 +31,12 @@ from dendrophis.ui.widgets.panels.base import TextPanel
 class MyPanel(TextPanel):
     """Shows context token count."""
 
-    def __init__(self, event_bus: EventBus) -> None:
+    # Every existing panel takes (session, event_bus); the sidebar and
+    # the settings screens construct panels this way. Match the signature
+    # even if you only need the event bus.
+    def __init__(self, session: Session, event_bus: EventBus) -> None:
         super().__init__()
+        self._session = session
         self._event_bus = event_bus
         self._token_count: int = 0
 
@@ -52,6 +56,11 @@ class MyPanel(TextPanel):
         return f"Tokens: {self._token_count}"
 ```
 
+Note: `update_value()` swallows exceptions from `render_value()` and shows
+"—" instead. Never let `render_value()` raise in production paths; guard
+missing collaborators (`getattr(session, "manager", None)`) as the
+existing panels do.
+
 The panel is auto-discovered by `PanelRegistry.discover()` on import.
 Its `panel_id` is derived from the class name: `MyPanel` → `my`.
 
@@ -65,7 +74,7 @@ Its `panel_id` is derived from the class name: `MyPanel` → `my`.
 
 ### TextPanel Lifecycle
 
-1. `__init__(self, event_bus)` — store refs, init local cache
+1. `__init__(self, session, event_bus)` — store refs, init local cache
 2. `on_mount()` — call `self._event_bus.bind(self)`, then `super().on_mount()`
 3. `@listen` handlers — update cache, call `self.update_value()`
 4. `render_value()` — return display string (called by `update_value()`)
@@ -194,13 +203,14 @@ All events live in `dendrophis/events/types.py`. Subscribe with `@listen`.
 | `TemperatureChangedEvent` | `temperature` | Temperature adjusted |
 | `ReasoningEffortChangedEvent` | `effort` | Reasoning effort changed |
 
-### Stats & Primer Events
+### Stats, Primer & Config-Async Events
 
 | Event | Key Fields | When |
 |-------|-----------|------|
 | `StatsUpdatedEvent` | `total_cost`, `total_tokens` | Cost/token stats updated |
 | `PrimerLoadedEvent` | `project_name`, `file_count` | Project primer loaded |
 | `UnderstandingStatsUpdatedEvent` | `files_analyzed` | Project understanding updated |
+| `McpSyncCompletedEvent` | `success`, `error`, `connected_servers`, `tool_count` | Background MCP sync finished (fires AFTER `ConfigReloadedEvent`; use this to refresh against post-sync state) |
 
 ### Memory Events
 
@@ -293,3 +303,48 @@ class SpeedPanel(TextPanel):
             return f"[cyan]{self._speed:.1f} tok/s[/]"
         return "[dim]idle[/]"
 ```
+
+## 8. Interactivity: Clicks on Panel Content
+
+A `Static`/`TextPanel` receives `textual.events.Click` in `on_click`. For
+multi-line panels, resolve the clicked line via `event.get_content_offset(self)`
+— it returns the offset with origin at the content-area top-left, or `None`
+when the click landed in border/padding. `Click` has NO `virtual_y` attribute.
+
+```python
+from textual.events import Click
+from textual.message import Message
+
+class MyPanel(TextPanel):
+    class ThingClicked(Message):
+        def __init__(self, thing_name: str) -> None:
+            super().__init__()
+            self.thing_name = thing_name
+
+    def on_click(self, event: Click) -> None:
+        content_offset = event.get_content_offset(self)
+        if content_offset is None:
+            return  # click was in border/padding
+        if 0 <= content_offset.y < len(self._line_things):
+            thing_name = self._line_things[content_offset.y]
+            if thing_name:
+                self.post_message(self.ThingClicked(thing_name=thing_name))
+```
+
+Rules:
+- Keep a parallel `list[str | None]` mapping render lines to targets, built
+  in the same order as `render_value()` emits lines; `None` marks
+  non-clickable lines (headers/summaries).
+- The panel is `height: auto`, so no scroll offset is involved.
+- **Do not perform user-visible actions inside the panel.** Route intent
+  through a nested `Message` handled by `MainScreen` (Textual dispatches
+  `on_<widget_id>_<message_name>`). Panel-initiated `session.send_message()`
+  produces NO visible chat feedback — ChatView renders nothing from
+  `MessageSentEvent`. The screen layer owns feedback (see
+  `MainScreenCommands.on_skills_panel_skill_clicked` and
+  `on_model_panel_switched`).
+- `[@click=...]` markup + `action_*` methods work for single-target widgets
+  (e.g. one Label per button), not for resolving which line of one rendered
+  string was clicked.
+
+Reference implementation: `dendrophis/ui/widgets/panels/skills_panel.py`.
