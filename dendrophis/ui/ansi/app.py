@@ -1304,10 +1304,14 @@ class AnsiApp:
                 if event.tool_name == "bash" and isinstance(loaded, dict) and loaded.get("command"):
                     preview_body = str(loaded["command"])
                     lexer_name = "bash"
+                elif event.tool_name == "execute_code" and isinstance(loaded, dict) and loaded.get("code"):
+                    # Show the formatted Python source, not the raw argument JSON.
+                    preview_body = str(loaded["code"])
+                    lexer_name = "python"
                 else:
                     preview_body = json.dumps(loaded, indent=2)
 
-            render_syntax_block(preview_body[:4000], lexer_name, self._out)
+            render_syntax_block(preview_body[:4000], lexer_name, self._out, line_numbers=True)
             approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
             self._render_in_flight_tools_transient()
             self._event_bus.publish(ToolConfirmationResponseEvent(request_id=event.request_id, approved=approved))
