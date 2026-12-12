@@ -205,7 +205,8 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                             result_data = json.loads(result_content)
                             showing_lines = result_data.get("showing_lines")
                             total_lines = result_data.get("total_lines")
-                        except Exception:
+                        except (json.JSONDecodeError, AttributeError, TypeError):
+                            # Result payload is not the expected JSON shape; skip the suffix.
                             pass
 
                     if showing_lines and total_lines is not None:
@@ -241,7 +242,8 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
                                     suffix_text = f" [green]{changes_parts[0]}[/green]/[red]{changes_parts[1]}[/red]"
                                 else:
                                     suffix_text = f" [green]{changes_summary}[/green]"
-                        except Exception:
+                        except (json.JSONDecodeError, AttributeError, TypeError):
+                            # Changes payload is not the expected JSON shape; skip the suffix.
                             pass
                 elif tool_name in ("get_function", "replace_function"):
                     function_name = arguments_data.get("function_name", "")
@@ -294,6 +296,7 @@ def _format_tool_args(tool_name: str, arguments: str, result_content: str = "") 
 
         if fallback_items:
             return " " + ", ".join(fallback_items)
-    except Exception:
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        # Malformed or unexpected argument payload; render no suffix.
         pass
     return ""

@@ -59,7 +59,8 @@ class ToolResultMessage(Vertical):
                     returncode = self._parsed_bash.get("returncode", 0)
                     if returncode != 0:
                         self._is_error = True
-            except Exception:
+            except json.JSONDecodeError:
+                # Bash output is not JSON; treat it as plain text.
                 pass
 
         # Compute self._full_output_content
@@ -79,7 +80,8 @@ class ToolResultMessage(Vertical):
                     self._full_output_content = parsed_result["diff"]
                 else:
                     self._full_output_content = self._content
-            except Exception:
+            except json.JSONDecodeError:
+                # Not JSON; show the raw content as-is.
                 self._full_output_content = self._content
         else:
             self._full_output_content = self._content or ""

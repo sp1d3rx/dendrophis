@@ -235,9 +235,9 @@ class ChatView(VerticalScroll):
 
     def add_user_message(self, text: str) -> None:
         self._evict_if_needed()
-        msg = UserMessage(text)
-        self.mount(msg)
-        self._message_widgets.append(msg)
+        message_widget = UserMessage(text)
+        self.mount(message_widget)
+        self._message_widgets.append(message_widget)
         self._follow_scroll_end(force=True)
 
     def start_assistant_message(self, model_id: str = "", loading: bool = True) -> None:
@@ -271,9 +271,9 @@ class ChatView(VerticalScroll):
 
     def add_system_message(self, text: str) -> None:
         self._evict_if_needed()
-        msg = SystemMessage(text)
-        self.mount(msg)
-        self._message_widgets.append(msg)
+        message_widget = SystemMessage(text)
+        self.mount(message_widget)
+        self._message_widgets.append(message_widget)
         self._follow_scroll_end(force=True)
 
     def add_hint(self, text: str, icon: str = "💡") -> None:
@@ -301,9 +301,9 @@ class ChatView(VerticalScroll):
             return
         # Fallback: no active bubble — mount as a standalone sibling
         self._evict_if_needed()
-        msg = ToolResultMessage(tool_name, content, description, arguments, consecutive_failures)
-        self.mount(msg)
-        self._message_widgets.append(msg)
+        message_widget = ToolResultMessage(tool_name, content, description, arguments, consecutive_failures)
+        self.mount(message_widget)
+        self._message_widgets.append(message_widget)
         self._follow_scroll_end()
 
     def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
@@ -351,9 +351,9 @@ class ChatView(VerticalScroll):
         label = f"Calling tool: {tool_name}{display_args}"
         if description:
             label += f" ({description})"
-        msg = SystemMessage(label)
-        self.mount(msg)
-        self._message_widgets.append(msg)
+        message_widget = SystemMessage(label)
+        self.mount(message_widget)
+        self._message_widgets.append(message_widget)
         self._follow_scroll_end()
 
     def show_retry_status(self, message: str, delay: float) -> None:
@@ -375,9 +375,9 @@ class ChatView(VerticalScroll):
             self._active_bubble.finalize()
             self._active_bubble = None
         self._evict_if_needed()
-        msg = ErrorMessage(message)
-        self.mount(msg)
-        self._message_widgets.append(msg)
+        message_widget = ErrorMessage(message)
+        self.mount(message_widget)
+        self._message_widgets.append(message_widget)
         self._follow_scroll_end(force=True)
 
     def clear(self) -> None:
