@@ -202,3 +202,35 @@ async def test_follow_continues_through_tool_call_widgets():
         assert chat.scroll_offset.y >= offset_after_status, "result broke follow"
         assert chat._at_bottom(), "lost follow after tool result"
         assert chat._follow_prompt is None
+
+
+@pytest.mark.asyncio
+async def test_follow_continues_through_async_markdown_render():
+    """Markdown renders via an async worker; follow must survive the late growth."""
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(20):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+
+        chat.start_assistant_message(model_id="test", loading=False)
+        bubble = chat._active_bubble
+        assert bubble is not None
+        await pilot.pause()
+        offset_before = chat.scroll_offset.y
+
+        # Stream a long response: text accumulates, markdown renders async
+        chat.append_text_delta("Here is a detailed answer. " * 30)
+        await pilot.pause(0.15)  # 0.05s render throttle fires, worker runs
+        await pilot.pause()
+        await pilot.pause()
+
+        assert chat.scroll_offset.y >= offset_before, "markdown render broke follow"
+        assert chat._at_bottom(), (
+            f"lost follow after async markdown: offset={chat.scroll_offset.y}, "
+            f"virtual={chat.virtual_size.height}, viewport={chat.size.height}"
+        )
+        assert chat._follow_prompt is None

@@ -151,7 +151,17 @@ class AssistantMessage(Vertical):
         """Render accumulated text for the current segment to markdown."""
         current_text = _clean_latex_shorthand("".join(self._clean_parts))
         if current_text:
-            self.run_worker(self._markdown.update(current_text), group="md_render", exclusive=True)
+            self.run_worker(self._render_and_announce(current_text), group="md_render", exclusive=True)
+
+    async def _render_and_announce(self, rendered_text: str) -> None:
+        """Update the markdown segment, then notify the chat to re-check follow.
+
+        Markdown rendering is asynchronous: the bubble grows only when the
+        worker finishes, which can be after any synchronous follow check.
+        Announcing completion lets ChatView follow the new height.
+        """
+        await self._markdown.update(rendered_text)
+        self.post_message(self.ContentRevealed())
 
     def _schedule_render(self) -> None:
         """Schedule a markdown render, throttled to every 50 ms."""
@@ -414,7 +424,7 @@ class AssistantMessage(Vertical):
         current_text = "".join(self._clean_parts).strip()
         if current_text:
             self.run_worker(
-                self._markdown.update(_clean_latex_shorthand(current_text)),
+                self._render_and_announce(_clean_latex_shorthand(current_text)),
                 group="md_render",
                 exclusive=True,
             )
@@ -564,6 +574,8 @@ class AssistantMessage(Vertical):
                                     continue
                             with suppress(Exception):
                                 await parent_widget.mount(CopyCodeButton(child_widget.code), before=child_widget)
+            # Final render can grow the bubble after any follow check ran.
+            self.post_message(self.ContentRevealed())
 
         self.run_worker(_update_and_inject(), group="md_finalize", exclusive=True)
 
