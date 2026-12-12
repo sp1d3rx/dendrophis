@@ -8,6 +8,8 @@ it (or sending a new message) jumps back to the latest output.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble
 from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
@@ -185,7 +187,7 @@ def test_snap_to_latest_without_banner():
     """snap_to_latest is safe when no banner is showing."""
     chat = _FakeChat(at_bottom=True)
     chat.snap_to_latest()
-    assert chat.scroll_calls == [False]
+    assert chat.scroll_calls == []
 
 
 def test_banner_never_doubled_when_reference_pending_mount():
@@ -252,3 +254,53 @@ def test_thought_bubble_collapse_posts_completed_message():
     bubble._last_posted = None
     bubble.collapse()
     assert bubble._last_posted is None
+
+
+def _key_event(key_name: str) -> SimpleNamespace:
+    return SimpleNamespace(key=key_name)
+
+
+def test_manual_scroll_to_bottom_rearms_sticky():
+    """Wheel-down / page-down / down-arrow at the bottom re-arms sticky."""
+    chat = _FakeChat(at_bottom=False)
+    chat._user_scrolled_away = True
+    chat._do_scroll()  # banner mounts while scrolled away
+    assert chat.mounted_prompt is not None
+
+    # Not at bottom yet: scroll-down alone must not re-arm.
+    chat.on_mouse_scroll_down(None)  # type: ignore[arg-type]
+    assert chat._user_scrolled_away is True
+
+    # User scrolls to the bottom: sticky turns back on, banner disappears.
+    chat._at_bottom_flag = True
+    chat.on_mouse_scroll_down(None)  # type: ignore[arg-type]
+    assert chat._user_scrolled_away is False
+    assert chat._follow_prompt is None
+
+    # Same for keys.
+    chat._user_scrolled_away = True
+    chat.on_key(_key_event("pagedown"))
+    assert chat._user_scrolled_away is False
+    chat._user_scrolled_away = True
+    chat.on_key(_key_event("end"))
+    assert chat._user_scrolled_away is False
+    chat._user_scrolled_away = True
+    chat.on_key(_key_event("down"))
+    assert chat._user_scrolled_away is False
+
+
+def test_scroll_away_keys_and_wheel_still_mark_intent():
+    chat = _FakeChat(at_bottom=True)
+    chat.on_mouse_scroll_up(None)  # type: ignore[arg-type]
+    assert chat._user_scrolled_away is True
+    for key_name in ("pageup", "home", "up"):
+        chat._user_scrolled_away = False
+        chat.on_key(_key_event(key_name))
+        assert chat._user_scrolled_away is True, key_name
+
+
+def test_scroll_down_key_mid_view_does_not_rearm():
+    chat = _FakeChat(at_bottom=False)
+    chat._user_scrolled_away = True
+    chat.on_key(_key_event("down"))  # one line down, still far from bottom
+    assert chat._user_scrolled_away is True

@@ -164,11 +164,29 @@ class ChatView(VerticalScroll):
         """Wheel scroll up is explicit user intent: stop following."""
         self._user_scrolled_away = True
 
+    def on_mouse_scroll_down(self, event) -> None:
+        """Wheel scroll down: resume sticky once the view reaches the bottom.
+
+        The 3-line _at_bottom slack covers wheel ticks that land just short
+        of the true end.
+        """
+        self._rearm_follow_at_bottom()
+
     def on_key(self, event) -> None:
-        """Keyboard scroll keys are explicit user intent."""
+        """Keyboard scroll keys: up/pageup/home are intent away; pagedown/end
+        re-arm sticky when the view is (or moves to) the bottom.
+
+        Up/down arrows are deliberately absent: arrow-key focus navigation
+        inside the focused InputBar must never toggle scroll-follow state.
+        """
         if event.key in ("pageup", "home", "up"):
             self._user_scrolled_away = True
-        elif event.key in ("pagedown", "end", "down") and self._at_bottom():
+        elif event.key in ("pagedown", "end", "down"):
+            self._rearm_follow_at_bottom()
+
+    def _rearm_follow_at_bottom(self) -> None:
+        """Explicit scroll-down: if we've reached the bottom, resume sticky."""
+        if self._at_bottom():
             self._user_scrolled_away = False
             self._hide_follow_prompt()
 
@@ -238,7 +256,8 @@ class ChatView(VerticalScroll):
         self._user_scrolled_away = False
         if self._follow_prompt is not None:
             self._hide_follow_prompt()
-        self.scroll_end(animate=False)
+        if not self._at_bottom():
+            self.scroll_end(animate=False)
 
     def _hide_follow_prompt(self) -> None:
         if self._follow_prompt is not None:
