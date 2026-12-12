@@ -149,9 +149,17 @@ class ChatView(VerticalScroll):
         return FollowPrompt()
 
     def on_follow_prompt_jump_to_latest(self, event: FollowPrompt.JumpToLatest) -> None:
-        """Banner clicked: re-enable auto-follow and jump to the bottom."""
+        """Banner clicked: snap back to the bottom and resume auto-follow."""
         event.stop()
-        self._hide_follow_prompt()
+        self.snap_to_latest()
+
+    def snap_to_latest(self) -> None:
+        """Hide the follow banner and jump to the bottom, resuming auto-follow.
+
+        Called when the banner is clicked or the user focuses the input line.
+        """
+        if self._follow_prompt is not None:
+            self._hide_follow_prompt()
         self.scroll_end(animate=False)
 
     def _hide_follow_prompt(self) -> None:

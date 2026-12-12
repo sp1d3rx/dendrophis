@@ -33,15 +33,15 @@ class UserMessage(Static):
 
 
 class FollowPrompt(Static):
-    """End-of-scrollback banner: click to jump back to the latest output.
+    """Jump-to-latest banner: click to snap back to the newest output.
 
-    Shown by ChatView when streaming grows content while the user is reading
-    scrollback, so new output is never silently hidden below the viewport.
-    Mounted as the last chat child, it sits just below the newest content.
+    Docked to the bottom of the ChatView viewport so it stays visible while
+    the user reads scrollback and new content grows below it.
     """
 
     DEFAULT_CSS = """
     FollowPrompt {
+        dock: bottom;
         height: 1;
         width: 100%;
         background: $accent;

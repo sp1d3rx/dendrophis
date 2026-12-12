@@ -142,3 +142,22 @@ def test_jump_to_latest_handler():
     assert chat.scroll_calls == [False]
     assert chat._follow_prompt is None
     assert stopped
+
+
+def test_snap_to_latest_hides_banner_and_scrolls():
+    """snap_to_latest (banner click / input focus) hides the banner and follows."""
+    chat = _FakeChat(at_bottom=False)
+    chat.append_text_delta("hello")
+    chat._do_scroll()
+    assert chat.mounted_prompt is not None
+
+    chat.snap_to_latest()
+    assert chat._follow_prompt is None
+    assert chat.scroll_calls == [False]
+
+
+def test_snap_to_latest_without_banner():
+    """snap_to_latest is safe when no banner is showing."""
+    chat = _FakeChat(at_bottom=True)
+    chat.snap_to_latest()
+    assert chat.scroll_calls == [False]

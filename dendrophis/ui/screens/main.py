@@ -167,6 +167,10 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
             if self._session.config.caching.pr_enabled:
                 self._show_help()
 
+    def on_input_bar_focused(self, event: InputBar.Focused) -> None:
+        """User moved focus into the input line: snap the chat to the bottom."""
+        self.query_one(ChatView).snap_to_latest()
+
     def on_input_bar_submitted(self, event: InputBar.Submitted) -> None:
         if self._streaming:
             if len(self._input_queue) == self._input_queue.maxlen:
