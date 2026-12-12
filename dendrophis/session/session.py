@@ -95,6 +95,9 @@ class Session:
         # Background MCP config sync started by reload_config(); observed by
         # _on_mcp_sync_done and drained in aclose().
         self._mcp_sync_task: asyncio.Task | None = None
+        # Serializes manual (/compact) and automatic (turn-loop) compaction so
+        # two summarization passes never interleave over the same messages.
+        self._compaction_lock = asyncio.Lock()
         self.stats = stats or SessionStats()
         self._memory_store = memory_store
         self._skill_manager = skill_manager
@@ -423,7 +426,12 @@ class Session:
     # =========================================================================
 
     async def compact(self) -> dict[str, Any]:
-        """Compact the context by summarizing older messages."""
+        """Compact the context by summarizing older messages.
+
+        Concurrency is serialized inside ChatOrchestrator.compact (shared
+        compaction_lock) so a manual /compact and a turn-loop auto compaction
+        never summarize the same messages concurrently.
+        """
         if self._chat:
             return await self._chat.compact()
         return await compact(self.context, self.llm, enable_caching=self.config.caching.enabled)

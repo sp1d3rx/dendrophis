@@ -84,6 +84,9 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._silence_watchdog: Any = None
         self._input_queue: deque[InputBar.Submitted] = deque(maxlen=10)
         self._debug_widget = DebugLogWidget()
+        # True while a manual /compact worker is in flight (guard against
+        # starting a second concurrent compaction from the UI).
+        self._is_compacting = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)

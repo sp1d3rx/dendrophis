@@ -300,6 +300,9 @@ class ChatOrchestrator:
     session_id: str = ""
     stream_lock: threading.Lock = field(default_factory=threading.Lock)
     cancel_flag: threading.Event = field(default_factory=threading.Event)
+    # Serializes turn-loop auto compaction against manual /compact so two
+    # summarization passes never interleave over the same messages.
+    compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _streaming: bool = False
 
     def _log(self, message: str) -> None:
@@ -367,8 +370,13 @@ class ChatOrchestrator:
                 )
 
     async def compact(self) -> dict[str, Any]:
-        """Compact the context by summarizing older messages."""
-        return await self.compactor(self.context, self.llm, enable_caching=self.config.caching.enabled)
+        """Compact the context by summarizing older messages.
+
+        Serialized by compaction_lock: a manual /compact and a turn-loop auto
+        compaction must never summarize the same messages concurrently.
+        """
+        async with self.compaction_lock:
+            return await self.compactor(self.context, self.llm, enable_caching=self.config.caching.enabled)
 
     async def send_message(self, text: str) -> None:
         """Send a user message and orchestrate response streaming and tool execution."""

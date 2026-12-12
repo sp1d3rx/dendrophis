@@ -288,8 +288,15 @@ class MainScreenCommands:
 
         User feedback is rendered by the CompactionStarted/Completed/Failed
         event handlers in MainScreenEventHandler, so this only kicks off the
-        compaction worker.
+        compaction worker. The worker runs in its own 'compaction' group:
+        Textual's worker manager is app-wide, so an exclusive worker in the
+        default group would be silently cancelled by the next send_message
+        (leaving the compact status widget orphaned and the compaction lost).
         """
+        if self._is_compacting:
+            self.query_one(ChatView).add_system_message("Compaction already in progress — wait for it to finish.")
+            return
+        self._is_compacting = True
         before_token_count = self._session.context.token_count
         before_message_count = len(self._session.context.messages)
         self._debug_widget.write(
@@ -305,8 +312,10 @@ class MainScreenCommands:
                 )
             except Exception as compaction_error:
                 self._debug_widget.write(f"[NOTIFY ERROR] Context compaction failed: {compaction_error}")
+            finally:
+                self._is_compacting = False
 
-        self.run_worker(do_compact(), exclusive=True, exit_on_error=False)
+        self.run_worker(do_compact(), group="compaction", exclusive=True, exit_on_error=False)
 
     def on_skills_panel_skill_clicked(self, event: SkillsPanel.SkillClicked) -> None:
         """Activate a skill clicked in the SkillsPanel with full chat feedback."""
