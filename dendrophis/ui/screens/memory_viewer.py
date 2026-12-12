@@ -10,6 +10,7 @@ from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static, TextArea
 
 from dendrophis.memory.events import stats_updated_event
@@ -113,10 +114,17 @@ class MemoryViewerScreen(ModalScreen[None]):
     }
     """
 
+    # Search only kicks in once the query has real substance; shorter input
+    # would fire an embedder round-trip per keystroke for noise results.
+    MIN_SEARCH_CHARS = 4
+
+    SEARCH_DEBOUNCE_SECONDS = 0.15
+
     def __init__(self, session: Session) -> None:
         super().__init__()
         self._session = session
         self._selected_memory_id: str | None = None
+        self._search_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="memory-picker-container"):
@@ -325,9 +333,30 @@ class MemoryViewerScreen(ModalScreen[None]):
             widget.remove_class("selected")
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Filter the memory list as the user types."""
+        """Filter the memory list as the user types, debounced.
+
+        Each keystroke resets a short timer instead of querying immediately:
+        every search embeds the query via an HTTP round-trip to the embedder,
+        so firing per keystroke would waste requests on partial words whose
+        results are discarded anyway.
+        """
+        if event.input.id != "memory-search":
+            return
+        if self._search_timer is not None:
+            self._search_timer.stop()
+        query_text = event.value.strip()
+        if len(query_text) < self.MIN_SEARCH_CHARS:
+            # Below the threshold: show the recent list immediately, no embed.
+            self._update_list("")
+            return
+        self._search_timer = self.set_timer(self.SEARCH_DEBOUNCE_SECONDS, lambda: self._update_list(query_text))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Enter searches immediately, cancelling any pending debounce."""
         if event.input.id == "memory-search":
-            self._update_list(event.value)
+            if self._search_timer is not None:
+                self._search_timer.stop()
+            self._update_list(event.value.strip())
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle card selection, edit, and delete actions."""
