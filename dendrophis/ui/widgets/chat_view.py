@@ -109,6 +109,12 @@ class ChatView(VerticalScroll):
         # Set when the user scrolls away from the bottom; cleared only when
         # they return to the bottom (banner click, input focus, or scroll).
         self._user_scrolled_away = False
+        # Sticky-mode latch: while True the user is pinned to the bottom and
+        # a transient geometry dip (a widget collapsing, layout mid-refresh)
+        # must NOT pop the follow banner. Only explicit user scroll-up (or a
+        # forced jump) clears it. The banner is therefore reserved for real
+        # scroll-away, never for in-flight layout churn.
+        self._is_following = True
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -142,6 +148,7 @@ class ChatView(VerticalScroll):
         sticky mode survives the thought finishing.
         """
         if self._active_bubble is not None and not self._user_scrolled_away:
+            self._is_following = True
             self._hide_follow_prompt()
             self._schedule_follow_check()
 
@@ -156,6 +163,7 @@ class ChatView(VerticalScroll):
         the bottom — revealing content must never yank them back.
         """
         if self._active_bubble is not None and not self._user_scrolled_away:
+            self._is_following = True
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
         self._schedule_follow_check()
@@ -163,6 +171,7 @@ class ChatView(VerticalScroll):
     def on_mouse_scroll_up(self, event) -> None:
         """Wheel scroll up is explicit user intent: stop following."""
         self._user_scrolled_away = True
+        self._is_following = False
 
     def on_mouse_scroll_down(self, event) -> None:
         """Wheel scroll down: resume sticky once the view reaches the bottom.
@@ -181,6 +190,7 @@ class ChatView(VerticalScroll):
         """
         if event.key in ("pageup", "home", "up"):
             self._user_scrolled_away = True
+            self._is_following = False
         elif event.key in ("pagedown", "end", "down"):
             self._rearm_follow_at_bottom()
 
@@ -188,6 +198,7 @@ class ChatView(VerticalScroll):
         """Explicit scroll-down: if we've reached the bottom, resume sticky."""
         if self._at_bottom():
             self._user_scrolled_away = False
+            self._is_following = True
             self._hide_follow_prompt()
 
     def _schedule_follow_check(self) -> None:
@@ -219,13 +230,23 @@ class ChatView(VerticalScroll):
         """
         if force:
             self._user_scrolled_away = False
+            self._is_following = True
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
             return
         if self._at_bottom():
             self._user_scrolled_away = False
+            self._is_following = True
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
+            return
+        if self._is_following:
+            # Sticky latch still set: the viewport is not at the bottom only
+            # because of transient layout churn (a widget collapsing, a
+            # refresh mid-flight). Stay pinned and re-check after layout
+            # instead of flashing the banner for a geometry artifact.
+            self.scroll_end(animate=False)
+            self._schedule_follow_check()
             return
         # While the user reads scrollback, keep a "jump to latest" banner
         # visible instead of silently growing content below the viewport.
@@ -254,6 +275,7 @@ class ChatView(VerticalScroll):
         Called when the banner is clicked or the user focuses the input line.
         """
         self._user_scrolled_away = False
+        self._is_following = True
         if self._follow_prompt is not None:
             self._hide_follow_prompt()
         if not self._at_bottom():

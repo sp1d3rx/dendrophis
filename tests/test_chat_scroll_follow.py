@@ -60,11 +60,15 @@ class _FakeChat(ChatView):
     logic run under test.
     """
 
-    def __init__(self, at_bottom: bool = False) -> None:
+    def __init__(self, at_bottom: bool = False, user_scrolled_away: bool = False) -> None:
         super().__init__()
         self._at_bottom_flag = at_bottom
         self.scroll_calls: list[bool] = []
         self.mounted_prompt: FollowPrompt | None = None
+        self.follow_checks_scheduled = 0
+        if user_scrolled_away:
+            # Mirror the real intent path so the sticky latch clears too.
+            self.on_mouse_scroll_up(None)  # type: ignore[arg-type]
 
     def _make_follow_prompt(self) -> FollowPrompt:
         return _FakePrompt()
@@ -80,6 +84,9 @@ class _FakeChat(ChatView):
     def _at_bottom(self) -> bool:
         return self._at_bottom_flag
 
+    def _schedule_follow_check(self) -> None:
+        self.follow_checks_scheduled += 1
+
 
 def test_at_bottom_slack_logic():
     """Follow gating: offset + viewport >= virtual_height - slack."""
@@ -93,7 +100,7 @@ def test_at_bottom_slack_logic():
 
 
 def test_streaming_scroll_skipped_when_scrolled_up():
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.append_text_delta("hello")  # arms the throttled timer
     assert chat.scroll_calls == []  # _do_scroll has not fired yet
 
@@ -102,7 +109,7 @@ def test_streaming_scroll_skipped_when_scrolled_up():
 
 
 def test_banner_mounted_when_content_grows_while_scrolled_up():
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.append_text_delta("hello")
     chat._do_scroll()
     assert isinstance(chat.mounted_prompt, _FakePrompt)  # banner at end of scrollback
@@ -115,7 +122,7 @@ def test_banner_mounted_when_content_grows_while_scrolled_up():
 
 
 def test_banner_hidden_when_following_at_bottom():
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.append_text_delta("hello")
     chat._do_scroll()
     assert chat.mounted_prompt is not None
@@ -136,20 +143,20 @@ def test_streaming_scroll_follows_when_at_bottom():
 
 def test_user_message_forces_scroll_back():
     """Sending a new message jumps to the bottom even while scrolled up."""
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.add_user_message("new question")
     assert chat.scroll_calls == [False]  # not gated: forced past scrollback
 
 
 def test_tool_result_follows_gate():
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.add_tool_result(tool_name="read", content="file body")
     assert chat.scroll_calls == []  # gated: no scroll while scrolled up
 
 
 def test_jump_to_latest_handler():
     """Banner click hides the banner and scrolls to the bottom."""
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.append_text_delta("hello")
     chat._do_scroll()
     assert chat.mounted_prompt is not None
@@ -173,7 +180,7 @@ def test_jump_to_latest_handler():
 
 def test_snap_to_latest_hides_banner_and_scrolls():
     """snap_to_latest (banner click / input focus) hides the banner and follows."""
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.append_text_delta("hello")
     chat._do_scroll()
     assert chat.mounted_prompt is not None
@@ -198,7 +205,7 @@ def test_banner_never_doubled_when_reference_pending_mount():
     FollowPrompt and crash the app on the duplicate 'follow-prompt' ID. The
     reuse guard is now reference identity, not is_mounted.
     """
-    chat = _FakeChat(at_bottom=False)
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     # Two follow checks in one batch, before either mount has registered.
     chat._follow_scroll_end()
     chat._follow_scroll_end()
@@ -214,14 +221,12 @@ def test_thought_completed_re_follows_during_stream():
     banner and schedules a post-layout re-follow instead.
     """
     chat = _FakeChat(at_bottom=False)
-    check_scheduled: list[bool] = []
-    chat.call_after_refresh = lambda callback: check_scheduled.append(True)  # type: ignore[method-assign]
     chat._active_bubble = object()  # stands in for a streaming AssistantMessage
 
     chat.on_assistant_message_thought_completed(AssistantMessage.ThoughtCompleted())
 
     assert chat._follow_prompt is None
-    assert check_scheduled == [True]
+    assert chat.follow_checks_scheduled == 1  # post-layout re-follow scheduled
 
 
 def test_thought_completed_respects_user_scroll_away():
@@ -231,8 +236,7 @@ def test_thought_completed_respects_user_scroll_away():
         def append_delta(self, delta: str) -> None:
             pass
 
-    chat = _FakeChat(at_bottom=False)
-    chat._user_scrolled_away = True
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat._active_bubble = _StubBubble()
     chat._do_scroll()  # not at bottom -> banner mounts
     assert chat.mounted_prompt is not None
@@ -262,8 +266,7 @@ def _key_event(key_name: str) -> SimpleNamespace:
 
 def test_manual_scroll_to_bottom_rearms_sticky():
     """Wheel-down / page-down / down-arrow at the bottom re-arms sticky."""
-    chat = _FakeChat(at_bottom=False)
-    chat._user_scrolled_away = True
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat._do_scroll()  # banner mounts while scrolled away
     assert chat.mounted_prompt is not None
 
@@ -279,12 +282,15 @@ def test_manual_scroll_to_bottom_rearms_sticky():
 
     # Same for keys.
     chat._user_scrolled_away = True
+    chat._is_following = False
     chat.on_key(_key_event("pagedown"))
     assert chat._user_scrolled_away is False
     chat._user_scrolled_away = True
+    chat._is_following = False
     chat.on_key(_key_event("end"))
     assert chat._user_scrolled_away is False
     chat._user_scrolled_away = True
+    chat._is_following = False
     chat.on_key(_key_event("down"))
     assert chat._user_scrolled_away is False
 
@@ -293,14 +299,58 @@ def test_scroll_away_keys_and_wheel_still_mark_intent():
     chat = _FakeChat(at_bottom=True)
     chat.on_mouse_scroll_up(None)  # type: ignore[arg-type]
     assert chat._user_scrolled_away is True
+    assert chat._is_following is False
     for key_name in ("pageup", "home", "up"):
         chat._user_scrolled_away = False
+        chat._is_following = True
         chat.on_key(_key_event(key_name))
         assert chat._user_scrolled_away is True, key_name
+        assert chat._is_following is False, key_name
 
 
 def test_scroll_down_key_mid_view_does_not_rearm():
-    chat = _FakeChat(at_bottom=False)
-    chat._user_scrolled_away = True
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat.on_key(_key_event("down"))  # one line down, still far from bottom
     assert chat._user_scrolled_away is True
+
+
+def test_sticky_latch_suppresses_banner_during_layout_dip():
+    """Transient geometry dips must not pop the follow banner.
+
+    While sticky (the user never scrolled away), a check that lands between
+    a widget shrinking and the next layout pass reads 'not at bottom'. The
+    latch keeps the view pinned and schedules a re-check instead of mounting
+    the banner for a layout artifact.
+    """
+    chat = _FakeChat(at_bottom=False)  # sticky by default, geometry dipped
+    assert chat._is_following is True
+
+    chat._do_scroll()
+
+    assert chat.mounted_prompt is None  # banner suppressed
+    assert chat.scroll_calls == [False]  # stayed pinned
+    assert chat.follow_checks_scheduled == 1  # re-check after layout
+
+
+def test_sticky_latch_cleared_only_by_explicit_intent():
+    chat = _FakeChat(at_bottom=True)
+    chat.on_mouse_scroll_up(None)  # type: ignore[arg-type]
+    assert chat._is_following is False
+
+    # Forced jump (new message / turn end) re-latches.
+    chat.add_user_message("next")
+    assert chat._is_following is True
+
+    # Scrolled away again, then re-armed at the bottom.
+    chat.on_mouse_scroll_up(None)  # type: ignore[arg-type]
+    assert chat._is_following is False
+    chat._at_bottom_flag = True
+    chat.on_mouse_scroll_down(None)  # type: ignore[arg-type]
+    assert chat._is_following is True
+
+
+def test_latched_sticky_banner_test_follows_real_user_path():
+    """Sanity: the latch does not break the genuine scroll-away banner."""
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat._do_scroll()
+    assert isinstance(chat.mounted_prompt, _FakePrompt)

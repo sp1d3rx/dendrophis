@@ -46,7 +46,13 @@ async def test_banner_click_snaps_to_bottom():
             chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
         await pilot.pause()
 
-        # User scrolls up to read scrollback
+        # User scrolls up to read scrollback (wheel = explicit intent;
+        # programmatic scroll_to is not, layout settling nudges scroll_y).
+        # Called directly: post_message is async and would not have landed
+        # before the follow check below.
+        chat.on_mouse_scroll_up(
+            MouseScrollUp(widget=chat, x=20, y=6, delta_x=0, delta_y=-1, button=0, shift=False, meta=False, ctrl=False)
+        )
         chat.scroll_to(y=0, animate=False)
         await pilot.pause()
         assert chat.scroll_offset.y == 0
@@ -75,6 +81,9 @@ async def test_banner_visible_while_scrolled_up():
             chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
         await pilot.pause()
 
+        chat.on_mouse_scroll_up(
+            MouseScrollUp(widget=chat, x=20, y=6, delta_x=0, delta_y=-1, button=0, shift=False, meta=False, ctrl=False)
+        )
         chat.scroll_to(y=0, animate=False)
         await pilot.pause()
         chat._follow_scroll_end()
@@ -260,8 +269,9 @@ async def test_scroll_away_stops_follow_during_stream():
 
         # User scrolls up to read scrollback mid-stream (wheel = explicit
         # user intent; programmatic scroll_to is NOT treated as such because
-        # layout settling nudges scroll_y on its own during streaming)
-        chat.post_message(
+        # layout settling nudges scroll_y on its own during streaming).
+        # Called directly so the intent lands before the streaming reveals.
+        chat.on_mouse_scroll_up(
             MouseScrollUp(widget=chat, x=20, y=6, delta_x=0, delta_y=-1, button=0, shift=False, meta=False, ctrl=False)
         )
         chat.scroll_to(y=0, animate=False)
