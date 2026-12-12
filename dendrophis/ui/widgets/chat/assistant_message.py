@@ -440,6 +440,8 @@ class AssistantMessage(Vertical):
         self._markdown = new_md
 
         self.mount(status, new_md)
+        # Newly visible status line: let the chat keep following the stream.
+        self.post_message(self.ContentRevealed())
 
     def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
         """Re-label a streaming tool placeholder with a live token count.
@@ -512,6 +514,8 @@ class AssistantMessage(Vertical):
         self._markdown = new_md
 
         self.mount(status, new_md)
+        # Newly visible status line: let the chat keep following the stream.
+        self.post_message(self.ContentRevealed())
 
     def add_inline_result(
         self,
@@ -533,6 +537,8 @@ class AssistantMessage(Vertical):
             self.mount(msg, before=self._markdown)
         else:
             self.mount(msg)
+        # Newly visible result block: let the chat keep following the stream.
+        self.post_message(self.ContentRevealed())
 
     def on_mount(self) -> None:
         """Ensure markdown content and copy buttons are rendered when mounted."""

@@ -159,3 +159,46 @@ async def test_follow_continues_through_waiting_indicator():
             f"virtual={chat.virtual_size.height}, viewport={chat.size.height}"
         )
         assert chat._follow_prompt is None
+
+
+@pytest.mark.asyncio
+async def test_follow_continues_through_tool_call_widgets():
+    """Tool placeholder, execution status, and inline result must keep follow."""
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(20):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+
+        chat.start_assistant_message(model_id="test", loading=False)
+        bubble = chat._active_bubble
+        assert bubble is not None
+        await pilot.pause()
+        offset_before = chat.scroll_offset.y
+
+        # 1. Tool call starts streaming: placeholder status line mounts
+        chat.add_tool_placeholder(index=0, tool_name="bash", tool_call_id="call-1")
+        await pilot.pause()
+        await pilot.pause()
+        assert chat.scroll_offset.y >= offset_before, "placeholder broke follow"
+        assert chat._at_bottom(), "lost follow after placeholder"
+
+        offset_after_placeholder = chat.scroll_offset.y
+        # 2. Execution starts: status relabeled / new line mounted
+        chat.add_tool_status("bash", "running command", '{"command": "ls"}', index=0, tool_call_id="call-1")
+        await pilot.pause()
+        await pilot.pause()
+        assert chat.scroll_offset.y >= offset_after_placeholder, "status broke follow"
+        assert chat._at_bottom(), "lost follow after tool status"
+
+        offset_after_status = chat.scroll_offset.y
+        # 3. Tool result arrives: inline result widget mounts
+        chat.add_tool_result("bash", "file1.txt\nfile2.txt", "ran ls", '{"command": "ls"}', tool_call_id="call-1")
+        await pilot.pause()
+        await pilot.pause()
+        assert chat.scroll_offset.y >= offset_after_status, "result broke follow"
+        assert chat._at_bottom(), "lost follow after tool result"
+        assert chat._follow_prompt is None
