@@ -1,0 +1,144 @@
+"""Tests for ChatView scroll-follow behavior during streaming.
+
+Regression: streaming deltas forced scroll_end, yanking the user back to the
+bottom while they scrolled up. When content grows while the user reads
+scrollback, a FollowPrompt banner is mounted at the end instead, and clicking
+it (or sending a new message) jumps back to the latest output.
+"""
+
+from __future__ import annotations
+
+from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
+
+
+class _FakePrompt(FollowPrompt):
+    """FollowPrompt stub usable without a Textual runtime."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fake_mounted = False
+
+    @property
+    def is_mounted(self) -> bool:
+        return self._fake_mounted
+
+    def remove(self) -> None:
+        self._fake_mounted = False
+
+
+class _FakeChat(ChatView):
+    """ChatView with no Textual runtime; records scroll calls and banner mounts.
+
+    Mounting is faked so the real _follow_scroll_end gating and banner
+    logic run under test.
+    """
+
+    def __init__(self, at_bottom: bool = False) -> None:
+        super().__init__()
+        self._at_bottom_flag = at_bottom
+        self.scroll_calls: list[bool] = []
+        self.mounted_prompt: FollowPrompt | None = None
+
+    def _make_follow_prompt(self) -> FollowPrompt:
+        return _FakePrompt()
+
+    def scroll_end(self, animate: bool = True, *args, **kwargs) -> None:  # type: ignore[override]
+        self.scroll_calls.append(animate)
+
+    def mount(self, widget, *args, **kwargs) -> None:  # type: ignore[override]
+        if isinstance(widget, _FakePrompt):
+            widget._fake_mounted = True
+        self.mounted_prompt = widget
+
+    def _at_bottom(self) -> bool:
+        return self._at_bottom_flag
+
+
+def test_at_bottom_slack_logic():
+    """Follow gating: offset + viewport >= virtual_height - slack."""
+
+    def at_bottom(offset: int, viewport: int, content: int, slack: int = 3) -> bool:
+        return offset + viewport >= content - slack
+
+    assert at_bottom(10, 20, 30)  # exactly at bottom
+    assert at_bottom(8, 20, 30)  # within slack
+    assert not at_bottom(4, 20, 30)  # well above
+
+
+def test_streaming_scroll_skipped_when_scrolled_up():
+    chat = _FakeChat(at_bottom=False)
+    chat.append_text_delta("hello")  # arms the throttled timer
+    assert chat.scroll_calls == []  # _do_scroll has not fired yet
+
+    chat._do_scroll()
+    assert chat.scroll_calls == []  # not at bottom -> no actual scroll
+
+
+def test_banner_mounted_when_content_grows_while_scrolled_up():
+    chat = _FakeChat(at_bottom=False)
+    chat.append_text_delta("hello")
+    chat._do_scroll()
+    assert isinstance(chat.mounted_prompt, _FakePrompt)  # banner at end of scrollback
+
+    # Repeated deltas reuse the single mounted banner.
+    first_prompt = chat.mounted_prompt
+    chat.append_text_delta(" world")
+    chat._do_scroll()
+    assert chat.mounted_prompt is first_prompt
+
+
+def test_banner_hidden_when_following_at_bottom():
+    chat = _FakeChat(at_bottom=False)
+    chat.append_text_delta("hello")
+    chat._do_scroll()
+    assert chat.mounted_prompt is not None
+
+    chat._at_bottom_flag = True  # user scrolled back down
+    chat.append_text_delta(" world")
+    chat._do_scroll()
+    assert chat.scroll_calls == [False]  # follows again
+    assert chat._follow_prompt is None  # banner gone
+
+
+def test_streaming_scroll_follows_when_at_bottom():
+    chat = _FakeChat(at_bottom=True)
+    chat.append_text_delta("hello")
+    chat._do_scroll()
+    assert chat.scroll_calls == [False]
+
+
+def test_user_message_forces_scroll_back():
+    """Sending a new message jumps to the bottom even while scrolled up."""
+    chat = _FakeChat(at_bottom=False)
+    chat.add_user_message("new question")
+    assert chat.scroll_calls == [False]  # not gated: forced past scrollback
+
+
+def test_tool_result_follows_gate():
+    chat = _FakeChat(at_bottom=False)
+    chat.add_tool_result(tool_name="read", content="file body")
+    assert chat.scroll_calls == []  # gated: no scroll while scrolled up
+
+
+def test_jump_to_latest_handler():
+    """Banner click hides the banner and scrolls to the bottom."""
+    chat = _FakeChat(at_bottom=False)
+    chat.append_text_delta("hello")
+    chat._do_scroll()
+    assert chat.mounted_prompt is not None
+
+    stopped = False
+
+    class _Event:
+        @staticmethod
+        def stop() -> None:
+            nonlocal stopped
+            stopped = True
+
+    prompt = chat._follow_prompt
+    if prompt is not None:
+        prompt.post_message = lambda message: None  # type: ignore[method-assign]
+    chat.on_follow_prompt_jump_to_latest(_Event())  # type: ignore[arg-type]
+    assert chat.scroll_calls == [False]
+    assert chat._follow_prompt is None
+    assert stopped

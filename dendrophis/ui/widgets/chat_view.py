@@ -400,6 +400,38 @@ class UserMessage(Static):
         yield Static(self._text, markup=False)
 
 
+class FollowPrompt(Static):
+    """End-of-scrollback banner: click to jump back to the latest output.
+
+    Shown by ChatView when streaming grows content while the user is reading
+    scrollback, so new output is never silently hidden below the viewport.
+    Mounted as the last chat child, it sits just below the newest content.
+    """
+
+    DEFAULT_CSS = """
+    FollowPrompt {
+        height: 1;
+        width: 100%;
+        background: $accent;
+        color: $text;
+        text-align: center;
+        text-style: bold;
+    }
+    FollowPrompt:hover {
+        background: $primary;
+    }
+    """
+
+    class JumpToLatest(Message):
+        """Ask the parent ChatView to scroll back to the bottom."""
+
+    def __init__(self) -> None:
+        super().__init__("\u2193 new output \u2014 click to follow \u2193", id="follow-prompt")
+
+    def on_click(self) -> None:
+        self.post_message(self.JumpToLatest())
+
+
 class LoadingIndicator(Static):
     """Subtle pulsing loading indicator with TTFT timer."""
 
@@ -1426,6 +1458,8 @@ class ChatView(VerticalScroll):
         # Note: Do NOT use maxlen here, as we need to manually .remove() widgets from DOM
         self._message_widgets: deque[TextualStatic] = deque()
         self._scroll_pending = False
+        # Banner shown when content grows while the user reads scrollback.
+        self._follow_prompt: FollowPrompt | None = None
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -1436,7 +1470,48 @@ class ChatView(VerticalScroll):
     def _do_scroll(self) -> None:
         """Perform the actual scroll and reset pending flag."""
         self._scroll_pending = False
+        self._follow_scroll_end()
+
+    def _at_bottom(self) -> bool:
+        """True when the viewport shows the last content line (no slack).
+
+        A few lines of slack are tolerated so minor layout shifts while the
+        user is reading near the bottom do not disable auto-follow.
+        """
+        slack_lines = 3
+        return self.scroll_offset.y + self.size.height >= self.virtual_size.height - slack_lines
+
+    def _follow_scroll_end(self, force: bool = False) -> None:
+        """scroll_end, but only while the user is at (or near) the bottom.
+
+        Streaming must not fight the user's scrollback: once they scroll up,
+        auto-follow stops until they return to the bottom. New user actions
+        (sending a message) and turn end pass ``force=True`` to jump back.
+        """
+        if force or self._at_bottom():
+            self._hide_follow_prompt()
+            self.scroll_end(animate=False)
+            return
+        # While the user reads scrollback, keep a "jump to latest" banner
+        # visible instead of silently growing content below the viewport.
+        if self._follow_prompt is None or not self._follow_prompt.is_mounted:
+            self._follow_prompt = self._make_follow_prompt()
+            self.mount(self._follow_prompt)
+
+    def _make_follow_prompt(self) -> FollowPrompt:
+        """Build the jump-to-latest banner (overridable for tests)."""
+        return FollowPrompt()
+
+    def on_follow_prompt_jump_to_latest(self, event: FollowPrompt.JumpToLatest) -> None:
+        """Banner clicked: re-enable auto-follow and jump to the bottom."""
+        event.stop()
+        self._hide_follow_prompt()
         self.scroll_end(animate=False)
+
+    def _hide_follow_prompt(self) -> None:
+        if self._follow_prompt is not None:
+            self._follow_prompt.remove()
+            self._follow_prompt = None
 
     def _evict_if_needed(self) -> None:
         """Remove oldest messages if we've exceeded the scrollback limit."""
@@ -1449,7 +1524,7 @@ class ChatView(VerticalScroll):
         msg = UserMessage(text)
         self.mount(msg)
         self._message_widgets.append(msg)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end(force=True)
 
     def start_assistant_message(self, model_id: str = "", loading: bool = True) -> None:
         self.remove_retry_status()
@@ -1478,21 +1553,21 @@ class ChatView(VerticalScroll):
             self._active_bubble.finalize()
             self._active_bubble = None
         self.post_message(self.StreamingFinished())
-        self.set_timer(0.1, lambda: self.scroll_end(animate=False))
+        self.set_timer(0.1, lambda: self._follow_scroll_end(force=True))
 
     def add_system_message(self, text: str) -> None:
         self._evict_if_needed()
         msg = SystemMessage(text)
         self.mount(msg)
         self._message_widgets.append(msg)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end(force=True)
 
     def add_hint(self, text: str, icon: str = "💡") -> None:
         """Mount a small dismissible hint banner at the bottom of the chat."""
         self._evict_if_needed()
         banner = HintBanner(text, icon)
         self.mount(banner)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end(force=True)
 
     def add_tool_result(
         self,
@@ -1515,7 +1590,7 @@ class ChatView(VerticalScroll):
         msg = ToolResultMessage(tool_name, content, description, arguments, consecutive_failures)
         self.mount(msg)
         self._message_widgets.append(msg)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end()
 
     def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
         """Add a placeholder status line for a streaming tool call."""
@@ -1565,7 +1640,7 @@ class ChatView(VerticalScroll):
         msg = SystemMessage(label)
         self.mount(msg)
         self._message_widgets.append(msg)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end()
 
     def show_retry_status(self, message: str, delay: float) -> None:
         self.remove_retry_status()
@@ -1573,7 +1648,7 @@ class ChatView(VerticalScroll):
             self._active_bubble.remove_loading()
         self._retry_status = RetryStatus(message, delay)
         self.mount(self._retry_status)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end()
 
     def remove_retry_status(self) -> None:
         if self._retry_status:
@@ -1589,10 +1664,11 @@ class ChatView(VerticalScroll):
         msg = ErrorMessage(message)
         self.mount(msg)
         self._message_widgets.append(msg)
-        self.scroll_end(animate=False)
+        self._follow_scroll_end(force=True)
 
     def clear(self) -> None:
         self.remove_children()
         self._active_bubble = None
         self._retry_status = None
+        self._follow_prompt = None
         self._message_widgets.clear()
