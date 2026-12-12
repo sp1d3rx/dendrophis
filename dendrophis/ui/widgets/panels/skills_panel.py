@@ -1,0 +1,102 @@
+"""SkillsPanel — displays discovered skills and which are currently active.
+
+Clicking a skill posts a SkillClicked message; the MainScreen routes it
+through _execute_slash_command so activation gets the same visible chat
+feedback as typing "/name".
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from rich.markup import escape
+from textual.message import Message
+
+from dendrophis.ui.widgets.panels.base import TextPanel
+
+if TYPE_CHECKING:
+    from dendrophis.events import EventBus
+    from dendrophis.session.session import Session
+    from dendrophis.skills.manager import SkillManager
+
+
+class SkillsPanel(TextPanel):
+    """Panel listing all discovered skills, marking active ones.
+
+    Skills are loaded once at startup and activated via slash commands, so
+    the panel reads live manager state on a refresh tick instead of
+    subscribing to bus events.
+    """
+
+    REFRESH_INTERVAL = 2.0
+
+    class SkillClicked(Message):
+        """Emitted when a skill line is clicked; the screen activates it."""
+
+        def __init__(self, skill_name: str) -> None:
+            super().__init__()
+            self.skill_name = skill_name
+
+    DEFAULT_CSS = """
+    SkillsPanel {
+        border: solid #f9e2af;
+    }
+    SkillsPanel:hover {
+        border: solid #89b4fa;
+    }
+    """
+
+    def __init__(self, session: Session, event_bus: EventBus) -> None:
+        super().__init__()
+        self._session = session
+        self._event_bus = event_bus
+        # Skill name per rendered line, indexed in render order; only lines
+        # with an entry respond to clicks.
+        self._line_skills: list[str | None] = []
+
+    def on_click(self, event) -> None:
+        """Post SkillClicked so the screen runs the visible slash-command path.
+
+        The panel cannot activate skills itself: session.send_message('/x')
+        only emits MessageSentEvent, which ChatView does not render, so the
+        user would see nothing. The screen's _execute_slash_command adds the
+        feedback message to the chat.
+        """
+        if not self._line_skills:
+            return
+        # Content-area offset, or None when the click landed in border/padding.
+        # The panel is height:auto, so no scroll offset is involved.
+        content_offset = event.get_content_offset(self)
+        if content_offset is None:
+            return
+        line_index = content_offset.y
+        if 0 <= line_index < len(self._line_skills):
+            skill_name = self._line_skills[line_index]
+            if skill_name:
+                self.post_message(self.SkillClicked(skill_name=skill_name))
+
+    def render_value(self) -> str:
+        """Render discovered skills with active ones first."""
+        manager: SkillManager | None = getattr(self._session, "skill_manager", None)
+        if manager is None:
+            return "[dim]No skill manager[/dim]"
+
+        all_names = manager.list_skills()
+        if not all_names:
+            return "[dim]No skills found[/dim]"
+
+        active_names = [name for name in all_names if manager.is_active(name)]
+        inactive_names = [name for name in all_names if name not in set(active_names)]
+
+        lines: list[str] = []
+        self._line_skills = []
+        if not active_names:
+            lines.append(f"[dim]{len(all_names)} skills, none active[/dim]")
+            self._line_skills.append(None)
+        for name in sorted(active_names):
+            lines.append(f"[#a6e3a1]●[/] {escape(name)}")
+            self._line_skills.append(name)
+        for name in inactive_names:
+            lines.append(f"[#6c7086]○[/] {escape(name)}")
+            self._line_skills.append(name)
+        return "\n".join(lines)
