@@ -81,22 +81,22 @@ class SkillsPanel(TextPanel):
         if manager is None:
             return "[dim]No skill manager[/dim]"
 
-        all_names = manager.list_skills()
-        if not all_names:
+        all_skill_names = manager.list_skills()
+        if not all_skill_names:
             return "[dim]No skills found[/dim]"
 
-        active_names = [name for name in all_names if manager.is_active(name)]
-        inactive_names = [name for name in all_names if name not in set(active_names)]
+        active_skill_names = [name for name in all_skill_names if manager.is_active(name)]
+        active_name_set = set(active_skill_names)
+        inactive_skill_names = [name for name in all_skill_names if name not in active_name_set]
 
-        lines: list[str] = []
+        sorted_active_skill_names = sorted(active_skill_names)
+        display_lines: list[str] = []
         self._line_skills = []
-        if not active_names:
-            lines.append(f"[dim]{len(all_names)} skills, none active[/dim]")
+        if not active_skill_names:
+            display_lines.append(f"[dim]{len(all_skill_names)} skills, none active[/dim]")
             self._line_skills.append(None)
-        for name in sorted(active_names):
-            lines.append(f"[#a6e3a1]●[/] {escape(name)}")
-            self._line_skills.append(name)
-        for name in inactive_names:
-            lines.append(f"[#6c7086]○[/] {escape(name)}")
-            self._line_skills.append(name)
-        return "\n".join(lines)
+        display_lines.extend(f"[#a6e3a1]●[/] {escape(name)}" for name in sorted_active_skill_names)
+        self._line_skills.extend(sorted_active_skill_names)
+        display_lines.extend(f"[#6c7086]○[/] {escape(name)}" for name in inactive_skill_names)
+        self._line_skills.extend(inactive_skill_names)
+        return "\n".join(display_lines)
