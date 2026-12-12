@@ -307,6 +307,10 @@ class MainScreenCommands:
 
         self.run_worker(do_compact(), exclusive=True, exit_on_error=False)
 
+    def on_skills_panel_skill_clicked(self, event) -> None:
+        """Activate a skill clicked in the SkillsPanel with full chat feedback."""
+        self._execute_slash_command(f"/{event.skill_name}")
+
     def _execute_slash_command(self, command: str) -> None:
         """Execute a slash command immediately and provide feedback."""
         command_parts = command[1:].split(maxsplit=1)
