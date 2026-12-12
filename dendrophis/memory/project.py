@@ -135,18 +135,30 @@ class ProjectPrimer:
         return primer
 
     def verify_files(self, root: Path) -> list[str]:
-        """Re-hash all tracked files and return paths that have changed."""
+        """Re-hash all tracked files and return paths that have changed.
+
+        Files that no longer exist on disk are untracked entirely instead of
+        being marked stale: temporary test files created and deleted during a
+        turn would otherwise linger in the primer forever (nothing ever
+        re-hashes them successfully again) and keep being scouted/injected.
+        """
         changed: list[str] = []
+        deleted_paths: list[str] = []
         for entry in self.key_files:
             full_path = root / entry.path
             current_hash = _hash_file(full_path)
             if current_hash is None:
+                if not full_path.exists():
+                    deleted_paths.append(entry.path)
+                    continue
                 changed.append(entry.path)
                 self._stale_files.add(entry.path)
             elif current_hash != entry.content_hash:
                 changed.append(entry.path)
                 self._stale_files.add(entry.path)
                 entry.content_hash = current_hash
+        for deleted_path in deleted_paths:
+            self.remove_file(deleted_path)
         return changed
 
     def has_stale_files(self) -> bool:

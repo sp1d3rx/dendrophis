@@ -369,7 +369,11 @@ async def test_refresh_chunks_large_stale_sets(primer_dir, project_root, monkeyp
     project_id = _project_id(project_root)
     primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
     for file_index in range(13):
-        primer.add_file(f"mod_{file_index:02d}.py", "x = 1", summary="")
+        # Real files on disk: verify_files untracks entries that no longer
+        # exist, so synthetic-only paths would be dropped before scouting.
+        module_path = f"mod_{file_index:02d}.py"
+        (project_root / module_path).write_text("x = 1\n")
+        primer.add_file(module_path, "x = 1", summary="")
     save_primer(primer)
 
     scout_calls: list[list[str]] = []
@@ -469,7 +473,11 @@ async def test_refresh_chunk_failure_keeps_other_chunk_progress(primer_dir, proj
     project_id = _project_id(project_root)
     primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
     for file_index in range(4):
-        primer.add_file(f"mod_{file_index:02d}.py", "x = 1", summary="")
+        # Real files on disk: verify_files untracks entries that no longer
+        # exist, so synthetic-only paths would be dropped before scouting.
+        module_path = f"mod_{file_index:02d}.py"
+        (project_root / module_path).write_text("x = 1\n")
+        primer.add_file(module_path, "x = 1", summary="")
     save_primer(primer)
 
     call_index = 0
@@ -700,3 +708,69 @@ def test_system_prompt_has_no_primer_tool_instruction():
     system_content = context.messages[0]["content"]
     assert system_content == "Custom persona prompt."
     assert "save_primer" not in system_content
+
+
+def test_deleted_temp_files_are_untracked_on_verify(primer_dir, project_root):
+    """Temp files created and deleted during a turn must leave the primer.
+
+    Regression: verify_files marked missing files stale forever, so temporary
+    test files the agent created and later deleted lingered in the primer and
+    kept being scouted/injected. Missing files are now untracked outright;
+    unreadable-but-present files stay stale (transient IO errors must not
+    delete real tracked files).
+    """
+    from dendrophis.memory.project import load_primer
+
+    temp_file = project_root / "tmp_repro.py"
+    temp_file.write_text("x = 1\n")
+    manager, _ = make_manager(project_root)
+    project_id = manager.save_project_primer(extra_files=["alpha.py", "tmp_repro.py"])
+
+    reloaded_before_delete = load_primer(project_id)
+    assert sorted(entry.path for entry in reloaded_before_delete.key_files) == ["alpha.py", "tmp_repro.py"]
+
+    # Agent deletes its temp file.
+    temp_file.unlink()
+
+    changed_paths = reloaded_before_delete.verify_files(project_root)
+    assert "tmp_repro.py" not in changed_paths  # deleted != changed
+    assert [entry.path for entry in reloaded_before_delete.key_files] == ["alpha.py"]
+    assert not reloaded_before_delete.has_stale_files()
+
+    # The deletion persists: next save/load no longer lists the temp file.
+    save_primer(reloaded_before_delete)
+    reloaded_after_delete = load_primer(project_id)
+    assert [entry.path for entry in reloaded_after_delete.key_files] == ["alpha.py"]
+
+
+def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
+    """A tracked file that exists but cannot be read must stay stale.
+
+    Only genuinely missing files are untracked; a transient read error (e.g.
+    permissions) must not silently drop real tracked files from the primer.
+    """
+    from dendrophis.memory.project import ProjectPrimer
+
+    tracked_file = tmp_path / "real.py"
+    tracked_file.write_text("print('hi')\n")
+    primer = ProjectPrimer(
+        project_id="p1",
+        project_root=str(tmp_path),
+        project_name="tmp",
+        created_at="2026-12-12T00:00:00",
+        updated_at="2026-12-12T00:00:00",
+    )
+    primer.add_file("real.py", "print('hi')\n")
+
+    changed_paths = primer.verify_files(tmp_path)
+    assert changed_paths == []
+    assert [entry.path for entry in primer.key_files] == ["real.py"]
+
+    # Simulate an unreadable-but-present file by pointing the hash at a
+    # directory (read_text raises IsADirectoryError -> hash None, exists True).
+    directory_path = tmp_path / "a_directory"
+    directory_path.mkdir()
+    primer.add_file("a_directory", "ignored")
+    changed_paths = primer.verify_files(tmp_path)
+    assert "a_directory" in changed_paths
+    assert any(entry.path == "a_directory" for entry in primer.key_files)
