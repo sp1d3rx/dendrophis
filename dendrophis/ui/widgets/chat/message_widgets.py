@@ -1,0 +1,278 @@
+"""Leaf widgets rendered inside the chat log."""
+
+from __future__ import annotations
+
+import time
+
+from textual.app import ComposeResult
+from textual.containers import VerticalScroll
+from textual.message import Message
+from textual.widgets import Markdown, Static
+
+
+class UserMessage(Static):
+    """Chat bubble displaying a user's message."""
+
+    DEFAULT_CSS = """
+    UserMessage {
+        height: auto;
+        margin: 1 0;
+        padding: 0 1;
+        color: $accent;
+    }
+    UserMessage .label { text-style: bold; }
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self._text = text
+
+    def compose(self) -> ComposeResult:
+        yield Static("👤 You", classes="label")
+        yield Static(self._text, markup=False)
+
+
+class FollowPrompt(Static):
+    """End-of-scrollback banner: click to jump back to the latest output.
+
+    Shown by ChatView when streaming grows content while the user is reading
+    scrollback, so new output is never silently hidden below the viewport.
+    Mounted as the last chat child, it sits just below the newest content.
+    """
+
+    DEFAULT_CSS = """
+    FollowPrompt {
+        height: 1;
+        width: 100%;
+        background: $accent;
+        color: $text;
+        text-align: center;
+        text-style: bold;
+    }
+    FollowPrompt:hover {
+        background: $primary;
+    }
+    """
+
+    class JumpToLatest(Message):
+        """Ask the parent ChatView to scroll back to the bottom."""
+
+    def __init__(self) -> None:
+        super().__init__("\u2193 new output \u2014 click to follow \u2193", id="follow-prompt")
+
+    def on_click(self) -> None:
+        self.post_message(self.JumpToLatest())
+
+
+class LoadingIndicator(Static):
+    """Subtle pulsing loading indicator with TTFT timer."""
+
+    DEFAULT_CSS = """
+    LoadingIndicator {
+        color: $primary;
+        margin-top: 0;
+        padding-left: 1;
+    }
+    """
+
+    def on_mount(self) -> None:
+        self._frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        self._index = 0
+        self._start_time = time.monotonic()
+        self.set_interval(0.1, self._update_frame)
+
+    def _update_frame(self) -> None:
+        elapsed = time.monotonic() - self._start_time
+        frame = self._frames[self._index]
+        self.update(f"{frame} waiting... {elapsed:.1f}s")
+        self._index = (self._index + 1) % len(self._frames)
+
+
+class AssistantLabel(Static):
+    """Clickable label above an assistant bubble; click copies the response."""
+
+    DEFAULT_CSS = """
+    AssistantLabel {
+        text-style: bold;
+        color: $primary;
+        width: auto;
+        padding: 0 1;
+    }
+    AssistantLabel:hover {
+        background: $accent;
+        color: $text;
+    }
+    """
+
+    def on_click(self) -> None:
+        parent = self.parent
+        if hasattr(parent, "_clean_text") and parent._clean_text:
+            self.app.copy_to_clipboard(parent._clean_text.strip())
+            self.app.notify("Copied response to clipboard!", severity="information", timeout=2)
+
+
+class ThoughtBubble(VerticalScroll):
+    """Collapsible area for reasoning/thought tokens."""
+
+    DEFAULT_CSS = """
+    ThoughtBubble {
+        background: $panel;
+        border-left: solid $accent;
+        margin: 1 2;
+        width: 100%;
+        height: auto;
+        max-height: 6;
+        scrollbar-gutter: stable;
+        scrollbar-size-vertical: 1;
+        display: none;
+    }
+    #thought-header {
+        color: $accent;
+        width: 100%;
+        height: 1;
+    }
+    #thought-text {
+        color: $text-muted;
+        width: 100%;
+        height: auto;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._parts: list[str] = []
+        self._collapsed = False
+        self._flush_pending = False
+
+    def compose(self) -> ComposeResult:
+        yield Static("🧠 [bold]Thought[/bold]", id="thought-header", markup=True)
+        yield Static("", id="thought-text", markup=False)
+
+    def on_mount(self) -> None:
+        if self._parts:
+            self._flush_thought()
+        self._update_display_state()
+
+    def _flush_thought(self) -> None:
+        self._flush_pending = False
+        if not self.is_mounted or not self._parts:
+            return
+        joined = "".join(self._parts)
+        if not joined.strip():
+            return
+        self.styles.display = "block"
+        if not self._collapsed:
+            self.query_one("#thought-header", Static).update("🧠 [bold]Thinking...[/bold]")
+            body = self.query_one("#thought-text", Static)
+            body.styles.display = "block"
+            body.update(joined)
+            if self.virtual_size.height > 6:
+                self.styles.height = 6
+            else:
+                self.styles.height = "auto"
+            self.scroll_end(animate=False)
+        else:
+            self.query_one("#thought-text", Static).update(joined)
+
+    def append_text(self, text: str) -> None:
+        self._parts.append(text)
+        if not text.strip() and len(self._parts) == 1:
+            return
+
+        self.styles.display = "block"
+        self._collapsed = False
+
+        if not self.is_mounted:
+            return
+
+        if not self._flush_pending:
+            self._flush_pending = True
+            self.set_timer(0.05, self._flush_thought)
+
+    def collapse(self) -> None:
+        """Collapse the thought bubble after thinking finishes."""
+        self._flush_thought()
+        self._collapsed = True
+        self._update_display_state()
+
+    def on_click(self) -> None:
+        """Toggle collapsed/expanded state on click."""
+        self._collapsed = not self._collapsed
+        self._update_display_state()
+
+    def _update_display_state(self) -> None:
+        """Update display heights and text based on collapsed state."""
+        if not self.is_mounted:
+            return
+        header = self.query_one("#thought-header", Static)
+        body = self.query_one("#thought-text", Static)
+
+        if self._collapsed:
+            body.styles.display = "none"
+            self.styles.height = 1
+            header.update("🧠 [bold]Thought[/bold] [dim](click to expand)[/dim]")
+        else:
+            body.styles.display = "block"
+            header.update("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
+            if self.virtual_size.height > 6:
+                self.styles.height = 6
+            else:
+                self.styles.height = "auto"
+
+
+class CopyCodeButton(Static):
+    """Slim button that sits flush on top of a code block."""
+
+    DEFAULT_CSS = """
+    CopyCodeButton {
+        width: 100%;
+        height: 1;
+        background: $panel-lighten-1;
+        color: $text-muted;
+        text-align: right;
+        padding: 0 1;
+        margin-top: 1;
+        margin-bottom: 0;
+    }
+    CopyCodeButton:hover {
+        background: $accent;
+        color: $background;
+        text-style: bold;
+    }
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__("📋 copy")
+        self._code = code
+
+    def on_click(self) -> None:
+        self.app.copy_to_clipboard(self._code.strip())
+        self.app.notify("Code block copied to clipboard", severity="information", timeout=2)
+
+
+class CustomMarkdown(Markdown):
+    """Markdown subclass — keeps open_links off so custom links don't open a browser."""
+
+    DEFAULT_CSS = """
+    CustomMarkdown MarkdownFence {
+        margin-top: 0;
+    }
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs.setdefault("open_links", False)
+        super().__init__(*args, **kwargs)
+
+
+class InlineToolStatus(Static):
+    """Compact tool-call status line rendered inline inside an assistant bubble."""
+
+    DEFAULT_CSS = """
+    InlineToolStatus {
+        color: $text-muted;
+        text-style: italic;
+        padding: 0 1;
+        margin: 0;
+    }
+    """
