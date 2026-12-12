@@ -581,6 +581,10 @@ class AssistantMessage(Vertical):
 
     # ── Finalise ──────────────────────────────────────────────────────────────
 
+    class ThoughtCompleted(Message):
+        """Re-export of ThoughtBubble.ThoughtCompleted so ChatView can @listen
+        without importing the leaf-widget module."""
+
     def finalize(self) -> None:
         """Render final markdown and inject copy buttons above each code fence.
 

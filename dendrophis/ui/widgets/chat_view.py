@@ -133,6 +133,18 @@ class ChatView(VerticalScroll):
         """Thought bubble just became visible: keep following if we were."""
         self._follow_if_streaming()
 
+    def on_assistant_message_thought_completed(self, event: AssistantMessage.ThoughtCompleted) -> None:
+        """Thought bubble collapsed to one header line.
+
+        Collapsing shrinks the chat's virtual_size; if the user was pinned
+        to the bottom that now reads as scrolled-away and a stale
+        'not at bottom' banner would appear. Re-follow to the new bottom so
+        sticky mode survives the thought finishing.
+        """
+        if self._active_bubble is not None and not self._user_scrolled_away:
+            self._hide_follow_prompt()
+            self._schedule_follow_check()
+
     def _follow_if_streaming(self) -> None:
         """Follow newly revealed content, but only while a turn is streaming.
 
@@ -199,9 +211,15 @@ class ChatView(VerticalScroll):
             return
         # While the user reads scrollback, keep a "jump to latest" banner
         # visible instead of silently growing content below the viewport.
-        if self._follow_prompt is None or not self._follow_prompt.is_mounted:
-            self._follow_prompt = self._make_follow_prompt()
-            self.mount(self._follow_prompt)
+        # Reuse the single mounted banner; build a fresh one only when we
+        # have no reference or the reference is stale (removed without the
+        # cache being cleared, e.g. removal racing an async teardown) —
+        # mounting a second banner would collide on the 'follow-prompt' ID
+        # and Textual aborts the app (DuplicateIdsError).
+        if self._follow_prompt is not None and self._follow_prompt.is_mounted:
+            return
+        self._follow_prompt = self._make_follow_prompt()
+        self.mount(self._follow_prompt)
 
     def _make_follow_prompt(self) -> FollowPrompt:
         """Build the jump-to-latest banner (overridable for tests)."""
@@ -224,8 +242,9 @@ class ChatView(VerticalScroll):
 
     def _hide_follow_prompt(self) -> None:
         if self._follow_prompt is not None:
-            self._follow_prompt.remove()
+            prompt_to_hide = self._follow_prompt
             self._follow_prompt = None
+            prompt_to_hide.remove()
 
     def _evict_if_needed(self) -> None:
         """Remove oldest messages if we've exceeded the scrollback limit."""

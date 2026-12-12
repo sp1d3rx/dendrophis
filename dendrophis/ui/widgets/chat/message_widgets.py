@@ -157,6 +157,13 @@ class ThoughtBubble(VerticalScroll):
     class ContentRevealed(Message):
         """Posted when the bubble becomes visible, so parents re-evaluate follow."""
 
+    class ThoughtCompleted(Message):
+        """Posted when the bubble collapses after thinking finishes.
+
+        Collapsing shrinks virtual_size; a bottom-pinned chat would otherwise
+        read the new geometry as scrolled-away and flash the follow banner.
+        """
+
     def _flush_thought(self) -> None:
         self._flush_pending = False
         if not self.is_mounted or not self._parts:
@@ -205,10 +212,22 @@ class ThoughtBubble(VerticalScroll):
             self.set_timer(0.05, self._flush_thought)
 
     def collapse(self) -> None:
-        """Collapse the thought bubble after thinking finishes."""
+        """Collapse the thought bubble after thinking finishes.
+
+        The collapse is a synchronous style change that may shrink the chat's
+        virtual_size before any layout pass runs. The completion notice is
+        therefore posted unconditionally (the ChatView handler gates on
+        streaming state and user scroll intent); an is_mounted check here
+        would silently drop it whenever collapse races the bubble's initial
+        mount.
+        """
         self._flush_thought()
+        was_expanded = not self._collapsed
         self._collapsed = True
         self._update_display_state()
+        if was_expanded:
+            # Bubble up so the chat can re-follow the shrunken content.
+            self.post_message(self.ThoughtCompleted())
 
     def on_click(self) -> None:
         """Toggle collapsed/expanded state on click."""

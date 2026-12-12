@@ -8,6 +8,8 @@ it (or sending a new message) jumps back to the latest output.
 
 from __future__ import annotations
 
+from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
+from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble
 from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
 
 
@@ -24,6 +26,29 @@ class _FakePrompt(FollowPrompt):
 
     def remove(self) -> None:
         self._fake_mounted = False
+
+
+class _FakeThoughtBubble(ThoughtBubble):
+    """ThoughtBubble stub usable without a Textual runtime."""
+
+    _last_posted = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fake_mounted = False
+
+    @property
+    def is_mounted(self) -> bool:
+        return self._fake_mounted
+
+    def _flush_thought(self) -> None:
+        pass
+
+    def _update_display_state(self) -> None:
+        pass
+
+    def post_message(self, message) -> None:  # type: ignore[override]
+        self._last_posted = message
 
 
 class _FakeChat(ChatView):
@@ -161,3 +186,69 @@ def test_snap_to_latest_without_banner():
     chat = _FakeChat(at_bottom=True)
     chat.snap_to_latest()
     assert chat.scroll_calls == [False]
+
+
+def test_banner_never_doubled_when_reference_pending_mount():
+    """Regression for DuplicateIdsError crash.
+
+    Textual's mount() returns before the widget's is_mounted flag flips, so
+    a burst of follow checks within one message batch used to build a second
+    FollowPrompt and crash the app on the duplicate 'follow-prompt' ID. The
+    reuse guard is now reference identity, not is_mounted.
+    """
+    chat = _FakeChat(at_bottom=False)
+    # Two follow checks in one batch, before either mount has registered.
+    chat._follow_scroll_end()
+    chat._follow_scroll_end()
+    assert chat.mounted_prompt is not None
+    assert chat._follow_prompt is chat.mounted_prompt  # same object reused
+
+
+def test_thought_completed_re_follows_during_stream():
+    """Collapsing a thought bubble must not flash the follow banner.
+
+    Collapse shrinks virtual_size; a bottom-pinned streaming chat would
+    otherwise read the new geometry as scrolled-away. The handler hides the
+    banner and schedules a post-layout re-follow instead.
+    """
+    chat = _FakeChat(at_bottom=False)
+    check_scheduled: list[bool] = []
+    chat.call_after_refresh = lambda callback: check_scheduled.append(True)  # type: ignore[method-assign]
+    chat._active_bubble = object()  # stands in for a streaming AssistantMessage
+
+    chat.on_assistant_message_thought_completed(AssistantMessage.ThoughtCompleted())
+
+    assert chat._follow_prompt is None
+    assert check_scheduled == [True]
+
+
+def test_thought_completed_respects_user_scroll_away():
+    """A user who deliberately scrolled up keeps the banner."""
+
+    class _StubBubble:
+        def append_delta(self, delta: str) -> None:
+            pass
+
+    chat = _FakeChat(at_bottom=False)
+    chat._user_scrolled_away = True
+    chat._active_bubble = _StubBubble()
+    chat._do_scroll()  # not at bottom -> banner mounts
+    assert chat.mounted_prompt is not None
+
+    chat.on_assistant_message_thought_completed(AssistantMessage.ThoughtCompleted())
+
+    assert chat.mounted_prompt is not None  # banner untouched
+
+
+def test_thought_bubble_collapse_posts_completed_message():
+    """ThoughtBubble.collapse posts ThoughtCompleted when collapsing."""
+    bubble = _FakeThoughtBubble()
+    bubble._collapsed = False
+    bubble.collapse()
+    assert bubble._collapsed is True
+    assert isinstance(bubble._last_posted, ThoughtBubble.ThoughtCompleted)
+
+    # Re-collapsing an already-collapsed bubble posts nothing.
+    bubble._last_posted = None
+    bubble.collapse()
+    assert bubble._last_posted is None
