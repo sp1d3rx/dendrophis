@@ -186,8 +186,9 @@ class ThoughtBubble(VerticalScroll):
         else:
             self.query_one("#thought-text", Static).update(joined)
         if was_hidden:
-            # Bubble up so the chat can re-evaluate scroll-follow once the
-            # newly visible bubble has been laid out.
+            # Authoritative reveal notice: posted only once the body content
+            # is rendered, so the chat's post-layout follow check sees the
+            # bubble's real height instead of the empty pre-flush stub.
             self.post_message(self.ContentRevealed())
 
     def append_text(self, text: str) -> None:
@@ -203,8 +204,11 @@ class ThoughtBubble(VerticalScroll):
             return
 
         if was_hidden:
-            # First reveal: notify immediately so the chat can keep following;
-            # the throttled flush will render the content a moment later.
+            # First reveal of this bubble's turn: announce immediately so the
+            # chat keeps following during the pre-flush window (display:block
+            # already occupies layout). The throttled flush announces again
+            # after growing the real content — that second announcement is
+            # the authoritative post-growth follow check.
             self.post_message(self.ContentRevealed())
 
         if not self._flush_pending:
