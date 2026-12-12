@@ -1,0 +1,593 @@
+"""AssistantMessage — the streaming assistant bubble.
+
+Accumulates text/reasoning deltas, splits think/tool tags into sub-widgets,
+and renders markdown segments with inline tool status lines.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import suppress
+
+from textual.app import ComposeResult
+from textual.containers import Vertical
+from textual.widgets.markdown import MarkdownFence
+
+from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
+from dendrophis.ui.widgets.chat.message_widgets import (
+    AssistantLabel,
+    CopyCodeButton,
+    CustomMarkdown,
+    InlineToolStatus,
+    LoadingIndicator,
+    ThoughtBubble,
+)
+from dendrophis.ui.widgets.chat.streaming_tags import (
+    _ALL_KNOWN_TAGS,
+    _ALL_OPEN_TAGS,
+    _CLOSE_TAGS,
+    _OPEN_TAGS,
+    _TAG_CONFIG,
+    _find_earliest_tag,
+)
+from dendrophis.ui.widgets.chat.text_cleaning import _clean_latex_shorthand
+from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+
+
+class AssistantMessage(Vertical):
+    """Streaming assistant response bubble with markdown rendering.
+
+    Text segments are separated by inline tool-call widgets so that the full
+    conversation flow (text → tool → result → text) is visible without
+    scrolling away from the response.
+    """
+
+    DEFAULT_CSS = """
+    AssistantMessage {
+        margin: 1 0 0 0;
+        padding: 0 1;
+        height: auto;
+    }
+    AssistantMessage CustomMarkdown {
+        height: auto;
+        margin-top: 0;
+        padding: 0;
+    }
+    AssistantMessage ToolResultMessage {
+        margin: 0 0 0 1;
+        border-left: solid $panel-darken-2;
+    }
+    AssistantMessage InlineToolStatus {
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, model_id: str = "", loading: bool = True) -> None:
+        super().__init__()
+        self._markdown = CustomMarkdown("")
+        # All markdown segments (one per text chunk between tool calls)
+        self._markdown_segments: list[CustomMarkdown] = [self._markdown]
+        # Text across ALL segments (used for copy-all)
+        self._all_parts: list[str] = []
+        # Text for the CURRENT segment only
+        self._clean_parts: list[str] = []
+        self._clean_text = ""
+        self._model_id = model_id
+        self._has_reasoning = False
+        self._loading = LoadingIndicator() if loading else None
+        self._thought_bubble = ThoughtBubble()
+        self._active_thought_bubble: ThoughtBubble = self._thought_bubble
+        self._text_since_last_thought: bool = False  # True once text arrives after a thought
+        self._in_think_tag: bool = False  # True while inside a think block
+        self._pending_buf: str = ""  # chars buffered while detecting a tag boundary
+        self._code_state: str | None = None  # None, '`', or '```' - tracks if we're in code
+        self._token_count = 0
+        self._render_pending: bool = False
+        self._last_render_time: float = 0
+        # "generating (Ns)" line shown while the provider is silent mid-stream
+        self._generating_status: InlineToolStatus | None = None
+        self._last_status_widget: InlineToolStatus | None = None
+        # Maps tool call index → placeholder status widget, for updating once args arrive
+        self._tool_status_by_index: dict[int, InlineToolStatus] = {}
+        # Maps tool call index → tool name, so streaming progress re-labels keep the name
+        self._tool_names_by_index: dict[int, str] = {}
+        # Maps tool call ID → placeholder status widget, for placing results inline under tool calls
+        self._tool_status_by_id: dict[str, InlineToolStatus] = {}
+        self._finalized: bool = False
+
+    def compose(self) -> ComposeResult:
+        label_text = "🤖 Dendrophis"
+        if self._model_id:
+            # Shorten common model names
+            model_short = self._model_id.split("/")[-1]
+            label_text += f" [dim]({_escape_markup_value(model_short)})[/dim]"
+        yield AssistantLabel(label_text)
+        if self._loading:
+            yield self._loading
+        yield self._thought_bubble
+        yield self._markdown
+
+    def remove_loading(self) -> None:
+        if self._loading:
+            self._loading.remove()
+            self._loading = None
+
+    def show_generating(self, silent_seconds: float) -> None:
+        """Show a ticking 'generating (Ns)' line while the provider is silent.
+
+        Some providers (e.g. oMLX) buffer an entire tool call and emit it in
+        one burst after generation completes, so no deltas arrive during the
+        generation window. Without this the last streamed text just freezes
+        and the UI looks hung.
+        """
+        if self._finalized:
+            return
+        if self._generating_status is None:
+            self._generating_status = InlineToolStatus("")
+            self.mount(self._generating_status)
+        self._generating_status.update(f"⋯ generating [dim]({silent_seconds:.0f}s)[/dim]")
+
+    def hide_generating(self) -> None:
+        if self._generating_status is not None:
+            self._generating_status.remove()
+            self._generating_status = None
+
+    # ── Text rendering ────────────────────────────────────────────────────────
+
+    def _render_clean(self) -> None:
+        """Render accumulated text for the current segment to markdown."""
+        current_text = _clean_latex_shorthand("".join(self._clean_parts))
+        if current_text:
+            self.run_worker(self._markdown.update(current_text), group="md_render", exclusive=True)
+
+    def _schedule_render(self) -> None:
+        """Schedule a markdown render, throttled to every 50 ms."""
+        if not self._render_pending:
+            self._render_pending = True
+            self.set_timer(0.05, self._do_throttled_render)
+
+    def _do_throttled_render(self) -> None:
+        """Perform the actual render, but skip if finalize() already ran."""
+        self._render_pending = False
+        if not self._finalized:
+            self._render_clean()
+
+    def append_delta(self, delta: str) -> None:
+        """Route an incoming text delta through the think-tag state machine."""
+        self.remove_loading()
+        self._process_delta(delta)
+
+    def _process_delta(self, delta: str) -> None:
+        """State machine: splits delta into reasoning and response text.
+
+        Handles tags that arrive split across multiple streaming chunks by
+        buffering the tail of each chunk when it's a prefix of a known tag.
+        Supports both <think> … </think> (DeepSeek) and
+        <|channel>thought\n…<channel|> (Gemma 4).
+
+        Also strips synthesized <tool_call> tags (from local models) from display.
+        Backtick-aware: tags inside `code` or ```code``` blocks are treated as text.
+        """
+        text = self._pending_buf + delta
+        self._pending_buf = ""
+
+        # State: None, '`' (in inline code), or '```' (in code block)
+        code_state = getattr(self, "_code_state", None)
+
+        char_index = 0
+        while char_index < len(text):
+            # Update code state by scanning from current position
+            if code_state is None:
+                # Look for backticks
+                inline_bt = text.find("`", char_index)
+                block_bt = text.find("```", char_index)
+
+                # Find which comes first
+                next_bt = -1
+                if inline_bt != -1 and block_bt != -1:
+                    next_bt = min(inline_bt, block_bt)
+                elif inline_bt != -1:
+                    next_bt = inline_bt
+                elif block_bt != -1:
+                    next_bt = block_bt
+
+                if next_bt == -1:
+                    # No more backticks, process rest of text normally
+                    self._process_text_segment(text[char_index:], code_state)
+                    break
+
+                # Process text before backtick
+                if next_bt > char_index:
+                    self._process_text_segment(text[char_index:next_bt], code_state)
+
+                # Enter code state
+                if next_bt == block_bt:
+                    code_state = "```"
+                    self._route_text("```")
+                    char_index = next_bt + 3
+                else:
+                    code_state = "`"
+                    self._route_text("`")
+                    char_index = next_bt + 1
+
+            elif code_state == "`":
+                # Look for closing inline backtick
+                close_bt = text.find("`", char_index)
+                if close_bt == -1:
+                    # Still in inline code, emit rest as text
+                    self._route_text(text[char_index:])
+                    break
+                # Emit code content as text
+                self._route_text(text[char_index : close_bt + 1])
+                code_state = None
+                char_index = close_bt + 1
+
+            elif code_state == "```":
+                # Look for closing code block
+                close_bt = text.find("```", char_index)
+                if close_bt == -1:
+                    # Still in code block, emit rest as text
+                    self._route_text(text[char_index:])
+                    break
+                # Emit code content as text
+                self._route_text(text[char_index : close_bt + 3])
+                code_state = None
+                char_index = close_bt + 3
+
+        self._code_state = code_state
+
+    def _process_text_segment(self, text: str, code_state: str | None) -> None:
+        """Process a segment of text that is outside code blocks.
+        Handles think tags and tool_call tags."""
+        if not text:
+            return
+
+        # If we're in a think tag, look for close tags
+        if self._in_think_tag:
+            self._process_think_text(text)
+        else:
+            self._process_normal_text(text)
+
+    def _process_think_text(self, text: str) -> None:
+        """Process text while inside a think tag, looking for close tags."""
+        remaining = text
+        while remaining:
+            best_pos, best_tag = _find_earliest_tag(remaining, _CLOSE_TAGS)
+
+            if best_tag:
+                if best_pos:
+                    self._route_reasoning(remaining[:best_pos])
+                self._in_think_tag = False
+                remaining = remaining[best_pos + len(best_tag) :]
+            else:
+                # Check for partial close tag at end
+                buffered = self._try_buffer_partial(remaining, _CLOSE_TAGS, self._route_reasoning)
+                if not buffered:
+                    self._route_reasoning(remaining)
+                return
+
+    def _process_normal_text(self, text: str) -> None:
+        """Process normal text, looking for think tags and tool_call tags."""
+        remaining = text
+        # Strip leading "thought" artifact (common with Gemma models) at the start of the response
+        if not self._all_parts and not self._has_reasoning:
+            lower_remaining = remaining.lower()
+            if "thought".startswith(lower_remaining) and len(lower_remaining) < 7:
+                self._pending_buf = remaining
+                return
+            if lower_remaining.startswith("thought"):
+                length_to_strip = 7
+                while length_to_strip < len(remaining) and remaining[length_to_strip].isspace():
+                    length_to_strip += 1
+                remaining = remaining[length_to_strip:]
+
+        while remaining:
+            # Find earliest think tag or tool_call tag
+            think_pos, think_tag = _find_earliest_tag(remaining, _OPEN_TAGS)
+            tool_pos, tool_tag = _find_earliest_tag(remaining, _ALL_OPEN_TAGS)
+
+            # Determine which tag comes first
+            best_position = len(remaining)
+            best_tag = ""
+            tag_type = ""
+            associated_close_tag = ""
+
+            if think_tag and think_pos < best_position:
+                best_position = think_pos
+                best_tag = think_tag
+                tag_type = "think"
+
+            if tool_tag and tool_pos < best_position:
+                best_position = tool_pos
+                best_tag = tool_tag
+                tag_type = "tool"
+                # Look up the close tag for this tool tag
+                for open_tag, close_tag, _ in _TAG_CONFIG:
+                    if open_tag == tool_tag:
+                        associated_close_tag = close_tag
+                        break
+
+            if not best_tag:
+                # No tags found, emit all as text
+                buffered = self._try_buffer_partial(remaining, _ALL_OPEN_TAGS, self._route_text)
+                if not buffered:
+                    self._route_text(remaining)
+                return
+
+            # Emit text before tag
+            if best_position:
+                self._route_text(remaining[:best_position])
+
+            if tag_type == "think":
+                self._in_think_tag = True
+                remaining = remaining[best_position + len(best_tag) :]
+                # Process remaining text (may contain close tag)
+                if remaining:
+                    self._process_think_text(remaining)
+                return
+
+            # tool_call handling
+            tool_end_position = remaining.find(associated_close_tag, best_position)
+            if tool_end_position != -1:
+                remaining = remaining[tool_end_position + len(associated_close_tag) :]
+            else:
+                self._pending_buf = remaining[best_position:]
+                return
+
+    def _try_buffer_partial(
+        self,
+        text: str,
+        tags: list[str],
+        emit_fn: Callable[[str], None],
+    ) -> bool:
+        """If *text* ends with a prefix of any tag, buffer that prefix and
+        emit the rest via *emit_fn*. Returns True if buffering occurred."""
+        for tag in tags:
+            max_prefix = min(len(tag) - 1, len(text))
+            for prefix_len in range(max_prefix, 0, -1):
+                if text.endswith(tag[:prefix_len]):
+                    if len(text) > prefix_len:
+                        emit_fn(text[:-prefix_len])
+                    self._pending_buf = text[-prefix_len:]
+                    return True
+        return False
+
+    def _route_text(self, text: str) -> None:
+        """Append text to the current visible markdown segment."""
+        if not text:
+            return
+        if self._has_reasoning and self._active_thought_bubble and not self._active_thought_bubble._collapsed:
+            self._active_thought_bubble.collapse()
+        self._text_since_last_thought = True
+        self._clean_parts.append(text)
+        self._all_parts.append(text)
+        self._token_count += 1
+        self._schedule_render()
+
+    def _route_reasoning(self, text: str) -> None:
+        """Append text to the active thought bubble.
+
+        If text was already output since the last thought, mount a fresh bubble
+        so each thought block gets its own collapsible rather than merging all
+        reasoning into a single one.
+        """
+        if not text:
+            return
+        if not text.strip() and not self._has_reasoning:
+            return
+        if self._text_since_last_thought:
+            # Freeze current markdown and create new segment for post-thought text
+            self._freeze_current_segment()
+            new_bubble = ThoughtBubble()
+            new_md = CustomMarkdown("")
+            self._markdown_segments.append(new_md)
+            self._markdown = new_md
+            # Mount thought bubble then new markdown, both after current content
+            self.mount(new_bubble, new_md)
+            self._active_thought_bubble = new_bubble
+            self._text_since_last_thought = False
+        self._has_reasoning = True
+        self._active_thought_bubble.append_text(text)
+
+    def append_reasoning(self, delta: str) -> None:
+        """Public API: route reasoning_content field (DeepInfra) to thought bubble."""
+        self.remove_loading()
+        self._route_reasoning(delta)
+
+    # ── Inline tool widgets ───────────────────────────────────────────────────
+
+    def _freeze_current_segment(self) -> None:
+        """Flush pending text into the active markdown and reset the part buffer."""
+        current_text = "".join(self._clean_parts).strip()
+        if current_text:
+            self.run_worker(
+                self._markdown.update(_clean_latex_shorthand(current_text)),
+                group="md_render",
+                exclusive=True,
+            )
+        self._clean_parts = []
+
+    def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
+        """Mount a placeholder status line for a tool call that is still streaming arguments."""
+        self.remove_loading()
+        if self._has_reasoning and self._active_thought_bubble and not self._active_thought_bubble._collapsed:
+            self._active_thought_bubble.collapse()
+        self._text_since_last_thought = True
+        self._freeze_current_segment()
+
+        status = InlineToolStatus(f"⚙ {tool_name} [dim]…[/dim]")
+        self._tool_status_by_index[index] = status
+        self._tool_names_by_index[index] = tool_name
+        if tool_call_id:
+            self._tool_status_by_id[tool_call_id] = status
+        self._last_status_widget = status
+
+        new_md = CustomMarkdown("")
+        self._markdown_segments.append(new_md)
+        self._markdown = new_md
+
+        self.mount(status, new_md)
+
+    def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
+        """Re-label a streaming tool placeholder with a live token count.
+
+        While the model generates a tool call's arguments the placeholder
+        would otherwise sit static for the whole generation window — tens of
+        seconds for large payloads — and look hung. The running token estimate
+        proves the stream is alive. Once execution starts, ``add_inline_status``
+        replaces it with the real argument summary.
+        """
+        status = self._tool_status_by_index.get(index)
+        if status is None or self._finalized:
+            return
+        tool_name = self._tool_names_by_index.get(index, "")
+        status.update(f"⚙ {tool_name} … [dim]{token_estimate:,} tok[/dim]")
+
+    def update_tool_call_generating(self, index: int, elapsed_seconds: float) -> None:
+        """Re-label a streaming tool placeholder with an elapsed-time indicator.
+
+        Fallback for providers (e.g. oMLX) that buffer the whole tool-call
+        payload into one SSE chunk: no incremental deltas means no token count
+        to tick, so show wall-clock generation time instead. Same lifecycle as
+        ``update_tool_call_progress``.
+        """
+        status = self._tool_status_by_index.get(index)
+        if status is None or self._finalized:
+            return
+        tool_name = self._tool_names_by_index.get(index, "")
+        status.update(f"⚙ {tool_name} … [dim]generating ({elapsed_seconds:.0f}s)[/dim]")
+
+    def add_inline_status(
+        self, tool_name: str, description: str, arguments: str, index: int = -1, tool_call_id: str | None = None
+    ) -> None:
+        """Update an existing placeholder (by index or ID) or mount a new status line."""
+        self.remove_loading()
+        if self._has_reasoning and self._active_thought_bubble and not self._active_thought_bubble._collapsed:
+            self._active_thought_bubble.collapse()
+        self._text_since_last_thought = True
+
+        display_args = _format_tool_args(tool_name, arguments)
+        label = f"⚙ {tool_name}{display_args}"
+        if description:
+            label += f" — {description}"
+
+        # Update the placeholder created by add_tool_placeholder if we have one
+        existing = None
+        if index >= 0:
+            existing = self._tool_status_by_index.pop(index, None)
+        if existing is None and tool_call_id:
+            existing = self._tool_status_by_id.get(tool_call_id)
+
+        if existing is not None:
+            existing.update(label)
+            if tool_call_id:
+                self._tool_status_by_id[tool_call_id] = existing
+            self._last_status_widget = existing
+            return
+
+        # No placeholder — create the widget now (e.g. execution started without prior streaming)
+        self._freeze_current_segment()
+        status = InlineToolStatus(label)
+        if index >= 0:
+            self._tool_status_by_index[index] = status
+        if tool_call_id:
+            self._tool_status_by_id[tool_call_id] = status
+        self._last_status_widget = status
+
+        new_md = CustomMarkdown("")
+        self._markdown_segments.append(new_md)
+        self._markdown = new_md
+
+        self.mount(status, new_md)
+
+    def add_inline_result(
+        self,
+        tool_name: str,
+        content: str,
+        description: str,
+        arguments: str,
+        consecutive_failures: int,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """Mount a tool-result widget inline directly below the corresponding tool call status if found."""
+        self._last_status_widget = None  # Prevent further updates to the previous status
+        msg = ToolResultMessage(tool_name, content, description, arguments, consecutive_failures)
+
+        existing_status = self._tool_status_by_id.pop(tool_call_id, None) if tool_call_id else None
+        if existing_status is not None and existing_status.parent is not None:
+            self.mount(msg, after=existing_status)
+        elif self._markdown.parent is not None:
+            self.mount(msg, before=self._markdown)
+        else:
+            self.mount(msg)
+
+    def on_mount(self) -> None:
+        """Ensure markdown content and copy buttons are rendered when mounted."""
+        if self._finalized or self._clean_parts or self._all_parts:
+            self._schedule_finalized_render()
+
+    def _schedule_finalized_render(self) -> None:
+        remaining_text = _clean_latex_shorthand("".join(self._clean_parts)).strip()
+
+        async def _update_and_inject() -> None:
+            if remaining_text:
+                await self._markdown.update(remaining_text)
+            # Inject copy buttons into every markdown segment
+            for markdown_widget in self._markdown_segments:
+                for child_widget in list(markdown_widget.walk_children()):
+                    if isinstance(child_widget, MarkdownFence) and child_widget.code:
+                        parent_widget = child_widget.parent
+                        if parent_widget is not None:
+                            sibling_widgets = list(parent_widget.children)
+                            if child_widget in sibling_widgets:
+                                fence_index = sibling_widgets.index(child_widget)
+                                if fence_index > 0 and isinstance(sibling_widgets[fence_index - 1], CopyCodeButton):
+                                    continue
+                            with suppress(Exception):
+                                await parent_widget.mount(CopyCodeButton(child_widget.code), before=child_widget)
+
+        self.run_worker(_update_and_inject(), group="md_finalize", exclusive=True)
+
+    # ── Finalise ──────────────────────────────────────────────────────────────
+
+    def finalize(self) -> None:
+        """Render final markdown and inject copy buttons above each code fence.
+
+        Also flushes any buffered think-tag text (_pending_buf) so it isn't
+        silently dropped if the stream ended mid-tag (e.g. on error).
+        """
+        self._finalized = True
+        self.remove_loading()
+        self.hide_generating()
+
+        was_thinking = self._in_think_tag
+        # Explicitly end thinking state without injecting a literal closing tag into display
+        if self._in_think_tag:
+            self._in_think_tag = False
+
+        # Flush any buffered partial tag text before finalizing
+        if self._pending_buf:
+            is_tag_content = (
+                self._pending_buf.startswith("<tool_call>")
+                or self._pending_buf.startswith("<tool_call|>")
+                or any(known_tag.startswith(self._pending_buf) for known_tag in _ALL_KNOWN_TAGS)
+            )
+            if not is_tag_content:
+                if was_thinking:
+                    self._route_reasoning(self._pending_buf)
+                else:
+                    self._route_text(self._pending_buf)
+            self._pending_buf = ""
+
+        # Collapse the active thought bubble if thinking has finished
+        if self._active_thought_bubble and not self._active_thought_bubble._collapsed:
+            self._active_thought_bubble.collapse()
+
+        has_tools_or_status = any(isinstance(child, (InlineToolStatus, ToolResultMessage)) for child in self.children)
+        if not self._all_parts and not self._has_reasoning and not has_tools_or_status:
+            self.remove()
+            return
+
+        # Full text across all segments (for copy-all via AssistantLabel)
+        self._clean_text = _clean_latex_shorthand("".join(self._all_parts)).strip()
+        self._schedule_finalized_render()
