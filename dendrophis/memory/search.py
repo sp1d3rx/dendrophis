@@ -54,6 +54,10 @@ class MemorySearcher:
         query_tokens = re.findall(r"[a-z0-9]+", query.lower())
         ngram_size = 1 if len(query_tokens) < 2 else 2
         query_ngrams = Counter(self._tokens_to_ngrams(query_tokens, ngram_size))
+        # Substring signal: "dogfood" must match "dogfooding". Exact-token
+        # ngrams miss morphological variants, which is exactly the case a
+        # short keyword query hits most often.
+        query_substrings = {token for token in query_tokens if len(token) >= 4}
         reference_now = datetime.now()
 
         scored: list[tuple[float, MemoryEntry, str]] = []
@@ -69,14 +73,29 @@ class MemorySearcher:
                         vec_score = float(np.dot(query_vec, entry_vec) / (query_norm * entry_norm))
 
             ngram_score = self._ngram_similarity_with_counter(query_ngrams, entry.content, ngram_size)
+            substring_score = self._substring_coverage(query_substrings, entry.content)
             recency_score = self._recency_score(entry.created_at, now=reference_now)
             usage_score = min(entry.score / 10.0, 1.0)
 
             if has_matching_vector:
-                final_score = 0.70 * vec_score + 0.20 * ngram_score + 0.05 * recency_score + 0.05 * usage_score
+                lexical_score = max(ngram_score, substring_score)
+                # A literal substring hit is strong evidence the memory is
+                # about the query; short-query embeddings are noisy enough
+                # (unrelated memories can score 0.58 cosine) that a fixed
+                # 0.20 lexical weight lets noise win. Scale lexical weight
+                # up with substring coverage so exact-ish matches dominate.
+                vector_weight = 0.70 - 0.35 * substring_score
+                lexical_weight = 0.20 + 0.35 * substring_score
+                final_score = (
+                    vector_weight * vec_score
+                    + lexical_weight * lexical_score
+                    + 0.05 * recency_score
+                    + 0.05 * usage_score
+                )
                 method = "hybrid"
             else:
-                final_score = 0.90 * ngram_score + 0.07 * recency_score + 0.03 * usage_score
+                lexical_score = max(ngram_score, substring_score)
+                final_score = 0.90 * lexical_score + 0.07 * recency_score + 0.03 * usage_score
                 method = "ngram"
 
             if final_score >= min_score:
@@ -86,6 +105,52 @@ class MemorySearcher:
         return [
             MemorySearchResult(memory=entry, score=round(score, 4), method=method)
             for score, entry, method in scored[:limit]
+        ]
+
+    def search_semantic(
+        self,
+        query: str,
+        limit: int = 5,
+        project_id: str | None = None,
+        tag: str | None = None,
+        source: str | None = None,
+        min_score: float = 0.0,
+        project_ids: list[str] | None = None,
+    ) -> list[MemorySearchResult] | None:
+        """Pure embedding cosine search — no ngram/recency mixing.
+
+        Returns None when the query cannot be embedded (no embedder, or the
+        embedder endpoint is down), so callers can distinguish "embeddings
+        unavailable" from "nothing matched". Entries without a stored vector
+        are skipped. Scores are raw cosine similarity in [-1, 1].
+        """
+        query_vec = self._store.compute_embedding(query)
+        if query_vec is None or float(np.linalg.norm(query_vec)) == 0:
+            return None
+
+        candidates = self._store.list_memories(
+            project_id=project_id,
+            source=source,
+            tag=tag,
+            limit=500,
+            project_ids=project_ids,
+        )
+        if not candidates:
+            return []
+
+        scored: list[tuple[float, MemoryEntry]] = []
+        for entry in candidates:
+            if entry.embedding_blob is None:
+                continue
+            entry_vec = _blob_to_vector(entry.embedding_blob)
+            similarity = self._store.cosine_similarity(query_vec, entry_vec)
+            if similarity >= min_score:
+                scored.append((similarity, entry))
+
+        scored.sort(key=lambda scored_tuple: scored_tuple[0], reverse=True)
+        return [
+            MemorySearchResult(memory=entry, score=round(score, 4), method="semantic")
+            for score, entry in scored[:limit]
         ]
 
     def search_by_tag(
@@ -141,6 +206,19 @@ class MemorySearcher:
         actual_size = 1 if len(query_tokens) < ngram_size else ngram_size
         query_ngrams = Counter(MemorySearcher._tokens_to_ngrams(query_tokens, actual_size))
         return MemorySearcher._ngram_similarity_with_counter(query_ngrams, content, actual_size)
+
+    @staticmethod
+    def _substring_coverage(query_substrings: set[str], content: str) -> float:
+        """Fraction of query tokens (len >= 4) found as substrings of content.
+
+        Catches morphological variants exact-token ngrams miss: "dogfood"
+        matches "dogfooding", "scroll" matches "scrolling".
+        """
+        if not query_substrings:
+            return 0.0
+        content_lower = content.lower()
+        matched = sum(1 for token in query_substrings if token in content_lower)
+        return matched / len(query_substrings)
 
     @staticmethod
     def _ngram_similarity_with_counter(query_ngrams: Counter[str], content: str, ngram_size: int) -> float:

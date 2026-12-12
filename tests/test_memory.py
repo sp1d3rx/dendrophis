@@ -281,6 +281,57 @@ class TestMemoryStoreEmbeddingsAndSearch:
         assert len(results_project) == 1
         assert results_project[0].memory.project_id == "project_one"
 
+    def test_substring_coverage_matches_morphological_variants(self):
+        """ "dogfood" must match "dogfooding" — exact-token ngrams miss this."""
+        coverage = MemorySearcher._substring_coverage
+        assert coverage({"dogfood"}, 'user says "dogfooding step"') == 1.0
+        assert coverage({"dogfood"}, "unrelated caveman style memory") == 0.0
+        # Partial coverage: only some query tokens present
+        assert coverage({"dogfood", "zebra"}, "dogfooding step") == 0.5
+        # The >= 4 char gate lives in search(), which filters query tokens
+        # before calling this; an already-filtered short token simply never
+        # reaches here, and an empty set scores 0.
+        assert coverage(set(), "anything") == 0.0
+
+    def test_substring_match_outranks_semantic_noise(self, tmp_path):
+        """A literal substring hit must beat a higher-cosine but unrelated memory.
+
+        Regression: short-query embeddings are noisy (unrelated memories can
+        score ~0.58 cosine), so a fixed lexical weight let noise rank above
+        the memory that actually contains the query term.
+        """
+        store = MemoryStore(str(tmp_path / "rank.db"))
+
+        class NoiseEmbedder(BaseEmbedder):
+            """Gives the unrelated memory a high cosine, the target a low one."""
+
+            def embed(self, text: str) -> np.ndarray | None:
+                if text == "dogfood":
+                    return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                return None
+
+            @property
+            def dimension(self) -> int:
+                return 3
+
+            @property
+            def name(self) -> str:
+                return "noise"
+
+        store.embedder = NoiseEmbedder()
+        # Target scores high cosine via a matching embedding; noise scores low.
+        target_vector = np.array([0.9, 0.1, 0.0], dtype=np.float32)
+        noise_vector = np.array([0.1, 0.9, 0.0], dtype=np.float32)
+        target = store.save_memory(content='user says "dogfooding step"', embedding=target_vector)
+        noise = store.save_memory(content="unrelated caveman style memory", embedding=noise_vector)
+
+        searcher = MemorySearcher(store)
+        results = searcher.search("dogfood", limit=2)
+        ranked_ids = [result.memory.id for result in results]
+        # The memory containing "dogfood" ranks first despite lower cosine.
+        assert ranked_ids[0] == target.id
+        assert noise.id in ranked_ids
+
 
 class TestMemoryEmbedders:
     """Consolidated tests for NullEmbedder, SpacyEmbedder, OpenAIEmbedder, and factory."""
