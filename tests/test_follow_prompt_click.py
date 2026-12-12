@@ -1,0 +1,161 @@
+"""End-to-end pilot test: the FollowPrompt banner must be clickable and snap to bottom."""
+
+from __future__ import annotations
+
+import pytest
+from textual.app import App, ComposeResult
+from textual.widgets import Static
+
+from dendrophis.ui.widgets.chat.message_widgets import UserMessage
+from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
+
+
+class _TrackingChat(ChatView):
+    """ChatView that records every follow check outcome."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.check_log: list[tuple[int, int, int, bool]] = []
+
+    def _do_scroll(self) -> None:
+        super()._do_scroll()
+        self.check_log.append(
+            (
+                self.scroll_offset.y,
+                self.virtual_size.height,
+                self.size.height,
+                self._at_bottom(),
+            )
+        )
+
+
+class _ChatApp(App):
+    def compose(self) -> ComposeResult:
+        yield _TrackingChat()
+
+
+@pytest.mark.asyncio
+async def test_banner_click_snaps_to_bottom():
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(30):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+
+        # User scrolls up to read scrollback
+        chat.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        assert chat.scroll_offset.y == 0
+
+        # Content grows while scrolled up -> banner appears
+        chat._follow_scroll_end()
+        await pilot.pause()
+        assert chat._follow_prompt is not None
+        banner = chat._follow_prompt
+        assert banner.region.height > 0, "banner has no rendered region — unclickable"
+
+        # Click it
+        await pilot.click(FollowPrompt)
+        await pilot.pause()
+        assert chat._follow_prompt is None, "banner still showing after click"
+        assert chat.scroll_offset.y > 0, "did not snap to bottom"
+
+
+@pytest.mark.asyncio
+async def test_banner_visible_while_scrolled_up():
+    """Banner must remain in the visible region even as content grows below."""
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(30):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+
+        chat.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        chat._follow_scroll_end()
+        await pilot.pause()
+
+        banner = chat._follow_prompt
+        assert banner is not None
+        # Viewport is 12 tall; docked banner should sit inside it
+        assert banner.region.y < 12, f"banner region {banner.region} outside viewport"
+
+        # Grow more content; banner region must stay visible
+        for line_index in range(10):
+            chat.mount(Static(f"more {line_index}"))
+        await pilot.pause()
+        assert chat._follow_prompt is banner
+        assert banner.region.y < 12, f"banner pushed out: {banner.region}"
+
+
+@pytest.mark.asyncio
+async def test_follow_continues_through_thought_bubble_reveal():
+    """A thought bubble popping open must not break auto-follow.
+
+    Regression: the bubble reveals via display:none->block with no text
+    delta, so the delta-driven follow check never fired and the chat
+    stopped tracking new content.
+    """
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(20):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+
+        # Start streaming: bubble with thought content gets revealed
+        chat.start_assistant_message(model_id="test", loading=False)
+        bubble = chat._active_bubble
+        assert bubble is not None
+        await pilot.pause()  # let the bubble mount and lay out
+        offset_before = chat.scroll_offset.y
+        bubble.append_reasoning("thinking hard about the problem at hand")
+        await pilot.pause(0.05)
+        await pilot.pause(0.05)
+        await pilot.pause(0.05)
+        await pilot.pause(0.05)  # 0.05s flush timer fires; bubble reveals
+        await pilot.pause()  # post-layout follow check runs
+
+        # The bubble should now be visible and the view pinned to the bottom
+        assert bubble._thought_bubble.styles.display == "block"
+        assert chat.scroll_offset.y >= offset_before, f"scrolled backwards: {offset_before} -> {chat.scroll_offset.y}"
+        assert chat._at_bottom(), (
+            f"lost follow: offset={chat.scroll_offset.y}, "
+            f"virtual={chat.virtual_size.height}, viewport={chat.size.height}"
+        )
+        assert chat._follow_prompt is None, "banner shown despite following"
+
+
+@pytest.mark.asyncio
+async def test_follow_continues_through_waiting_indicator():
+    """Mounting the generating/waiting indicator must keep auto-follow."""
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(20):
+            chat.mount(UserMessage(f"line {line_index} " + "x" * 30))
+        await pilot.pause()
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+
+        chat.start_assistant_message(model_id="test", loading=True)
+        bubble = chat._active_bubble
+        assert bubble is not None
+        await pilot.pause()  # let the bubble mount and lay out
+        offset_before = chat.scroll_offset.y
+        # Provider goes silent -> 'generating (Ns)' indicator mounts
+        bubble.show_generating(3.0)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+
+        assert chat.scroll_offset.y >= offset_before, f"scrolled backwards: {offset_before} -> {chat.scroll_offset.y}"
+        assert chat._at_bottom(), (
+            f"lost follow: offset={chat.scroll_offset.y}, "
+            f"virtual={chat.virtual_size.height}, viewport={chat.size.height}"
+        )
+        assert chat._follow_prompt is None

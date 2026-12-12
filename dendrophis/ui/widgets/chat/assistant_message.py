@@ -11,6 +11,7 @@ from contextlib import suppress
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
+from textual.message import Message
 from textual.widgets.markdown import MarkdownFence
 
 from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
@@ -41,6 +42,14 @@ class AssistantMessage(Vertical):
     conversation flow (text → tool → result → text) is visible without
     scrolling away from the response.
     """
+
+    class ContentRevealed(Message):
+        """Posted when previously hidden content becomes visible.
+
+        ChatView listens so scroll-follow is re-evaluated after layout
+        settles — otherwise a growing thought bubble or waiting indicator
+        can silently break auto-follow.
+        """
 
     DEFAULT_CSS = """
     AssistantMessage {
@@ -122,10 +131,14 @@ class AssistantMessage(Vertical):
         """
         if self._finalized:
             return
-        if self._generating_status is None:
+        was_hidden = self._generating_status is None
+        if was_hidden:
             self._generating_status = InlineToolStatus("")
             self.mount(self._generating_status)
         self._generating_status.update(f"⋯ generating [dim]({silent_seconds:.0f}s)[/dim]")
+        if was_hidden:
+            # New visible content: let the chat re-evaluate scroll-follow.
+            self.post_message(self.ContentRevealed())
 
     def hide_generating(self) -> None:
         if self._generating_status is not None:

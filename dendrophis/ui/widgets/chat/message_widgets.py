@@ -154,6 +154,9 @@ class ThoughtBubble(VerticalScroll):
             self._flush_thought()
         self._update_display_state()
 
+    class ContentRevealed(Message):
+        """Posted when the bubble becomes visible, so parents re-evaluate follow."""
+
     def _flush_thought(self) -> None:
         self._flush_pending = False
         if not self.is_mounted or not self._parts:
@@ -161,6 +164,7 @@ class ThoughtBubble(VerticalScroll):
         joined = "".join(self._parts)
         if not joined.strip():
             return
+        was_hidden = self.styles.display != "block"
         self.styles.display = "block"
         if not self._collapsed:
             self.query_one("#thought-header", Static).update("🧠 [bold]Thinking...[/bold]")
@@ -174,17 +178,27 @@ class ThoughtBubble(VerticalScroll):
             self.scroll_end(animate=False)
         else:
             self.query_one("#thought-text", Static).update(joined)
+        if was_hidden:
+            # Bubble up so the chat can re-evaluate scroll-follow once the
+            # newly visible bubble has been laid out.
+            self.post_message(self.ContentRevealed())
 
     def append_text(self, text: str) -> None:
         self._parts.append(text)
         if not text.strip() and len(self._parts) == 1:
             return
 
+        was_hidden = self.styles.display != "block"
         self.styles.display = "block"
         self._collapsed = False
 
         if not self.is_mounted:
             return
+
+        if was_hidden:
+            # First reveal: notify immediately so the chat can keep following;
+            # the throttled flush will render the content a moment later.
+            self.post_message(self.ContentRevealed())
 
         if not self._flush_pending:
             self._flush_pending = True

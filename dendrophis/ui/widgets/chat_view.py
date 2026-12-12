@@ -118,6 +118,42 @@ class ChatView(VerticalScroll):
         self._scroll_pending = False
         self._follow_scroll_end()
 
+    def on_resize(self) -> None:
+        """Layout changed (widget grew/shrank, terminal resized): re-evaluate follow."""
+        self._schedule_follow_check()
+
+    def on_assistant_message_content_revealed(self) -> None:
+        """Waiting/generating indicator just appeared inside a bubble."""
+        self._follow_if_streaming()
+
+    def on_thought_bubble_content_revealed(self) -> None:
+        """Thought bubble just became visible: keep following if we were."""
+        self._follow_if_streaming()
+
+    def _follow_if_streaming(self) -> None:
+        """Follow newly revealed content, but only while a turn is streaming.
+
+        Reveal events fire when layout has not yet grown virtual_size, so
+        the _at_bottom() check would read stale geometry and wrongly bail
+        out. During streaming the user is expected to be following, so we
+        scroll directly; the post-layout _do_scroll check then verifies.
+        """
+        if self._active_bubble is not None:
+            self._hide_follow_prompt()
+            self.scroll_end(animate=False)
+        self._schedule_follow_check()
+
+    def _schedule_follow_check(self) -> None:
+        """Defer one follow check until after layout settles.
+
+        Mounting or revealing widgets (thought bubble, waiting indicator)
+        changes virtual_size only after layout; checking immediately would
+        read stale geometry and wrongly conclude we are no longer at the
+        bottom. call_after_refresh runs once the pending refresh (and its
+        layout pass) has completed.
+        """
+        self.call_after_refresh(self._do_scroll)
+
     def _at_bottom(self) -> bool:
         """True when the viewport shows the last content line (no slack).
 
