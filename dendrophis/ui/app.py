@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from textual.app import App
+from textual.notifications import SeverityLevel
 
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.events import (
@@ -78,6 +79,31 @@ class DendrophisApp(App):
         # Also write to screen debug log if it exists (for backward compatibility)
         elif self._debug_log_screen:
             self._debug_log_screen.write(message)
+
+    def notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity: SeverityLevel = "information",
+        timeout: float | None = None,
+        markup: bool = True,
+    ) -> None:
+        """Show a toast and mirror it into the debug log.
+
+        Toasts auto-dismiss, so anything worth seeing must also be recorded.
+        Mirroring here (the single interception point every notify() passes
+        through) keeps all call sites unchanged. The docked debug widget is
+        hidden by default, so this never forces the debug panel open; the
+        lines are there when the user toggles it (ctrl+shift+d).
+        """
+        super().notify(message, title=title, severity=severity, timeout=timeout, markup=markup)
+        self._mirror_notification_to_debug_log(message, severity)
+
+    def _mirror_notification_to_debug_log(self, message: str, severity: SeverityLevel) -> None:
+        """Record a toast in the debug log with a greppable severity prefix."""
+        notification_prefix = f"[NOTIFY {severity.upper()}]" if severity != "information" else "[NOTIFY]"
+        self._on_debug_log(f"{notification_prefix} {message}")
 
     def _update_title(self) -> None:
         """Update the title bar with session ID and model name."""
