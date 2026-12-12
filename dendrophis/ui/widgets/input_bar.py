@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from textual.events import Key
+from textual.events import Focus, Key
 from textual.message import Message
 from textual.widgets import OptionList, TextArea
 
@@ -189,6 +189,18 @@ class InputBar(TextArea):
 
     def on_descendant_blur(self) -> None:
         self._close_autocomplete()
+
+    def _on_focus(self, event: Focus) -> None:
+        """Announce that the user is now typing in the input line.
+
+        Textual's Focus event does not bubble, so post a bubbling message
+        that ancestors (MainScreen -> ChatView) can react to.
+        """
+        super()._on_focus(event)
+        self.post_message(self.Focused())
+
+    class Focused(Message):
+        """Posted when the input line gains focus."""
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Detect @ or / prefix and trigger autocomplete."""
