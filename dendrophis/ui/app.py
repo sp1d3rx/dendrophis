@@ -10,6 +10,7 @@ from typing import ClassVar
 from textual.app import App
 from textual.notifications import SeverityLevel
 
+from dendrophis import __version__
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.events import (
     AuthFailedEvent,
@@ -109,7 +110,7 @@ class DendrophisApp(App):
         """Update the title bar with session ID and model name."""
         short_id = self._session.session_id[:8]
         model = self._session.config.llm.model.split("/")[-1][:40]
-        self.title = f"Dendrophis [{short_id}]"
+        self.title = f"Dendrophis v{__version__} [{short_id}]"
         self.sub_title = model
 
     async def on_mount(self) -> None:

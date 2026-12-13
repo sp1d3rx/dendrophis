@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
+from dendrophis import __version__
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.events import (
     AppendApprovalEvent,
@@ -533,8 +534,8 @@ class AnsiApp:
         short_id = self._session.session_id[:8]
         prompt_source = self._system_prompt_source or "default"
         self._writeln(
-            f"{BOLD}{CYAN}Dendrophis{RESET} {DIM}[{short_id}] · {model_short} · prompt:{prompt_source} · "
-            f"/help for commands{RESET}"
+            f"{BOLD}{CYAN}Dendrophis{RESET} v{__version__} {DIM}[{short_id}] · {model_short} · "
+            f"prompt:{prompt_source} · /help for commands{RESET}"
         )
 
         if self._enable_web:
