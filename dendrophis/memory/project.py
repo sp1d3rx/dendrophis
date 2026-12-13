@@ -276,6 +276,7 @@ _PRIMER_EXCLUDED_NAME_PATTERNS = (
     "*~",
     ".DS_Store",
     "Thumbs.db",
+    "*-findings.md",  # local review/audit notes, gitignored
 )
 
 _PRIMER_EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"})

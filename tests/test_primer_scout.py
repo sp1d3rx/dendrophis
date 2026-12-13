@@ -745,6 +745,7 @@ def test_is_excluded_from_primer_patterns():
     assert is_excluded_from_primer(".DS_Store")
     assert is_excluded_from_primer("dendrophis/__pycache__/client.cpython-313.pyc")
     assert is_excluded_from_primer("node_modules/pkg/index.js")
+    assert is_excluded_from_primer("12-12-panels-review-findings.md")
 
     # Real source files are never excluded.
     assert not is_excluded_from_primer("dendrophis/session/primer.py")
