@@ -26,15 +26,17 @@ class CostPanel(TextPanel):
         self._model_loaded: bool = False
 
     def on_mount(self) -> None:
-        super().on_mount()
+        # Standard order: bind events, seed local cache, then let the base
+        # class do the first render — so the first render already shows real
+        # state instead of "Loading model data...".
         self._events = self._event_bus.bind(self)
-        # Initialize from current session state
         self._total_cost_usd = self._session.stats.total_cost_usd
         self._on_model_switched(
             ModelSwitchedEvent(
                 model_id=self._session.config.llm.model, context_window=self._session.config.llm.context_limit
             )
         )
+        super().on_mount()
 
     def on_unmount(self) -> None:
         self._events.unsubscribe_all()

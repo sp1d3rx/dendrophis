@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from dendrophis.ui.widgets.chat_view import _format_tool_args
+from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 
 
 def test_format_tool_args_bash() -> None:

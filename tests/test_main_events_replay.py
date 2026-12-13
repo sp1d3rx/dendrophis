@@ -295,7 +295,7 @@ def test_compaction_events_rendered_as_inline_tool_calls() -> None:
         CompactionFailedEvent,
         CompactionStartedEvent,
     )
-    from dendrophis.ui.widgets.chat_view import _format_tool_args
+    from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 
     host = make_host([])
     fake_chat = FakeChat()

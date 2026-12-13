@@ -239,6 +239,9 @@ class PermissionsConfig(ConfigModel):
     # Empty by default: tools that need confirmation declare it themselves
     # (BaseTool.requires_confirmation). Entries here add extra tools on top.
     require_confirmation: list[str] = field(default_factory=list)
+    # Tools explicitly set to "allow": run without a confirmation prompt even if
+    # the tool self-declares requires_confirmation. denied_tools still wins.
+    auto_approve_tools: list[str] = field(default_factory=list)
     bash: BashPermissions = field(default_factory=BashPermissions)
 
 

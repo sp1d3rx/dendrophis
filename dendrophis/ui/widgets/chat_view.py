@@ -2,19 +2,20 @@
 
 Container widget that owns the message deque, streaming scroll-follow
 gating, and the jump-to-latest banner. The widget classes it mounts live
-in the dendrophis.ui.widgets.chat package; this module re-exports them so
-existing imports keep working."""
+in the dendrophis.ui.widgets.chat package; this module re-exports the
+public ones so existing imports keep working."""
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from textual.containers import VerticalScroll
 from textual.message import Message
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
-from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
+from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 from dendrophis.ui.widgets.chat.message_widgets import (
     AssistantLabel,
     CopyCodeButton,
@@ -25,36 +26,10 @@ from dendrophis.ui.widgets.chat.message_widgets import (
     ThoughtBubble,
     UserMessage,
 )
-from dendrophis.ui.widgets.chat.streaming_tags import (
-    _ALL_CLOSE_TAGS,
-    _ALL_KNOWN_TAGS,
-    _ALL_OPEN_TAGS,
-    _CLOSE_TAGS,
-    _OPEN_TAGS,
-    _TAG_CONFIG,
-    _THINK_TAG_PAIRS,
-    _TOOL_TAG_PAIRS,
-    _find_earliest_tag,
-)
 from dendrophis.ui.widgets.chat.system_widgets import ErrorMessage, HintBanner, SystemMessage
-from dendrophis.ui.widgets.chat.text_cleaning import (
-    _CODE_SPAN_RE,
-    _LATEX_SHORTHAND_REPLACEMENTS,
-    _clean_latex_shorthand,
-)
 from dendrophis.ui.widgets.chat.tool_result_widgets import RetryStatus, ToolResultMessage
 
 __all__ = [
-    "_ALL_CLOSE_TAGS",
-    "_ALL_KNOWN_TAGS",
-    "_ALL_OPEN_TAGS",
-    "_CLOSE_TAGS",
-    "_CODE_SPAN_RE",
-    "_LATEX_SHORTHAND_REPLACEMENTS",
-    "_OPEN_TAGS",
-    "_TAG_CONFIG",
-    "_THINK_TAG_PAIRS",
-    "_TOOL_TAG_PAIRS",
     "AssistantLabel",
     "AssistantMessage",
     "ChatView",
@@ -70,14 +45,10 @@ __all__ = [
     "ThoughtBubble",
     "ToolResultMessage",
     "UserMessage",
-    "_clean_latex_shorthand",
-    "_escape_markup_value",
-    "_find_earliest_tag",
-    "_format_tool_args",
 ]
 
 if TYPE_CHECKING:
-    from textual.widgets import Static as TextualStatic
+    from textual.widget import Widget
 
 
 class ChatView(VerticalScroll):
@@ -94,6 +65,8 @@ class ChatView(VerticalScroll):
         pass
 
     MAX_SCROLLBACK = 100  # Maximum number of message widgets to keep
+    SCROLL_THROTTLE_SECONDS = 0.1  # Throttle for scroll_end during high-speed streaming
+    BOTTOM_SLACK_LINES = 3  # Slack tolerated when deciding the view is "at bottom"
 
     def __init__(self, max_scrollback: int = MAX_SCROLLBACK) -> None:
         super().__init__()
@@ -102,7 +75,7 @@ class ChatView(VerticalScroll):
         self._max_scrollback = max_scrollback
         # Deque of all mounted message widgets (excluding loading/retry/status)
         # Note: Do NOT use maxlen here, as we need to manually .remove() widgets from DOM
-        self._message_widgets: deque[TextualStatic] = deque()
+        self._message_widgets: deque[Widget] = deque()
         self._scroll_pending = False
         # Banner shown when content grows while the user reads scrollback.
         self._follow_prompt: FollowPrompt | None = None
@@ -120,12 +93,26 @@ class ChatView(VerticalScroll):
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
         if not self._scroll_pending:
             self._scroll_pending = True
-            self.set_timer(0.1, self._do_scroll)
+            self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._do_scroll)
 
     def _do_scroll(self) -> None:
         """Perform the actual scroll and reset pending flag."""
         self._scroll_pending = False
         self._follow_scroll_end()
+
+    def _on_active_bubble(self, operation: Callable[[AssistantMessage], None], *, scroll: bool = True) -> bool:
+        """Run operation on the active bubble while a turn is streaming.
+
+        Returns True when a bubble exists and the operation ran. With
+        scroll=True the view is also kept followed, for operations that
+        grow the log.
+        """
+        if self._active_bubble is None:
+            return False
+        operation(self._active_bubble)
+        if scroll:
+            self._throttled_scroll_end()
+        return True
 
     def on_resize(self) -> None:
         """Layout changed (widget grew/shrank, terminal resized): re-evaluate follow."""
@@ -176,8 +163,8 @@ class ChatView(VerticalScroll):
     def on_mouse_scroll_down(self, event) -> None:
         """Wheel scroll down: resume sticky once the view reaches the bottom.
 
-        The 3-line _at_bottom slack covers wheel ticks that land just short
-        of the true end.
+        The BOTTOM_SLACK_LINES tolerance in _at_bottom covers wheel ticks
+        that land just short of the true end.
         """
         self._rearm_follow_at_bottom()
 
@@ -213,13 +200,12 @@ class ChatView(VerticalScroll):
         self.call_after_refresh(self._do_scroll)
 
     def _at_bottom(self) -> bool:
-        """True when the viewport shows the last content line (no slack).
+        """True when the viewport is within BOTTOM_SLACK_LINES of the last content line.
 
-        A few lines of slack are tolerated so minor layout shifts while the
-        user is reading near the bottom do not disable auto-follow.
+        The slack keeps auto-follow stable against minor layout shifts while
+        the user reads near the bottom.
         """
-        slack_lines = 3
-        return self.scroll_offset.y + self.size.height >= self.virtual_size.height - slack_lines
+        return self.scroll_offset.y + self.size.height >= self.virtual_size.height - self.BOTTOM_SLACK_LINES
 
     def _follow_scroll_end(self, force: bool = False) -> None:
         """scroll_end, but only while the user is at (or near) the bottom.
@@ -228,37 +214,28 @@ class ChatView(VerticalScroll):
         auto-follow stops until they return to the bottom. New user actions
         (sending a message) and turn end pass ``force=True`` to jump back.
         """
-        if force:
+        if force or self._at_bottom():
             self._user_scrolled_away = False
             self._is_following = True
             self._hide_follow_prompt()
             self.scroll_end(animate=False)
-            return
-        if self._at_bottom():
-            self._user_scrolled_away = False
-            self._is_following = True
-            self._hide_follow_prompt()
-            self.scroll_end(animate=False)
-            return
-        if self._is_following:
+        elif self._is_following:
             # Sticky latch still set: the viewport is not at the bottom only
             # because of transient layout churn (a widget collapsing, a
             # refresh mid-flight). Stay pinned and re-check after layout
             # instead of flashing the banner for a geometry artifact.
             self.scroll_end(animate=False)
             self._schedule_follow_check()
-            return
-        # While the user reads scrollback, keep a "jump to latest" banner
-        # visible instead of silently growing content below the viewport.
-        # Reuse the single mounted banner; build a fresh one only when we
-        # have no reference or the reference is stale (removed without the
-        # cache being cleared, e.g. removal racing an async teardown) —
-        # mounting a second banner would collide on the 'follow-prompt' ID
-        # and Textual aborts the app (DuplicateIdsError).
-        if self._follow_prompt is not None and self._follow_prompt.is_mounted:
-            return
-        self._follow_prompt = self._make_follow_prompt()
-        self.mount(self._follow_prompt)
+        elif self._follow_prompt is None or not self._follow_prompt.is_mounted:
+            # While the user reads scrollback, keep a "jump to latest" banner
+            # visible instead of silently growing content below the viewport.
+            # Reuse the single mounted banner; build a fresh one only when
+            # the reference is stale (removed without the cache being cleared,
+            # e.g. removal racing an async teardown) — mounting a second
+            # banner would collide on the 'follow-prompt' ID and Textual
+            # aborts the app (DuplicateIdsError).
+            self._follow_prompt = self._make_follow_prompt()
+            self.mount(self._follow_prompt)
 
     def _make_follow_prompt(self) -> FollowPrompt:
         """Build the jump-to-latest banner (overridable for tests)."""
@@ -293,12 +270,15 @@ class ChatView(VerticalScroll):
             oldest = self._message_widgets.popleft()
             oldest.remove()
 
-    def add_user_message(self, text: str) -> None:
+    def _mount_message(self, widget: Widget, *, force: bool) -> None:
+        """Evict if needed, mount, track in the deque, and follow the bottom."""
         self._evict_if_needed()
-        message_widget = UserMessage(text)
-        self.mount(message_widget)
-        self._message_widgets.append(message_widget)
-        self._follow_scroll_end(force=True)
+        self.mount(widget)
+        self._message_widgets.append(widget)
+        self._follow_scroll_end(force=force)
+
+    def add_user_message(self, text: str) -> None:
+        self._mount_message(UserMessage(text), force=True)
 
     def start_assistant_message(self, model_id: str = "", loading: bool = True) -> None:
         self.remove_retry_status()
@@ -310,31 +290,24 @@ class ChatView(VerticalScroll):
         self.post_message(self.StreamingStarted())
 
     def append_text_delta(self, delta: str) -> None:
-        if self._active_bubble is not None:
-            self._active_bubble.append_delta(delta)
-            self._throttled_scroll_end()
+        self._on_active_bubble(lambda bubble: bubble.append_delta(delta))
 
     def append_reasoning_delta(self, delta: str) -> None:
-        if self._active_bubble is not None:
-            self._active_bubble.append_reasoning(delta)
-            self._throttled_scroll_end()
-
-    def append_reasoning(self, delta: str) -> None:
-        self.append_reasoning_delta(delta)
+        self._on_active_bubble(lambda bubble: bubble.append_reasoning(delta))
 
     def finish_assistant_message(self) -> None:
         if self._active_bubble is not None:
             self._active_bubble.finalize()
             self._active_bubble = None
         self.post_message(self.StreamingFinished())
-        self.set_timer(0.1, lambda: self._follow_scroll_end(force=True))
+        self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._force_follow)
+
+    def _force_follow(self) -> None:
+        """Jump back to the bottom when a turn ends (timer callback)."""
+        self._follow_scroll_end(force=True)
 
     def add_system_message(self, text: str) -> None:
-        self._evict_if_needed()
-        message_widget = SystemMessage(text)
-        self.mount(message_widget)
-        self._message_widgets.append(message_widget)
-        self._follow_scroll_end(force=True)
+        self._mount_message(SystemMessage(text), force=True)
 
     def add_hint(self, text: str, icon: str = "💡") -> None:
         """Mount a small dismissible hint banner at the bottom of the chat."""
@@ -360,37 +333,29 @@ class ChatView(VerticalScroll):
             self._throttled_scroll_end()
             return
         # Fallback: no active bubble — mount as a standalone sibling
-        self._evict_if_needed()
-        message_widget = ToolResultMessage(tool_name, content, description, arguments, consecutive_failures)
-        self.mount(message_widget)
-        self._message_widgets.append(message_widget)
-        self._follow_scroll_end()
+        self._mount_message(
+            ToolResultMessage(tool_name, content, description, arguments, consecutive_failures), force=False
+        )
 
     def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
         """Add a placeholder status line for a streaming tool call."""
-        if self._active_bubble:
-            self._active_bubble.add_tool_placeholder(index, tool_name, tool_call_id)
-            self._throttled_scroll_end()
+        self._on_active_bubble(lambda bubble: bubble.add_tool_placeholder(index, tool_name, tool_call_id))
 
     def update_tool_call_progress(self, index: int, token_estimate: int) -> None:
         """Show live token-count progress for a tool call whose args are still streaming."""
-        if self._active_bubble:
-            self._active_bubble.update_tool_call_progress(index, token_estimate)
+        self._on_active_bubble(lambda bubble: bubble.update_tool_call_progress(index, token_estimate), scroll=False)
 
     def update_tool_call_generating(self, index: int, elapsed_seconds: float) -> None:
         """Show elapsed-time progress for a tool call whose args are still streaming."""
-        if self._active_bubble:
-            self._active_bubble.update_tool_call_generating(index, elapsed_seconds)
+        self._on_active_bubble(lambda bubble: bubble.update_tool_call_generating(index, elapsed_seconds), scroll=False)
 
     def show_generating_status(self, silent_seconds: float) -> None:
         """Show a ticking 'generating (Ns)' line in the active bubble."""
-        if self._active_bubble:
-            self._active_bubble.show_generating(silent_seconds)
+        self._on_active_bubble(lambda bubble: bubble.show_generating(silent_seconds), scroll=False)
 
     def hide_generating_status(self) -> None:
         """Remove the 'generating (Ns)' line from the active bubble."""
-        if self._active_bubble:
-            self._active_bubble.hide_generating()
+        self._on_active_bubble(lambda bubble: bubble.hide_generating(), scroll=False)
 
     def add_tool_status(
         self,
@@ -406,15 +371,11 @@ class ChatView(VerticalScroll):
             self._throttled_scroll_end()
             return
         # Fallback: no active bubble — mount as a standalone sibling
-        self._evict_if_needed()
         display_args = _format_tool_args(tool_name, arguments)
         label = f"Calling tool: {tool_name}{display_args}"
         if description:
             label += f" ({description})"
-        message_widget = SystemMessage(label)
-        self.mount(message_widget)
-        self._message_widgets.append(message_widget)
-        self._follow_scroll_end()
+        self._mount_message(SystemMessage(label), force=False)
 
     def show_retry_status(self, message: str, delay: float) -> None:
         self.remove_retry_status()
@@ -434,11 +395,7 @@ class ChatView(VerticalScroll):
         if self._active_bubble:
             self._active_bubble.finalize()
             self._active_bubble = None
-        self._evict_if_needed()
-        message_widget = ErrorMessage(message)
-        self.mount(message_widget)
-        self._message_widgets.append(message_widget)
-        self._follow_scroll_end(force=True)
+        self._mount_message(ErrorMessage(message), force=True)
 
     def clear(self) -> None:
         self.remove_children()
@@ -446,3 +403,7 @@ class ChatView(VerticalScroll):
         self._retry_status = None
         self._follow_prompt = None
         self._message_widgets.clear()
+        # Fresh log: re-arm follow so new content is tracked from the bottom.
+        self._scroll_pending = False
+        self._user_scrolled_away = False
+        self._is_following = True

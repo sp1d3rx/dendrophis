@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from dendrophis.events import (
@@ -28,6 +29,10 @@ class StatusPanel(TextPanel):
 
     REFRESH_INTERVAL = 0.5  # Handle flashing via refresh interval
 
+    # Seconds per flash half-cycle; the flash phase is derived from the
+    # monotonic clock so render_value() stays idempotent.
+    _FLASH_HALF_CYCLE_SECONDS = REFRESH_INTERVAL
+
     def __init__(self, session: Session, event_bus: EventBus) -> None:
         super().__init__()
         self._event_bus = event_bus
@@ -37,15 +42,19 @@ class StatusPanel(TextPanel):
         self._streaming = False
         self._waiting_input = True
         self._tool_calling = False
-        self._flash_on = False
 
     def on_mount(self) -> None:
-        super().on_mount()  # Start refresh interval
         self._events = self._event_bus.bind(self)
+        super().on_mount()  # Start refresh interval
 
     def on_unmount(self) -> None:
         """Unsubscribe to prevent memory leaks."""
         self._events.unsubscribe_all()
+
+    def _on_refresh_tick(self) -> None:
+        """Drive the flash effect: the tick itself now lands on the opposite
+        clock phase, so re-rendering here flips the visible indicator color."""
+        self.update_value()
 
     @listen
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
@@ -103,10 +112,14 @@ class StatusPanel(TextPanel):
         self.update_value()
 
     def render_value(self) -> str:
-        """Render the status display."""
-        # Toggle flash state on each render if it was triggered by interval
-        self._flash_on = not self._flash_on
-        flash_on = self._flash_on
+        """Render the status display.
+
+        The flash phase is derived from the monotonic clock (not a mutable
+        flag flipped per render), so repeated renders at the same instant are
+        idempotent and the flash rate is stable regardless of how many
+        state-change events arrive between ticks.
+        """
+        flash_on = int(time.monotonic() / self._FLASH_HALF_CYCLE_SECONDS) % 2 == 1
 
         # Dot indicators
         s_dot = "[#89b4fa]●[/]" if self._message_sent else "[dim]○[/]"

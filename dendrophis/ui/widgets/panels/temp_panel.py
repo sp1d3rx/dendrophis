@@ -33,8 +33,8 @@ class TempPanel(TextPanel):
         self._temperature: float = session.config.llm.temperature
 
     def on_mount(self) -> None:
-        super().on_mount()
         self._events = self._event_bus.bind(self)
+        super().on_mount()
 
     def on_unmount(self) -> None:
         self._events.unsubscribe_all()

@@ -306,7 +306,7 @@ def test_mcp_status_panel_integration() -> None:
         "postgres": mock_server_postgres,
         "filesystem": mock_server_filesystem,
     }
-    mock_manager._sessions = {"gkeep": MagicMock()}
+    mock_manager.is_server_connected.side_effect = lambda server_name: server_name == "gkeep"
 
     panel = McpStatusPanel(session=mock_session, event_bus=mock_event_bus)
     output = panel.render_value()

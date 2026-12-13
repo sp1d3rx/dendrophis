@@ -240,8 +240,6 @@ class SearchMemoryTool(BaseTool):
 class DeleteMemoryTool(BaseTool):
     """Delete a memory entry."""
 
-    requires_confirmation = True
-
     def __init__(self, store: MemoryStore, event_bus: IEventBus | None = None) -> None:
         self._store = store
         self._event_bus = event_bus

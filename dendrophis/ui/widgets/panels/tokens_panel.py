@@ -21,12 +21,14 @@ class TokensPanel(TextPanel):
         # Local cache of stats
         self._prompt_tokens: int = 0
         self._completion_tokens: int = 0
+        self._visual_tokens_saved: int = 0
 
     def on_mount(self) -> None:
         self._events = self._event_bus.bind(self)
         # Initialize from current session state
         self._prompt_tokens = self._session.stats.prompt_tokens
         self._completion_tokens = self._session.stats.completion_tokens
+        self._visual_tokens_saved = getattr(self._session.stats, "visual_tokens_saved", 0)
         super().on_mount()
 
     def on_unmount(self) -> None:
@@ -38,13 +40,14 @@ class TokensPanel(TextPanel):
         """Update local cache when stats change."""
         self._prompt_tokens = event.prompt_tokens
         self._completion_tokens = event.completion_tokens
+        # visual_tokens_saved may be absent on stats snapshots that predate it.
+        self._visual_tokens_saved = getattr(self._session.stats, "visual_tokens_saved", 0)
         self.update_value()
 
     def render_value(self) -> str:
         """Return the token display string."""
         total = self._prompt_tokens + self._completion_tokens
         display_text = f"[#89dceb]{total:,}[/] [dim](P:{self._prompt_tokens:,} C:{self._completion_tokens:,})[/]"
-        saved_tokens = getattr(self._session.stats, "visual_tokens_saved", 0)
-        if saved_tokens > 0:
-            display_text += f" [green](🖼️ -{saved_tokens:,})[/green]"
+        if self._visual_tokens_saved > 0:
+            display_text += f" [green](🖼️ -{self._visual_tokens_saved:,})[/green]"
         return display_text

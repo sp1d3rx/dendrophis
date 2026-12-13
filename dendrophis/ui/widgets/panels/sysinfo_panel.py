@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import platform
-from typing import Any
+from typing import TYPE_CHECKING
 
 import psutil
 from textual.app import ComposeResult
 from textual.widgets import Sparkline, Static
 
 from dendrophis.ui.widgets.panels.event_panel import EventPanel
+
+if TYPE_CHECKING:
+    from dendrophis.events import EventBus
+    from dendrophis.session.session import Session
+
+logger = logging.getLogger(__name__)
 
 
 class SysInfoPanel(EventPanel):
@@ -33,8 +40,10 @@ class SysInfoPanel(EventPanel):
     }
     """
 
-    def __init__(self, session: Any, event_bus: Any, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, session: Session, event_bus: EventBus) -> None:
+        super().__init__()
+        # Unused by this panel today, but kept to match the (session, event_bus)
+        # constructor contract every panel must satisfy for the sidebar.
         self._session = session
         self._event_bus = event_bus
 
@@ -105,7 +114,10 @@ class SysInfoPanel(EventPanel):
             else:
                 self._mem_sparkline.remove_class("critical", "warning")
 
-        except Exception as exc:
-            self._header_label.update(f"System: Error ({exc})")
+        except Exception as sampling_error:
+            # psutil can fail in restricted environments (containers, sandboxes);
+            # keep the panel usable but surface the cause in the log.
+            logger.warning("SysInfoPanel metric sampling failed: %s", sampling_error, exc_info=True)
+            self._header_label.update(f"System: Error ({sampling_error})")
             self._cpu_label.update("CPU: N/A")
             self._mem_label.update("Mem: N/A")

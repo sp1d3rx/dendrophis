@@ -149,6 +149,48 @@ def test_skills_panel_click_posts_skill_clicked(tmp_path: Path) -> None:
     assert clicked2.skill_name == "only"
 
 
+def test_skills_panel_click_marks_pending_yellow(tmp_path: Path) -> None:
+    """Clicking a skill line marks it pending; render shows yellow until settled."""
+    manager = _build_manager(
+        tmp_path,
+        ("alpha.md", "---\nname: alpha\ndescription: First\n---\nAlpha body\n"),
+    )
+    session = MagicMock()
+    session.skill_manager = manager
+
+    panel = _build_panel(session)
+    panel.render_value()
+    clicked = _click_panel(panel, 1)
+    assert clicked is not None
+    assert clicked.skill_name == "alpha"
+    # Pending: yellow marker while not yet confirmed active.
+    assert "[#f9e2af]●[/] alpha" in panel.render_value()
+    # Manager now reports active: render shows green and drops the pending mark.
+    manager.activate("alpha")
+    output = panel.render_value()
+    assert "[#a6e3a1]●[/] alpha" in output
+    assert "[#f9e2af]" not in output
+    assert panel._pending_skill_names == set()
+
+
+def test_skills_panel_settle_clears_pending(tmp_path: Path) -> None:
+    """_settle_pending_activations clears pending markers (failed activation falls back to gray)."""
+    manager = _build_manager(
+        tmp_path,
+        ("alpha.md", "---\nname: alpha\ndescription: First\n---\nAlpha body\n"),
+    )
+    session = MagicMock()
+    session.skill_manager = manager
+
+    panel = _build_panel(session)
+    panel.render_value()
+    panel._pending_skill_names.add("alpha")
+    panel._settle_pending_activations()
+    assert panel._pending_skill_names == set()
+    output = panel.render_value()
+    assert "[#6c7086]○[/] alpha" in output
+
+
 def test_screen_routes_skill_clicked(monkeypatch) -> None:
     """MainScreenCommands.on_skills_panel_skill_clicked forwards to _execute_slash_command."""
     from dendrophis.ui.screens.main_commands import MainScreenCommands

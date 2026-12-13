@@ -55,11 +55,12 @@ class SpeedPanel(EventPanel):
         yield self._sparkline
 
     def on_mount(self) -> None:
-        super().on_mount()
+        # Standard order: bind events, seed local cache, then super (interval)
+        # and an explicit first render — EventPanel base does not render.
         self._events = self._event_bus.bind(self)
-        # Initialize from current session state
         self._tokens_per_sec = self._session.stats.tokens_per_sec
         self._time_to_first_token = self._session.stats.time_to_first_token
+        super().on_mount()
         self.update_display()
 
     def on_unmount(self) -> None:

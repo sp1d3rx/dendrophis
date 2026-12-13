@@ -36,8 +36,8 @@ class McpStatusPanel(TextPanel):
         self._last_sync_error: str | None = None
 
     def on_mount(self) -> None:
-        super().on_mount()
         self._events = self._event_bus.bind(self)
+        super().on_mount()
 
     def on_unmount(self) -> None:
         self._events.unsubscribe_all()
@@ -71,7 +71,7 @@ class McpStatusPanel(TextPanel):
             lines.append(f"[#f38ba8]sync failed:[/] {escape(self._last_sync_error[:80])}")
         for name in sorted(enabled_servers.keys()):
             escaped_name = escape(name)
-            if name in manager._sessions:
+            if manager.is_server_connected(name):
                 lines.append(f"[#a6e3a1]●[/] {escaped_name}")
             else:
                 lines.append(f"[#f38ba8]○[/] {escaped_name}")

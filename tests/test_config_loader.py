@@ -77,5 +77,16 @@ def test_null_non_optional_fields_preserve_defaults() -> None:
     )
     assert parsed.permissions.allowed_tools == []
     assert parsed.permissions.denied_tools == []
+    assert parsed.permissions.auto_approve_tools == []
     assert parsed.mcp_servers == {}
     assert parsed.tools.max_consecutive_failures == 3
+
+
+def test_permissions_auto_approve_tools_roundtrip() -> None:
+    """The explicit allow list survives config parsing (old configs without it default to [])."""
+    parsed = DendrophisConfig.from_dict(
+        {"permissions": {"auto_approve_tools": ["delete_memory"], "denied_tools": ["bash"]}}
+    )
+    assert parsed.permissions.auto_approve_tools == ["delete_memory"]
+    assert parsed.permissions.denied_tools == ["bash"]
+    assert DendrophisConfig().permissions.auto_approve_tools == []

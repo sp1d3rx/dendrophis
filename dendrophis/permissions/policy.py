@@ -13,7 +13,11 @@ Decision flow for other tools:
   1. Tool in denied_tools  → DENY
   2. allowed_tools non-empty and tool not in it → DENY
   3. Tool in require_confirmation → CONFIRM
-  4. Otherwise → ALLOW
+  4. Tool in auto_approve_tools or allowed_tools → ALLOW (auto-accept)
+  5. Otherwise (listed nowhere) → CONFIRM — fail-safe default
+
+An explicit allow (step 4) also suppresses a tool's self-declared
+BaseTool.requires_confirmation, so the call auto-accepts instead of prompting.
 """
 
 from __future__ import annotations
@@ -47,10 +51,12 @@ class PermissionPolicy:
         bash_allowed: set[CommandCategory],
         bash_denied: set[CommandCategory],
         bash_auto_approve: set[CommandCategory],
+        auto_approve_tools: list[str] | None = None,
     ) -> None:
         self._allowed_tools = set(allowed_tools)
         self._denied_tools = set(denied_tools)
         self._require_confirmation = set(require_confirmation)
+        self._auto_approve_tools = set(auto_approve_tools or [])
         self._bash_allowed = bash_allowed
         self._bash_denied = bash_denied
         self._bash_auto_approve = bash_auto_approve
@@ -58,14 +64,26 @@ class PermissionPolicy:
     # -- Public API ----------------------------------------------------------
 
     def check_tool(self, tool_name: str) -> Decision:
-        """Return decision for a non-bash tool call."""
+        """Return decision for a non-bash tool call.
+
+        Fail-safe: a tool listed nowhere defaults to CONFIRM. Only an explicit
+        allow (auto_approve_tools, or allowed_tools membership) returns ALLOW.
+        """
         if tool_name in self._denied_tools:
             return Decision.DENY
         if self._allowed_tools and tool_name not in self._allowed_tools:
             return Decision.DENY
         if tool_name in self._require_confirmation:
             return Decision.CONFIRM
-        return Decision.ALLOW
+        if tool_name in self._auto_approve_tools or tool_name in self._allowed_tools:
+            return Decision.ALLOW
+        return Decision.CONFIRM
+
+    def is_explicitly_allowed(self, tool_name: str) -> bool:
+        """True when config explicitly allows this tool (auto_approve_tools or
+        allowed_tools membership). An explicit allow overrides the tool's own
+        requires_confirmation declaration, so the call auto-accepts."""
+        return tool_name in self._auto_approve_tools or tool_name in self._allowed_tools
 
     def check_bash(self, sim: SimResult) -> tuple[Decision, str]:
         """Return (decision, reason) for a bash command given its SimResult."""
@@ -101,7 +119,7 @@ class PermissionPolicy:
         """Why a non-bash tool call is asking for confirmation."""
         if tool_name in self._require_confirmation:
             return f"tool '{tool_name}' is listed in require_confirmation"
-        return f"tool '{tool_name}' requires confirmation"
+        return f"tool '{tool_name}' requires confirmation (not explicitly allowed; unlisted tools default to confirm)"
 
     def explain_bash(self, sim: SimResult) -> str:
         """Why a bash command is asking for confirmation, given its SimResult."""
@@ -136,6 +154,7 @@ class PermissionPolicy:
             bash_allowed=_parse_categories(bash.allowed_categories),
             bash_denied=_parse_categories(bash.denied_categories),
             bash_auto_approve=_parse_categories(bash.auto_approve_categories),
+            auto_approve_tools=permissions.auto_approve_tools,
         )
 
 

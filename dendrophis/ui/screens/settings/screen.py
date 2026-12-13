@@ -687,6 +687,8 @@ class SettingsScreen(Screen):
         perms = self._cfg.permissions
         denied = set(perms.denied_tools)
         confirm = set(perms.require_confirmation)
+        auto = set(perms.auto_approve_tools)
+        allowed = set(perms.allowed_tools)
 
         registry = self._session._tool_registry
         tool_names = []
@@ -704,12 +706,17 @@ class SettingsScreen(Screen):
             with Vertical():
                 yield Label("Tool Permissions", classes="settings-group-title")
                 for name in tool_names:
-                    if name in denied:
+                    # Show the effective decision: deny wins, a non-empty
+                    # allowed_tools allowlist denies unlisted tools, explicit
+                    # allow lists auto-accept, everything else defaults to confirm.
+                    if name in denied or (allowed and name not in allowed):
                         val = "deny"
                     elif name in confirm:
                         val = "confirm"
-                    else:
+                    elif name in auto or name in allowed:
                         val = "allow"
+                    else:
+                        val = "confirm"
                     yield Horizontal(
                         Label(name, classes="perm-label"),
                         Select(TOOL_PERM_OPTIONS, value=val, id=f"perm_tool_{name}", classes="perm-select"),
@@ -767,6 +774,7 @@ class SettingsScreen(Screen):
 
         denied_tools: list[str] = []
         require_confirmation: list[str] = []
+        auto_approve_tools: list[str] = []
         for name in tool_names:
             try:
                 val = self.query_one(f"#perm_tool_{name}", Select).value
@@ -776,6 +784,8 @@ class SettingsScreen(Screen):
                 denied_tools.append(str(name))
             elif val == "confirm":
                 require_confirmation.append(str(name))
+            else:  # "allow" — persist explicitly so it overrides self-declared confirmation
+                auto_approve_tools.append(str(name))
 
         denied_cats: list[str] = []
         auto_cats: list[str] = []
@@ -794,6 +804,7 @@ class SettingsScreen(Screen):
         permissions_dict = raw["permissions"]
         permissions_dict["denied_tools"] = denied_tools
         permissions_dict["require_confirmation"] = require_confirmation
+        permissions_dict["auto_approve_tools"] = auto_approve_tools
         if "bash" not in permissions_dict:
             permissions_dict["bash"] = {}
         permissions_dict["bash"]["denied_categories"] = denied_cats

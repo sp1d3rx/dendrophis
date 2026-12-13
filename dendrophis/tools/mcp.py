@@ -133,6 +133,14 @@ class MCPManager:
         else:
             logger.info("[MCP] %s", message)
 
+    def is_server_connected(self, server_name: str) -> bool:
+        """Return whether a named server currently has a live client session.
+
+        Public accessor so UI consumers (e.g. McpStatusPanel) do not reach
+        into the private ``_sessions`` mapping.
+        """
+        return server_name in self._sessions
+
     def _publish_sync_completed(self, success: bool, error: str | None = None) -> None:
         """Publish McpSyncCompletedEvent describing the post-sync state."""
         if self._event_bus is None:

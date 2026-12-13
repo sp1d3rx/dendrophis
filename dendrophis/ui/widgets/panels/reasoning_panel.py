@@ -34,8 +34,8 @@ class ReasoningPanel(TextPanel):
         self._reasoning_effort: str | None = session.config.llm.reasoning_effort
 
     def on_mount(self) -> None:
-        super().on_mount()
         self._events = self._event_bus.bind(self)
+        super().on_mount()
 
     def on_unmount(self) -> None:
         self._events.unsubscribe_all()

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.widgets import Checkbox, Input, Label
 
 from dendrophis.events import EventBus, listen
@@ -90,8 +91,8 @@ class TodoPanel(EventPanel):
         """Re-render the todo list inside the stable container."""
         try:
             list_container = self.query_one("#todo-list-container", Vertical)
-        except Exception:
-            return  # Not mounted yet
+        except NoMatches:
+            return  # Composed children not present yet (panel not mounted)
 
         # Clear existing items inside the list container
         list_container.query("*").remove()
@@ -137,13 +138,9 @@ class TodoPanel(EventPanel):
         else:
             event.input.value = ""
 
-    def render_value(self) -> str:
-        # This is used for the initial/fallback view, but we manage our own internal widget tree.
-        return f"Todos: {len(self._todos)}"
-
     def on_mount(self) -> None:
-        super().on_mount()
         self._events = self._event_bus.bind(self)
+        super().on_mount()
         self.refresh_ui()
 
     def update_value(self, *args, **kwargs) -> None:

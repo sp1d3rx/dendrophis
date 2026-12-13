@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
+from dendrophis.config.schema import CachingConfig
 from dendrophis.events import ConfigReloadedEvent, EventBus, ModelSwitchedEvent, StatsUpdatedEvent, listen
 from dendrophis.ui.widgets.panels.base import TextPanel
 
@@ -36,15 +37,17 @@ class CachePanel(TextPanel):
         """Unsubscribe to prevent memory leaks."""
         self._events.unsubscribe_all()
 
-    def _build_tier_str(self, cfg: Any) -> str:
+    def _build_tier_str(self, caching_config: CachingConfig) -> str:
         """Build tier indicator string from config."""
         tiers = []
-        if cfg.tier1_system_prompt or cfg.tier1_tool_definitions:
+        if caching_config.tier1_system_prompt or caching_config.tier1_tool_definitions:
             tiers.append("T1")
-        if cfg.tier2_file_blocks or cfg.tier2_project_understanding:
+        if caching_config.tier2_file_blocks or caching_config.tier2_project_understanding:
             tiers.append("T2")
-        if cfg.tier3_on_compaction:
+        if caching_config.tier3_on_compaction:
             tiers.append("T3")
+        if not tiers:
+            return "[dim]none[/dim]"
         return "[#94e2d5]" + "+".join(tiers) + "[/]"
 
     @listen

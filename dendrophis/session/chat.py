@@ -280,6 +280,74 @@ def _is_truncated_tool_call_error(message: str) -> bool:
     return any(marker in lowered for marker in _TRUNCATED_TOOL_CALL_MARKERS)
 
 
+# --- Post-turn memory usefulness verdicts --------------------------------------
+# Ground-truth signal for future score reinforcement: after a turn ends, one cheap
+# non-streaming completion grades each surfaced memory as useful/noise/harmful.
+# Verdicts are appended to the surface log as a second record type - data
+# collection only, no score changes yet. Gated by memory.surface_log_enabled
+# (default off = zero extra cost).
+_VERDICT_VALUES = ("useful", "noise", "harmful")
+_VERDICT_REASON_LIMIT = 200
+
+
+def _build_verdict_prompt(user_text: str, surfaced_memories: list[tuple[str, str]]) -> str:
+    """Build the small judge prompt: the turn's request plus each surfaced memory.
+
+    The judge is a fresh stateless call, so it must see both what the user asked
+    for and what each memory claimed - not just bare ids.
+    """
+    request_preview = user_text[:300]
+    memory_lines = "\n".join(
+        f"- ID {memory_id}: {summary or '(no summary)'}" for memory_id, summary in surfaced_memories
+    )
+    return (
+        "You are grading whether memories surfaced to a coding agent during the last turn "
+        "were actually useful for that turn's work.\n"
+        f"\nUser request this turn: {request_preview}\n"
+        f"\nMemories surfaced this turn:\n{memory_lines}\n"
+        "\nFor each memory choose exactly one verdict: "
+        "'useful' (it helped or plausibly guided the work), "
+        "'noise' (irrelevant but harmless), 'harmful' (misled or wasted effort).\n"
+        "Reply with exactly one line per memory and nothing else, in this format:\n"
+        "<memory ID> <useful|noise|harmful> - <one-line reason>"
+    )
+
+
+def _parse_memory_verdicts(raw_text: str, surfaced_memories: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
+    """Map each surfaced memory id to (verdict, reason).
+
+    Lenient by design: the model may mangle ids or add prose, so each surfaced id
+    (full or 8-char prefix) is matched against response lines, and the earliest
+    verdict keyword in that line wins (reason text mentioning another keyword
+    does not steal the verdict). Any id with no matching line or no valid keyword
+    yields 'unknown' rather than an error.
+    """
+    verdicts: dict[str, tuple[str, str]] = {}
+    lines = [line.strip().lower() for line in (raw_text or "").splitlines() if line.strip()]
+    for memory_id, _summary in surfaced_memories:
+        short_id = memory_id[:8]
+        matched_line = next(
+            (line for line in lines if memory_id.lower() in line or short_id.lower() in line),
+            None,
+        )
+        if matched_line is None:
+            verdicts[memory_id] = ("unknown", "no line in response mentions this memory id")
+            continue
+        earliest: tuple[int, str] | None = None
+        for candidate in _VERDICT_VALUES:
+            keyword_match = re.search(rf"\b{candidate}\b", matched_line)
+            if keyword_match is not None and (earliest is None or keyword_match.start() < earliest[0]):
+                earliest = (keyword_match.start(), candidate)
+        if earliest is None:
+            verdicts[memory_id] = ("unknown", "response line has no valid verdict keyword")
+            continue
+        verdict_value = earliest[1]
+        reason_match = re.search(rf"\b{re.escape(verdict_value)}\b\s*[-:]?\s*(.*)", matched_line)
+        reason = reason_match.group(1).strip()[:_VERDICT_REASON_LIMIT] if reason_match else ""
+        verdicts[memory_id] = (verdict_value, reason)
+    return verdicts
+
+
 @dataclass
 class ChatOrchestrator:
     """Orchestrates the chat session execution turn and LLM completion loops."""
@@ -305,6 +373,9 @@ class ChatOrchestrator:
     # summarization passes never interleave over the same messages.
     compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _streaming: bool = False
+    # Strong refs to in-flight post-turn verdict tasks (fire-and-forget; a done
+    # callback discards each so the set never grows unbounded).
+    _memory_verdict_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
 
     def _log(self, message: str) -> None:
         """Log a debug message to file."""
@@ -423,16 +494,13 @@ class ChatOrchestrator:
         it was injected into context, so association thresholds can be tuned
         against real turns. Never raises into the turn loop.
         """
-        surface_log_config = getattr(self.config.memory, "surface_log_enabled", False)
-        if not surface_log_config:
+        if not self._surface_log_enabled():
             return
         try:
-            surface_log_path = Path(
-                getattr(self.config.memory, "surface_log_path", "")
-                or (Path.home() / ".config" / "dendrophis" / "surface_log.jsonl")
-            ).expanduser()
+            surface_log_path = self._surface_log_path()
             surface_log_path.parent.mkdir(parents=True, exist_ok=True)
             surface_record = {
+                "type": "surface",
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "session_id": self.session_id,
                 "trigger": association.trigger,
@@ -447,6 +515,82 @@ class ChatOrchestrator:
                 surface_log_file.write(json.dumps(surface_record, ensure_ascii=False) + "\n")
         except OSError as surface_log_error:
             self._log(f"Surface log write failed: {surface_log_error}")
+
+    def _surface_log_enabled(self) -> bool:
+        """True when surface logging (and the post-turn verdict calls it feeds) is on."""
+        return bool(getattr(self.config.memory, "surface_log_enabled", False))
+
+    def _surface_log_path(self) -> Path:
+        """Resolve the JSONL surface log path from memory config."""
+        return Path(
+            getattr(self.config.memory, "surface_log_path", "")
+            or (Path.home() / ".config" / "dendrophis" / "surface_log.jsonl")
+        ).expanduser()
+
+    def _record_verdict(self, memory_id: str, verdict: str, reason: str) -> None:
+        """Append one JSONL verdict line when surface logging is on. Never raises.
+
+        Second record type of the surface log: the post-turn usefulness verdict
+        for one surfaced memory (useful/noise/harmful/unknown + one-line reason).
+        """
+        if not self._surface_log_enabled():
+            return
+        try:
+            surface_log_path = self._surface_log_path()
+            surface_log_path.parent.mkdir(parents=True, exist_ok=True)
+            verdict_record = {
+                "type": "verdict",
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "session_id": self.session_id,
+                "memory_id": memory_id,
+                "verdict": verdict,
+                "reason": reason,
+            }
+            with surface_log_path.open("a", encoding="utf-8") as surface_log_file:
+                surface_log_file.write(json.dumps(verdict_record, ensure_ascii=False) + "\n")
+        except OSError as surface_log_error:
+            self._log(f"Surface log verdict write failed: {surface_log_error}")
+
+    def _schedule_memory_verdicts(self, user_text: str, surfaced_memories: list[tuple[str, str]]) -> None:
+        """Schedule the post-turn usefulness evaluation as a detached task.
+
+        No-op unless surface logging is enabled (default off = zero extra cost),
+        memories actually surfaced, and the turn was not cancelled. The verdict
+        call runs fire-and-forget after turn finalisation so it can never block
+        UI teardown.
+        """
+        if not surfaced_memories or self.cancel_flag.is_set():
+            return
+        if not self._surface_log_enabled():
+            return
+        verdict_task = asyncio.create_task(self._evaluate_memory_verdicts(user_text, surfaced_memories))
+        self._memory_verdict_tasks.add(verdict_task)
+        verdict_task.add_done_callback(self._memory_verdict_tasks.discard)
+
+    async def _evaluate_memory_verdicts(self, user_text: str, surfaced_memories: list[tuple[str, str]]) -> None:
+        """Grade surfaced memories with one cheap non-streaming completion.
+
+        Data collection only: verdicts are appended to the surface log as
+        'verdict' records; nothing touches memory scores. A cancelled turn skips
+        entirely; any other failure records 'unknown' verdicts instead of raising.
+        """
+        try:
+            if self.cancel_flag.is_set():
+                return
+            verdict_prompt = _build_verdict_prompt(user_text, surfaced_memories)
+            result = await self.llm.complete([{"role": "user", "content": verdict_prompt}])
+            if self.cancel_flag.is_set():
+                return
+            parsed_verdicts = _parse_memory_verdicts(result.text, surfaced_memories)
+        except asyncio.CancelledError:
+            return
+        except Exception as evaluation_error:
+            self._log(f"Memory verdict evaluation failed: {evaluation_error}")
+            parsed_verdicts = {
+                memory_id: ("unknown", "verdict call failed") for memory_id, _summary in surfaced_memories
+            }
+        for memory_id, (verdict_value, reason) in parsed_verdicts.items():
+            self._record_verdict(memory_id, verdict_value, reason)
 
     @staticmethod
     def _is_stale_skill_activation(message: Any, active_skill_names: set[str]) -> bool:
@@ -533,6 +677,7 @@ class ChatOrchestrator:
             self._emit(StreamingStartedEvent(user_message=text))
 
             # Generate memory association off the main loop so SQLite/embeddings do not stall UI
+            surfaced_memories: list[tuple[str, str]] = []
             if self.association_generator is not None:
                 try:
                     association = await asyncio.to_thread(self.association_generator.on_turn, text)
@@ -542,6 +687,7 @@ class ChatOrchestrator:
                         self.context.append_system(f"[Memory surfaced (ID: {memory_id}): {summary}]")
                         self._emit(association)
                         self._record_surface(association)
+                        surfaced_memories.append((association.memory_id, summary))
                 except Exception as association_error:
                     self._log(f"Memory association failed: {association_error}")
 
@@ -557,6 +703,10 @@ class ChatOrchestrator:
                             await stats_task
                     except Exception as stats_task_error:
                         self._log(f"Failed to cancel stats task: {stats_task_error}")
+
+            # Post-turn usefulness verdicts for surfaced memories: fire-and-forget so
+            # turn finalisation and UI teardown are never blocked (gated by config).
+            self._schedule_memory_verdicts(text, surfaced_memories)
 
             try:
                 if self.is_caching_enabled() and self.config.caching.tier2_file_blocks:

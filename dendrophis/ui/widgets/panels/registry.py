@@ -6,12 +6,19 @@ registers them so they can be discovered at runtime.
 
 from __future__ import annotations
 
-import contextlib
 import importlib
+import logging
 import pkgutil
 from typing import ClassVar
 
 from dendrophis.ui.widgets.panels.base import Panel
+
+logger = logging.getLogger(__name__)
+
+# Fully-qualified modules that are infrastructure, not panels: the package
+# itself and this registry module. (iter_modules() never yields the package's
+# own name, so that entry is defensive only.)
+_NON_PANEL_MODULES = frozenset({"dendrophis.ui.widgets.panels", "dendrophis.ui.widgets.panels.registry"})
 
 
 class PanelRegistry:
@@ -63,10 +70,15 @@ class PanelRegistry:
 
         panels_pkg = importlib.import_module("dendrophis.ui.widgets.panels")
         for _importer, modname, _ispkg in pkgutil.iter_modules(panels_pkg.__path__, panels_pkg.__name__ + "."):
-            if modname in ("dendrophis.ui.widgets.panels", "dendrophis.ui.widgets.panels.registry"):
+            if modname in _NON_PANEL_MODULES:
                 continue
-            with contextlib.suppress(ImportError):
+            try:
                 mod = importlib.import_module(modname)
-                for obj in mod.__dict__.values():
-                    if isinstance(obj, type) and issubclass(obj, Panel) and obj not in (Panel, TextPanel, EventPanel):
-                        cls.register(obj)
+            except ImportError:
+                # Log instead of silently swallowing: a broken panel module
+                # should be diagnosable, not just invisible.
+                logger.warning("Panel module %s failed to import; skipping", modname, exc_info=True)
+                continue
+            for obj in mod.__dict__.values():
+                if isinstance(obj, type) and issubclass(obj, Panel) and obj not in (Panel, TextPanel, EventPanel):
+                    cls.register(obj)

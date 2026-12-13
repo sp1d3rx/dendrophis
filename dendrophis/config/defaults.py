@@ -98,14 +98,18 @@ tools:
   parallel_tools: true
 
 permissions:
-  # Tools that require user confirmation before running (empty = none)
+  # Tools blocked entirely (empty = none blocked). Deny always wins.
+  denied_tools: []
+  # Tools that require user confirmation before running (empty = none listed)
   require_confirmation:
     - bash
     - delete_memory
-  # Tools blocked entirely (empty = none blocked)
-  denied_tools: []
-  # Tools explicitly allowed (empty = all tools allowed)
+  # Tools set to "allow": auto-accepted without a confirmation prompt, even if
+  # the tool itself declares requires_confirmation
+  auto_approve_tools: []
+  # Strict allowlist: if non-empty, any tool NOT listed here is denied
   allowed_tools: []
+  # A tool listed in none of the above defaults to "confirm" (fail-safe).
   bash:
     # Categories blocked outright — never executed regardless of confirmation
     denied_categories:

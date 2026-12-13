@@ -106,6 +106,9 @@ scratchpad/
 Dendrophis_*.svg
 session-*.md
 
+# local review/audit findings notes
+*-findings.md
+
 # local dev scripts
 scripts/servers/start_splash_server.sh
 

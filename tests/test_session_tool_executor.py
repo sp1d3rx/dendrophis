@@ -16,6 +16,7 @@ from dendrophis.events import (
     ToolExecutionFinishedEvent,
     ToolExecutionStartedEvent,
 )
+from dendrophis.permissions import Decision, PermissionPolicy
 from dendrophis.session.tools import SessionToolExecutor
 
 
@@ -572,7 +573,8 @@ async def test_finished_event_marks_read_only_tools_non_mutating() -> None:
 
 @pytest.mark.anyio
 async def test_tool_declared_confirmation_triggers_dialog() -> None:
-    """A tool declaring requires_confirmation prompts even when the config list is empty."""
+    """A self-declaring requires_confirmation tool prompts when the config lists are empty
+    (unlisted tools default to confirm)."""
     tool_registry = MockToolRegistry({"delete_memory": MockTool("delete_memory", requires_confirmation=True)})
     events_list: list[Any] = []
     pending_confirmations: dict[str, bool] = {}
@@ -601,6 +603,178 @@ async def test_tool_declared_confirmation_triggers_dialog() -> None:
     executor.respond_to_confirmation(events_list[0].request_id, True)
     results = await execute_task
     assert "executed delete_memory" in results[0].content
+
+
+def _make_executor(events_list: list, tool_registry: MockToolRegistry, config: DendrophisConfig) -> SessionToolExecutor:
+    return SessionToolExecutor(
+        tool_registry=tool_registry,
+        tool_executor=MockToolExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations={},
+        confirmation_results={},
+        cancel_flag=threading.Event(),
+        emit=events_list.append,
+    )
+
+
+def test_policy_tri_state_with_fail_safe_default() -> None:
+    """deny > confirm > explicit allow; a tool listed nowhere defaults to CONFIRM."""
+    config = DendrophisConfig()
+    config.permissions.auto_approve_tools = ["delete_memory"]
+    policy = PermissionPolicy.from_config(config)
+    assert policy.is_explicitly_allowed("delete_memory") is True
+    assert policy.is_explicitly_allowed("read") is False
+    assert policy.check_tool("delete_memory") == Decision.ALLOW
+    assert policy.check_tool("read") == Decision.CONFIRM  # unlisted -> fail-safe default
+
+    config_allowed = DendrophisConfig()
+    config_allowed.permissions.allowed_tools = ["delete_memory"]
+    allowed_policy = PermissionPolicy.from_config(config_allowed)
+    assert allowed_policy.is_explicitly_allowed("delete_memory") is True
+    assert allowed_policy.check_tool("delete_memory") == Decision.ALLOW
+    assert allowed_policy.check_tool("read") == Decision.DENY  # strict allowlist
+
+    config_denied = DendrophisConfig()
+    config_denied.permissions.denied_tools = ["delete_memory"]
+    config_denied.permissions.auto_approve_tools = ["delete_memory"]
+    denied_policy = PermissionPolicy.from_config(config_denied)
+    assert denied_policy.check_tool("delete_memory") == Decision.DENY
+
+    config_confirm = DendrophisConfig()
+    config_confirm.permissions.require_confirmation = ["delete_memory"]
+    config_confirm.permissions.auto_approve_tools = ["delete_memory"]
+    confirm_policy = PermissionPolicy.from_config(config_confirm)
+    assert confirm_policy.check_tool("delete_memory") == Decision.CONFIRM  # confirm beats allow on conflict
+
+
+@pytest.mark.anyio
+async def test_auto_approve_tools_overrides_tool_declared_confirmation() -> None:
+    """Config allow (auto_approve_tools) auto-accepts a tool that self-declares requires_confirmation."""
+    tool_registry = MockToolRegistry({"delete_memory": MockTool("delete_memory", requires_confirmation=True)})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    config.permissions.auto_approve_tools = ["delete_memory"]
+    executor = _make_executor(events_list, tool_registry, config)
+
+    results = await executor.execute([MockToolCall(id="c1", name="delete_memory", arguments='{"memory_id": "m1"}')])
+
+    assert "executed delete_memory" in results[0].content
+    assert not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list)
+
+
+@pytest.mark.anyio
+async def test_allowed_tools_membership_also_auto_accepts() -> None:
+    """Being in the strict allowed_tools list counts as an explicit allow too."""
+    tool_registry = MockToolRegistry({"delete_memory": MockTool("delete_memory", requires_confirmation=True)})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    config.permissions.allowed_tools = ["delete_memory"]
+    executor = _make_executor(events_list, tool_registry, config)
+
+    results = await executor.execute([MockToolCall(id="c1", name="delete_memory", arguments='{"memory_id": "m1"}')])
+
+    assert "executed delete_memory" in results[0].content
+    assert not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list)
+
+
+@pytest.mark.anyio
+async def test_denied_tool_beats_auto_approve() -> None:
+    """denied_tools has top precedence: the call is blocked, never prompted, never run."""
+    tool_registry = MockToolRegistry({"delete_memory": MockTool("delete_memory", requires_confirmation=True)})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    config.permissions.auto_approve_tools = ["delete_memory"]
+    config.permissions.denied_tools = ["delete_memory"]
+    executor = _make_executor(events_list, tool_registry, config)
+
+    results = await executor.execute([MockToolCall(id="c1", name="delete_memory", arguments='{"memory_id": "m1"}')])
+
+    assert "not permitted" in results[0].content
+    assert not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list)
+
+
+@pytest.mark.anyio
+async def test_unlisted_tool_defaults_to_confirm() -> None:
+    """Fail-safe default: a tool listed in no permission list prompts for confirmation."""
+    tool_registry = MockToolRegistry({"read": MockTool("read")})
+    events_list: list[Any] = []
+    config = DendrophisConfig()  # all permission lists empty
+    executor = _make_executor(events_list, tool_registry, config)
+
+    execute_task = asyncio.create_task(executor.execute([MockToolCall(id="c1", name="read", arguments="{}")]))
+    while not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list):
+        await asyncio.sleep(0.01)
+    request = next(event for event in events_list if isinstance(event, ToolConfirmationRequestEvent))
+    assert "default to confirm" in request.reason
+    executor.respond_to_confirmation(request.request_id, True)
+    results = await execute_task
+    assert "executed read" in results[0].content
+
+
+@pytest.mark.anyio
+async def test_rejection_blocks_unlisted_tool() -> None:
+    """Denying at the prompt (or via denied_tools) means the tool never runs."""
+    tool_registry = MockToolRegistry({"read": MockTool("read")})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    executor = _make_executor(events_list, tool_registry, config)
+
+    execute_task = asyncio.create_task(executor.execute([MockToolCall(id="c1", name="read", arguments="{}")]))
+    while not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list):
+        await asyncio.sleep(0.01)
+    request = next(event for event in events_list if isinstance(event, ToolConfirmationRequestEvent))
+    executor.respond_to_confirmation(request.request_id, False)
+    results = await execute_task
+    assert "rejected by user" in results[0].content
+
+
+@pytest.mark.anyio
+async def test_internal_non_permission_controlled_tool_auto_allows() -> None:
+    """permission_controlled=False tools (e.g. ask_multiple_choice) run without the generic prompt."""
+    internal_tool = MockTool("ask_multiple_choice")
+    internal_tool.permission_controlled = False  # type: ignore[attr-defined]
+    tool_registry = MockToolRegistry({"ask_multiple_choice": internal_tool})
+    events_list: list[Any] = []
+    config = DendrophisConfig()  # unlisted -> would default to confirm
+    executor = _make_executor(events_list, tool_registry, config)
+
+    results = await executor.execute([MockToolCall(id="c1", name="ask_multiple_choice", arguments="{}")])
+    assert "executed ask_multiple_choice" in results[0].content
+    assert not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list)
+
+
+@pytest.mark.anyio
+async def test_denied_internal_tool_still_blocked() -> None:
+    """denied_tools wins even for permission_controlled=False internal tools."""
+    internal_tool = MockTool("ask_multiple_choice")
+    internal_tool.permission_controlled = False  # type: ignore[attr-defined]
+    tool_registry = MockToolRegistry({"ask_multiple_choice": internal_tool})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    config.permissions.denied_tools = ["ask_multiple_choice"]
+    executor = _make_executor(events_list, tool_registry, config)
+
+    results = await executor.execute([MockToolCall(id="c1", name="ask_multiple_choice", arguments="{}")])
+    assert "not permitted" in results[0].content
+
+
+@pytest.mark.anyio
+async def test_require_confirmation_list_prompts_for_tool() -> None:
+    """Config confirm (require_confirmation) prompts even for a non-self-declaring tool."""
+    tool_registry = MockToolRegistry({"read": MockTool("read")})
+    events_list: list[Any] = []
+    config = DendrophisConfig()
+    config.permissions.require_confirmation = ["read"]
+    executor = _make_executor(events_list, tool_registry, config)
+
+    execute_task = asyncio.create_task(executor.execute([MockToolCall(id="c1", name="read", arguments="{}")]))
+    while not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list):
+        await asyncio.sleep(0.01)
+    request = next(event for event in events_list if isinstance(event, ToolConfirmationRequestEvent))
+    executor.respond_to_confirmation(request.request_id, True)
+    results = await execute_task
+    assert "executed read" in results[0].content
 
 
 @pytest.mark.anyio

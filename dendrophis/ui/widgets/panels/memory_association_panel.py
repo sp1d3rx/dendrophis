@@ -27,9 +27,7 @@ class MemoryAssociationPanel(TextPanel):
 
     def __init__(self, session: Session, event_bus: EventBus) -> None:
         super().__init__()
-        self._store = session._memory_store
         self._event_bus = event_bus
-        self._generator = MemoryAssociationGenerator(self._store)
         self._current_association: MemoryAssociationEvent | None = None
         self._dismissed = False
 

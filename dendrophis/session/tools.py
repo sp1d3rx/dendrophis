@@ -319,15 +319,17 @@ class SessionToolExecutor:
         """Apply permission policy to non-bash tool calls."""
         decision = policy.check_tool(tool_call.name)
         tool_object = self._tool_registry.get(tool_call.name) if self._tool_registry else None
-        # Tools self-declare confirmation needs (BaseTool.requires_confirmation);
-        # config lists add extra tools on top. Self-confirming tools (interactive
-        # wrappers) handle approval themselves, so don't double-prompt.
+        # Internal tools (permission_controlled=False, e.g. ask_multiple_choice) run
+        # their own user interaction — auto-approve them unless explicitly denied.
         if (
-            decision == Decision.ALLOW
-            and getattr(tool_object, "requires_confirmation", False)
-            and not getattr(tool_object, "self_confirming", False)
+            decision != Decision.DENY
+            and tool_object is not None
+            and not getattr(tool_object, "permission_controlled", True)
         ):
-            decision = Decision.CONFIRM
+            decision = Decision.ALLOW
+        # check_tool is fail-safe: ALLOW only when explicitly allowed
+        # (auto_approve_tools / allowed_tools), CONFIRM otherwise — so a tool's
+        # self-declared requires_confirmation needs no special-casing here.
         if decision == Decision.DENY:
             invalid_tools.append((call_index, tool_call, f"Tool '{tool_call.name}' is not permitted"))
             return
