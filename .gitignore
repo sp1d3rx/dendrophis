@@ -109,6 +109,9 @@ session-*.md
 # local review/audit findings notes
 *-findings.md
 
+# local presentation material
+local-ai-presentation.html
+
 # local dev scripts
 scripts/servers/start_splash_server.sh
 
