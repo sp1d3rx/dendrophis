@@ -59,6 +59,10 @@ extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "SIM", "C4", "B", "PT", "RET", "PERF", "RUF"]
+# F401 (unused import) is reported but never auto-stripped: ruff check --fix
+# runs automatically after every edit, and an import added ahead of its first
+# usage would otherwise be removed mid-edit, silently reverting the change.
+unfixable = ["F401"]
 
 [tool.ruff.lint.per-file-ignores]
 "dendrophis/config/defaults.py" = ["E501"]
