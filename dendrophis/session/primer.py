@@ -28,6 +28,7 @@ from dendrophis.memory.project import (
     _hash_file,
     _project_id,
     detect_project_root,
+    is_excluded_from_primer,
     load_primer,
     save_primer,
 )
@@ -92,6 +93,7 @@ def mutation_paths_from_tool_call(tool: Any, raw_arguments: str | None) -> list[
 
 # Marker prefix for the injected primer manifest (used to find/replace it).
 _MANIFEST_PREFIX = "[Primer: project manifest"
+
 
 # Per-file content cap when feeding evidence to the scout subagent.
 _SCOUT_CONTENT_CAP = 12000
@@ -823,7 +825,7 @@ class PrimerManager:
             path: Path to the file (relative to project root).
 
         Returns:
-            True on success, False otherwise.
+            True on success, False otherwise (including excluded temp/noise paths).
         """
         try:
             root = detect_project_root()
@@ -832,6 +834,10 @@ class PrimerManager:
 
             primer = load_primer(_project_id(root))
             if primer is None:
+                return False
+
+            if is_excluded_from_primer(path):
+                self._log(f"Refused to track excluded temporary/noise file: {path}")
                 return False
 
             resolved_root = root.resolve()

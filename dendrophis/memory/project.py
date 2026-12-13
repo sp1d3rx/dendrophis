@@ -265,17 +265,54 @@ def save_primer(primer: ProjectPrimer) -> Path:
     return path
 
 
+# Files that are never meaningful primer material: transient tool artifacts,
+# scratch dumps, and editor/OS noise. Applied at track time and pruned from
+# primers on load.
+_PRIMER_EXCLUDED_NAME_PATTERNS = (
+    "tmp_*",
+    "temp_*",
+    "*.swp",
+    "*.swo",
+    "*~",
+    ".DS_Store",
+    "Thumbs.db",
+)
+
+_PRIMER_EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"})
+
+
+def is_excluded_from_primer(relative_path: str) -> bool:
+    """Return True if a project-relative path is temporary/noise and should
+    never enter (or should be pruned from) the primer."""
+    path = Path(relative_path)
+    if any(part in _PRIMER_EXCLUDED_DIR_NAMES for part in path.parts):
+        return True
+    return any(path.match(pattern) for pattern in _PRIMER_EXCLUDED_NAME_PATTERNS)
+
+
 def load_primer(project_id: str) -> ProjectPrimer | None:
-    """Load a primer from disk. Returns None if not found or corrupt."""
+    """Load a primer from disk. Returns None if not found or corrupt.
+
+    Temporary/noise entries (see is_excluded_from_primer) are pruned on load
+    and the cleaned primer is persisted back, so stale junk self-heals.
+    """
     path = _primer_path(project_id)
     if not path.exists():
         return None
     try:
         raw_data = json.loads(path.read_text())
-        return ProjectPrimer.from_dict(raw_data)
+        primer = ProjectPrimer.from_dict(raw_data)
     except Exception as exc:
         logger.debug("Failed to load primer from %s: %s", path, exc)
         return None
+
+    excluded_entries = [entry for entry in primer.key_files if is_excluded_from_primer(entry.path)]
+    if excluded_entries:
+        for entry in excluded_entries:
+            primer.remove_file(entry.path)
+        save_primer(primer)
+        logger.info("Pruned %d excluded/temporary file(s) from primer %s", len(excluded_entries), project_id)
+    return primer
 
 
 def delete_primer(project_id: str) -> bool:

@@ -710,14 +710,12 @@ def test_system_prompt_has_no_primer_tool_instruction():
     assert "save_primer" not in system_content
 
 
-def test_deleted_temp_files_are_untracked_on_verify(primer_dir, project_root):
-    """Temp files created and deleted during a turn must leave the primer.
+def test_temp_files_never_enter_primer(primer_dir, project_root):
+    """Temp-named files are excluded at track/save time and never linger.
 
-    Regression: verify_files marked missing files stale forever, so temporary
-    test files the agent created and later deleted lingered in the primer and
-    kept being scouted/injected. Missing files are now untracked outright;
-    unreadable-but-present files stay stale (transient IO errors must not
-    delete real tracked files).
+    Supersedes the old delete-then-verify-untrack regression: exclusion is
+    now enforced earlier (track/save + load prune), so a tmp_* file can no
+    longer be tracked at all, deleted or not.
     """
     from dendrophis.memory.project import load_primer
 
@@ -726,21 +724,65 @@ def test_deleted_temp_files_are_untracked_on_verify(primer_dir, project_root):
     manager, _ = make_manager(project_root)
     project_id = manager.save_project_primer(extra_files=["alpha.py", "tmp_repro.py"])
 
-    reloaded_before_delete = load_primer(project_id)
-    assert sorted(entry.path for entry in reloaded_before_delete.key_files) == ["alpha.py", "tmp_repro.py"]
+    reloaded = load_primer(project_id)
+    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
 
-    # Agent deletes its temp file.
+    # Deleted temp file: still absent, and verify is a no-op for it.
     temp_file.unlink()
+    changed_paths = reloaded.verify_files(project_root)
+    assert "tmp_repro.py" not in changed_paths
+    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
 
-    changed_paths = reloaded_before_delete.verify_files(project_root)
-    assert "tmp_repro.py" not in changed_paths  # deleted != changed
-    assert [entry.path for entry in reloaded_before_delete.key_files] == ["alpha.py"]
-    assert not reloaded_before_delete.has_stale_files()
 
-    # The deletion persists: next save/load no longer lists the temp file.
-    save_primer(reloaded_before_delete)
-    reloaded_after_delete = load_primer(project_id)
-    assert [entry.path for entry in reloaded_after_delete.key_files] == ["alpha.py"]
+def test_is_excluded_from_primer_patterns():
+    """Exclusion matches temp names, editor/OS noise, and cache directories."""
+    from dendrophis.memory.project import is_excluded_from_primer
+
+    assert is_excluded_from_primer("tmp_repro.py")
+    assert is_excluded_from_primer("temp_notes.md")
+    assert is_excluded_from_primer("scratch/session.txt~")
+    assert is_excluded_from_primer("notes.swp")
+    assert is_excluded_from_primer(".DS_Store")
+    assert is_excluded_from_primer("dendrophis/__pycache__/client.cpython-313.pyc")
+    assert is_excluded_from_primer("node_modules/pkg/index.js")
+
+    # Real source files are never excluded.
+    assert not is_excluded_from_primer("dendrophis/session/primer.py")
+    assert not is_excluded_from_primer("tests/test_primer_scout.py")
+    assert not is_excluded_from_primer("tmp.py.bak")  # pattern is name-prefix on basename; .bak suffix stays real
+
+
+def test_load_primer_prunes_excluded_entries(tmp_path, monkeypatch):
+    """A primer on disk containing excluded entries is cleaned on load."""
+
+    import dendrophis.memory.project as project_module
+
+    primer_dir = tmp_path / "primers"
+    primer_dir.mkdir()
+    monkeypatch.setattr(project_module, "_PRIMER_DIR", primer_dir)
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    (project_root / "alpha.py").write_text("x = 1\n")
+    (project_root / "tmp_junk.py").write_text("y = 2\n")
+
+    primer = project_module.ProjectPrimer(
+        project_id="proj-test",
+        project_root=str(project_root),
+        project_name="proj",
+        key_files=[
+            project_module.FileEntry(path="alpha.py", content_hash="h1", language="python", summary="alpha"),
+            project_module.FileEntry(path="tmp_junk.py", content_hash="h2", language="python", summary="junk"),
+        ],
+    )
+    project_module.save_primer(primer)
+
+    reloaded = project_module.load_primer("proj-test")
+    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+
+    # Prune persisted: raw JSON no longer lists the junk file.
+    raw_data = json.loads((primer_dir / "proj-test.primer.json").read_text())
+    assert [entry["path"] for entry in raw_data["key_files"]] == ["alpha.py"]
 
 
 def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
