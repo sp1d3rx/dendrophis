@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from rich.markup import escape
 from textual.app import ComposeResult
@@ -14,10 +15,36 @@ from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static, TextArea
 
 from dendrophis.memory.events import stats_updated_event
+from dendrophis.memory.scope import GLOBAL_PROJECT_ID, default_scope
 from dendrophis.memory.search import MemorySearcher
 
 if TYPE_CHECKING:
+    from dendrophis.memory.models import MemoryEntry
     from dendrophis.session.session import Session
+
+    #: A memory paired with its relevance score and the matching method.
+    ScoredMemory = tuple[float, MemoryEntry, str]
+
+logger = logging.getLogger(__name__)
+
+#: Card previews longer than this get an ellipsis.
+PREVIEW_LENGTH = 180
+
+#: Project labels longer than this get truncated (terminal width budget).
+PROJECT_LABEL_LENGTH = 24
+
+
+class MemoryCard(Button):
+    """A clickable list-card representing one memory.
+
+    Carries its :class:`MemoryEntry` as a typed attribute so the screen can
+    resolve clicks without stashing ids on arbitrary widgets.
+    """
+
+    def __init__(self, markup: str, memory_item: MemoryEntry) -> None:
+        super().__init__(markup)
+        self.memory = memory_item
+        self.add_class("memory-card")
 
 
 class MemoryViewerScreen(ModalScreen[None]):
@@ -25,6 +52,7 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("escape", "dismiss_modal", "Close"),
+        ("s", "toggle_scope", "Toggle scope (current project / all memories)"),
     ]
 
     DEFAULT_CSS = """
@@ -72,6 +100,24 @@ class MemoryViewerScreen(ModalScreen[None]):
         height: 1;
         margin: 0 1;
     }
+    #scope-header {
+        width: 100%;
+        height: auto;
+    }
+    #scope-header .panel-title {
+        width: 1fr;
+    }
+    .scope-toggle-button {
+        width: auto;
+        margin-bottom: 1;
+    }
+    .scope-toggle-button.scope-all {
+        border: solid $accent;
+    }
+    .memory-load-more {
+        width: 100%;
+        margin: 1 0;
+    }
     .panel-title {
         text-style: bold;
         margin-bottom: 1;
@@ -118,6 +164,9 @@ class MemoryViewerScreen(ModalScreen[None]):
     # would fire an embedder round-trip per keystroke for noise results.
     MIN_SEARCH_CHARS = 4
 
+    #: Memories fetched per page; "Load more" appends the next page.
+    PAGE_SIZE = 50
+
     SEARCH_DEBOUNCE_SECONDS = 0.15
 
     def __init__(self, session: Session) -> None:
@@ -125,10 +174,21 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._session = session
         self._selected_memory_id: str | None = None
         self._search_timer: Timer | None = None
+        # Default to the current project's scope (plus global/legacy tier);
+        # toggled off to browse every project's memories.
+        self._show_all_scopes = False
+        # Cards rendered in the current unfiltered page-window (paging offset).
+        self._loaded_count = 0
+
+    # ------------------------------------------------------------------
+    # Composition
+    # ------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         with Vertical(id="memory-picker-container"):
-            yield Static("Browse & Search Memories", classes="panel-title")
+            with Horizontal(id="scope-header"):
+                yield Static("Browse & Search Memories", classes="panel-title")
+                yield Button("Scope: current project", id="scope-toggle", classes="scope-toggle-button")
             yield Input(placeholder="Search memories (semantic & keyword search)...", id="memory-search")
             yield Label("", id="memory-picker-status")
             with Horizontal(id="memory-picker-body"):
@@ -155,182 +215,279 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     def on_mount(self) -> None:
         """Populate the memory list and focus search input."""
+        self._refresh_scope_toggle_label()
         self.query_one("#memory-search", Input).focus()
         self._update_list("")
 
-    @staticmethod
-    def _query_memories_sync(memory_store: Any, cleaned_query: str) -> tuple[str, list[tuple[float, Any, str]]]:
-        """Query or search memories synchronously (safe to run in worker thread)."""
+    # ------------------------------------------------------------------
+    # Scope handling
+    # ------------------------------------------------------------------
+
+    def _active_scope_project_ids(self) -> list[str] | None:
+        """Return the project-id filter for the current scope mode.
+
+        ``None`` (no filter) when browsing all memories, otherwise the
+        default scope: current project + global tier + legacy unscoped.
+        """
+        if self._show_all_scopes:
+            return None
+        return default_scope()
+
+    def _refresh_scope_toggle_label(self) -> None:
+        """Update the scope toggle button text to reflect the current mode."""
+        toggle_button = self.query_one("#scope-toggle", Button)
+        if self._show_all_scopes:
+            toggle_button.label = "Scope: all memories"
+            toggle_button.add_class("scope-all")
+        else:
+            toggle_button.label = "Scope: current project"
+            toggle_button.remove_class("scope-all")
+
+    def _refresh_after_scope_change(self) -> None:
+        """Re-render the current query after the scope mode flipped."""
+        self._refresh_scope_toggle_label()
+        current_query = self.query_one("#memory-search", Input).value.strip()
+        if current_query and len(current_query) < self.MIN_SEARCH_CHARS:
+            # Stale short-input state: drop back to the recent list.
+            current_query = ""
+        self._update_list(current_query)
+
+    def action_toggle_scope(self) -> None:
+        """Switch between the current-project scope and all memories."""
+        self._show_all_scopes = not self._show_all_scopes
+        if not self.is_mounted:
+            return
+        self._refresh_after_scope_change()
+
+    # ------------------------------------------------------------------
+    # Data gathering (pure; safe to run in a worker thread)
+    # ------------------------------------------------------------------
+
+    def _gather_memories(self, cleaned_query: str, offset: int = 0) -> tuple[str, list[ScoredMemory]]:
+        """Load or search memories for a query, returning status text and scored rows.
+
+        ``scope_project_ids`` restricts the query to the active scope; no
+        filter means all memories regardless of project. Never touches the
+        widget tree, so it is safe inside ``asyncio.to_thread``.
+        """
+        memory_store = self._session.memory_store
+        if not memory_store:
+            return ("[red]Memory store is not available.[/red]", [])
+
+        scope_project_ids = self._active_scope_project_ids()
+        scope_note = "in current scope" if scope_project_ids is not None else "across all projects"
+
         if not cleaned_query:
-            memories = memory_store.list_memories(limit=50)
-            return (
-                f"Loaded {len(memories)} recent memories.",
-                [(1.0, memory_item, "saved") for memory_item in memories],
+            memory_items = memory_store.list_memories(
+                limit=self.PAGE_SIZE, offset=offset, project_ids=scope_project_ids
             )
-        searcher = MemorySearcher(memory_store)
-        results = searcher.search(query=cleaned_query, limit=50)
-        return (
-            f"Found {len(results)} matching memories for query.",
-            [(result_item.score, result_item.memory, result_item.method) for result_item in results],
+            shown_note = f"showing {offset + len(memory_items)}" if offset else "recent"
+            return (
+                f"Loaded {len(memory_items)} {shown_note} memories {scope_note}.",
+                [(1.0, memory_item, "saved") for memory_item in memory_items],
+            )
+
+        search_results = MemorySearcher(memory_store).search(
+            query=cleaned_query, limit=self.PAGE_SIZE, project_ids=scope_project_ids
         )
+        return (
+            f"Found {len(search_results)} matching memories {scope_note}.",
+            [(result_item.score, result_item.memory, result_item.method) for result_item in search_results],
+        )
+
+    # ------------------------------------------------------------------
+    # List rendering
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_created_at(created_at: str) -> str:
+        """Render an ISO timestamp readably, falling back to a raw prefix."""
+        if not created_at:
+            return ""
+        try:
+            parsed_time = datetime.fromisoformat(created_at)
+        except (ValueError, TypeError):
+            return created_at[:19].replace("T", " ")
+        return parsed_time.strftime("%Y-%m-%d %H:%M:%S")
+
+    @staticmethod
+    def _project_label(memory_item: MemoryEntry) -> str:
+        """Short project tag shown on cards in all-scopes mode."""
+        project_id = memory_item.project_id
+        if not project_id or project_id == GLOBAL_PROJECT_ID:
+            return "global"
+        return project_id[:PROJECT_LABEL_LENGTH]
+
+    def _build_card_button(self, memory_item: MemoryEntry, score: float, has_query: bool) -> MemoryCard:
+        """Compose one list-card widget for a memory."""
+        header_parts = [
+            f"[bold cyan]Memory {escape(memory_item.id[:8])}[/] [dim]•[/] [cyan]{escape(memory_item.source)}[/]"
+        ]
+        if self._show_all_scopes:
+            header_parts.append(f"[dim]•[/] [magenta]{escape(self._project_label(memory_item))}[/]")
+        if has_query:
+            header_parts.append(f"[dim]•[/] [yellow]score:{score:.4f}[/]")
+        readable_time = self._format_created_at(memory_item.created_at)
+        if readable_time:
+            header_parts.append(f"[dim]•[/] [dim]{escape(readable_time)}[/]")
+
+        card_lines = [" ".join(header_parts)]
+
+        preview_text = memory_item.content
+        if len(preview_text) > PREVIEW_LENGTH:
+            preview_text = preview_text[:PREVIEW_LENGTH] + "..."
+        card_lines.append(f"[white]{escape(preview_text)}[/white]")
+
+        if memory_item.tags:
+            tags_markup = ", ".join(f"#{escape(tag_item)}" for tag_item in memory_item.tags)
+            card_lines.append(f"[dim]Tags:[/] [italic green]{tags_markup}[/]")
+
+        card_button = MemoryCard("\n".join(card_lines), memory_item)
+        if self._selected_memory_id == memory_item.id:
+            card_button.add_class("selected")
+        return card_button
 
     def _render_scored_memories(
         self,
         list_container: Vertical,
         status_label: Label,
         status_message: str,
-        scored_memories: list[tuple[float, Any, str]],
+        scored_memories: list[ScoredMemory],
         has_query: bool,
+        is_append: bool = False,
     ) -> None:
-        list_container.remove_children(Button)
+        """Swap (or extend, for paging) the list contents with rendered cards."""
+        if not is_append:
+            self._loaded_count = 0
+            list_container.remove_children(MemoryCard)
         status_label.update(status_message)
         for score, memory_item, _method in scored_memories:
-            memory_id = memory_item.id
-            short_id = memory_id[:8]
-            content = memory_item.content
-            tags = memory_item.tags
-            created_at = memory_item.created_at
-            source = memory_item.source
+            self._loaded_count += 1
+            list_container.mount(self._build_card_button(memory_item, score, has_query))
+        if not has_query:
+            list_container.mount(self._build_load_more_button())
 
-            readable_time = ""
-            if created_at:
-                try:
-                    parsed_time = datetime.fromisoformat(created_at)
-                    readable_time = parsed_time.strftime("%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    readable_time = created_at[:19].replace("T", " ")
+    def _show_search_error(self, error: Exception) -> None:
+        self.query_one("#memory-picker-status", Label).update(
+            f"[red]Error searching memories: {escape(str(error))}[/red]"
+        )
 
-            card_parts = []
-            header = f"[bold cyan]Memory {escape(short_id)}[/] [dim]•[/] [cyan]{escape(source)}[/]"
-            if has_query:
-                header += f" [dim]•[/] [yellow]score:{score:.4f}[/]"
-            if readable_time:
-                header += f" [dim]•[/] [dim]{escape(readable_time)}[/]"
-            card_parts.append(header)
+    def _build_load_more_button(self) -> Button:
+        """The "Load more" pager button appended under an unfiltered list."""
+        load_more_button = Button(f"Load more ({self.PAGE_SIZE} at a time)", id="memory-load-more")
+        load_more_button.add_class("memory-load-more")
+        return load_more_button
 
-            preview_length = 180
-            preview_text = content[:preview_length] + "..." if len(content) > preview_length else content
-            card_parts.append(f"[white]{escape(preview_text)}[/white]")
-
-            if tags:
-                tags_str = ", ".join(f"#{escape(tag_item)}" for tag_item in tags)
-                card_parts.append(f"[dim]Tags:[/] [italic green]{tags_str}[/]")
-
-            card_button = Button("\n".join(card_parts))
-            card_button._memory_id = memory_id
-            card_button.add_class("memory-card")
-            if self._selected_memory_id == memory_id:
-                card_button.add_class("selected")
-            list_container.mount(card_button)
-
-    async def _update_list_async(self, cleaned_query: str) -> None:
-        memory_store = self._session.memory_store
-        status_label = self.query_one("#memory-picker-status", Label)
-        list_container = self.query_one("#memory-list-container", Vertical)
-        if not memory_store:
-            list_container.remove_children(Button)
-            status_label.update("[red]Memory store is not available.[/red]")
-            return
+    async def _refresh_memories_async(self, cleaned_query: str, offset: int = 0) -> None:
+        """Gather memories off the UI thread, then render (running-app path)."""
         try:
-            status_message, scored_memories = await asyncio.to_thread(
-                self._query_memories_sync, memory_store, cleaned_query
-            )
-            self._render_scored_memories(
-                list_container, status_label, status_message, scored_memories, bool(cleaned_query)
-            )
+            status_message, scored_memories = await asyncio.to_thread(self._gather_memories, cleaned_query, offset)
         except Exception as error:
-            status_label.update(f"[red]Error searching memories: {escape(str(error))}[/red]")
+            self._show_search_error(error)
+            return
+        self._render_scored_memories(
+            self.query_one("#memory-list-container", Vertical),
+            self.query_one("#memory-picker-status", Label),
+            status_message,
+            scored_memories,
+            bool(cleaned_query),
+            is_append=offset > 0,
+        )
+
+    def _refresh_memories_sync(self, cleaned_query: str, offset: int = 0) -> None:
+        """Same flow without an event loop (pre-mount / test path)."""
+        try:
+            status_message, scored_memories = self._gather_memories(cleaned_query, offset)
+        except Exception as error:
+            self._show_search_error(error)
+            return
+        self._render_scored_memories(
+            self.query_one("#memory-list-container", Vertical),
+            self.query_one("#memory-picker-status", Label),
+            status_message,
+            scored_memories,
+            bool(cleaned_query),
+            is_append=offset > 0,
+        )
 
     def _update_list(self, filter_text: str) -> None:
         """Rebuild the memory list based on search/filter criteria."""
         cleaned_query = filter_text.strip()
         if self.is_running:
-            self.run_worker(self._update_list_async(cleaned_query), group="memory_search", exclusive=True)
+            self.run_worker(self._refresh_memories_async(cleaned_query), group="memory_search", exclusive=True)
             return
+        self._refresh_memories_sync(cleaned_query)
 
-        memory_store = self._session.memory_store
-        status_label = self.query_one("#memory-picker-status", Label)
-        list_container = self.query_one("#memory-list-container", Vertical)
-        if not memory_store:
-            list_container.remove_children(Button)
-            status_label.update("[red]Memory store is not available.[/red]")
+    def _load_more_memories(self) -> None:
+        """Append the next page of recent memories to the current list."""
+        next_offset = self._loaded_count
+        if self.is_running:
+            self.run_worker(self._refresh_memories_async("", next_offset), group="memory_search", exclusive=True)
             return
-        try:
-            status_message, scored_memories = self._query_memories_sync(memory_store, cleaned_query)
-            self._render_scored_memories(
-                list_container, status_label, status_message, scored_memories, bool(cleaned_query)
-            )
-        except Exception as error:
-            status_label.update(f"[red]Error searching memories: {escape(str(error))}[/red]")
+        self._refresh_memories_sync("", next_offset)
 
-    def _show_detail(self, memory_item) -> None:
+    # ------------------------------------------------------------------
+    # Detail panel
+    # ------------------------------------------------------------------
+
+    def _show_detail(self, memory_item: MemoryEntry | None) -> None:
         """Display the full detail panel for a memory."""
         if not memory_item:
             return
 
         self._selected_memory_id = memory_item.id
 
-        # Show the detail container
-        detail_container = self.query_one("#memory-detail-container", Vertical)
-        detail_container.remove_class("hidden")
-
-        # Show view panel, hide edit panel
+        self.query_one("#memory-detail-container", Vertical).remove_class("hidden")
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).add_class("hidden")
 
-        # Build detail content
-        detail_parts = []
+        detail_parts = self._build_detail_lines(memory_item)
+        self.query_one("#detail-content", Static).update("\n".join(detail_parts))
+        self._mark_selected_card(memory_item.id)
 
-        # Header info
-        detail_parts.append(f"[bold cyan]Memory ID:[/bold cyan] {escape(str(memory_item.id))}")
-        detail_parts.append(f"[bold cyan]Source:[/bold cyan] {escape(str(memory_item.source))}")
+    @staticmethod
+    def _build_detail_lines(memory_item: MemoryEntry) -> list[str]:
+        """Render the detail panel's metadata and content lines."""
+        detail_parts = [
+            f"[bold cyan]Memory ID:[/bold cyan] {escape(memory_item.id)}",
+            f"[bold cyan]Source:[/bold cyan] {escape(memory_item.source)}",
+        ]
         if memory_item.project_id:
-            detail_parts.append(f"[bold cyan]Project:[/bold cyan] {escape(str(memory_item.project_id))}")
+            detail_parts.append(f"[bold cyan]Project:[/bold cyan] {escape(memory_item.project_id)}")
         if memory_item.session_id:
-            detail_parts.append(f"[bold cyan]Session:[/bold cyan] {escape(str(memory_item.session_id))}")
+            detail_parts.append(f"[bold cyan]Session:[/bold cyan] {escape(memory_item.session_id)}")
         if memory_item.created_at:
-            detail_parts.append(f"[bold cyan]Created:[/bold cyan] {escape(str(memory_item.created_at))}")
+            detail_parts.append(f"[bold cyan]Created:[/bold cyan] {escape(memory_item.created_at)}")
         if memory_item.updated_at:
-            detail_parts.append(f"[bold cyan]Updated:[/bold cyan] {escape(str(memory_item.updated_at))}")
+            detail_parts.append(f"[bold cyan]Updated:[/bold cyan] {escape(memory_item.updated_at)}")
         if memory_item.score:
             detail_parts.append(f"[bold cyan]Score:[/bold cyan] {memory_item.score}")
-
-        # Tags
         if memory_item.tags:
-            tags_str = ", ".join(f"#{escape(tag_item)}" for tag_item in memory_item.tags)
-            detail_parts.append(f"[bold cyan]Tags:[/bold cyan] {tags_str}")
+            tags_markup = ", ".join(f"#{escape(tag_item)}" for tag_item in memory_item.tags)
+            detail_parts.append(f"[bold cyan]Tags:[/bold cyan] {tags_markup}")
 
-        # Separator and content
-        detail_parts.append("")
-        detail_parts.append("[bold]Content:[/bold]")
-        detail_parts.append(escape(memory_item.content))
+        detail_parts.extend(["", "[bold]Content:[/bold]", escape(memory_item.content)])
+        return detail_parts
 
-        detail_text = "\n".join(detail_parts)
-        detail_static = self.query_one("#detail-content", Static)
-        detail_static.update(detail_text)
-
-        # Update card selection state
-        list_container = self.query_one("#memory-list-container", Vertical)
-        for widget in list_container.query("Button"):
-            widget.remove_class("selected")
-            if getattr(widget, "_memory_id", None) == memory_item.id:
-                widget.add_class("selected")
+    def _mark_selected_card(self, memory_id: str) -> None:
+        """Highlight the card whose memory is selected."""
+        for card_widget in self.query_one("#memory-list-container", Vertical).query(MemoryCard):
+            if card_widget.memory.id == memory_id:
+                card_widget.add_class("selected")
+            else:
+                card_widget.remove_class("selected")
 
     def _clear_detail(self) -> None:
         """Clear the detail panel and selection."""
         self._selected_memory_id = None
+        self.query_one("#detail-content", Static).update("")
+        self.query_one("#memory-detail-container", Vertical).add_class("hidden")
+        for card_widget in self.query_one("#memory-list-container", Vertical).query(MemoryCard):
+            card_widget.remove_class("selected")
 
-        # Clear detail content in place
-        detail_static = self.query_one("#detail-content", Static)
-        detail_static.update("")
-
-        # Hide the detail container entirely
-        detail_container = self.query_one("#memory-detail-container", Vertical)
-        detail_container.add_class("hidden")
-
-        list_container = self.query_one("#memory-list-container", Vertical)
-        for widget in list_container.query("Button"):
-            widget.remove_class("selected")
+    # ------------------------------------------------------------------
+    # Search input
+    # ------------------------------------------------------------------
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter the memory list as the user types, debounced.
@@ -358,56 +515,39 @@ class MemoryViewerScreen(ModalScreen[None]):
                 self._search_timer.stop()
             self._update_list(event.value.strip())
 
+    # ------------------------------------------------------------------
+    # Button actions
+    # ------------------------------------------------------------------
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Handle card selection, edit, and delete actions."""
-        button_id = event.button.id
-
-        # Card selection (cards store memory_id as custom attribute)
-        memory_id = getattr(event.button, "_memory_id", None)
-        if memory_id:
-            if self._session.memory_store:
-                memory_item = self._session.memory_store.get_memory(memory_id)
-                if memory_item:
-                    self._show_detail(memory_item)
+        """Handle card selection and the detail-panel action buttons."""
+        if isinstance(event.button, MemoryCard):
+            self._show_detail(event.button.memory)
             return
-
-        # Edit button (view panel)
-        if button_id == "detail-edit":
-            self._start_edit()
-            return
-
-        # Delete button (view panel)
-        if button_id == "detail-delete":
-            self._delete_memory()
-            return
-
-        # Save button (edit panel)
-        if button_id == "edit-save":
-            self._save_edit()
-            return
-
-        # Cancel button (edit panel)
-        if button_id == "edit-cancel":
-            self._cancel_edit()
-            return
+        match event.button.id:
+            case "memory-load-more":
+                self._load_more_memories()
+            case "detail-edit":
+                self._start_edit()
+            case "detail-delete":
+                self._delete_memory()
+            case "scope-toggle":
+                self._show_all_scopes = not self._show_all_scopes
+                if self.is_mounted:
+                    self._refresh_after_scope_change()
+            case "edit-save":
+                self._save_edit()
+            case "edit-cancel":
+                self._cancel_edit()
 
     def _start_edit(self) -> None:
         """Switch the detail panel to edit mode."""
-        if not self._selected_memory_id or not self._session.memory_store:
-            return
-
-        memory_item = self._session.memory_store.get_memory(self._selected_memory_id)
+        memory_item = self._selected_memory_from_store()
         if not memory_item:
             return
-
-        # Hide view panel, show edit panel
         self.query_one("#detail-view-panel", Vertical).add_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).remove_class("hidden")
-
-        # Populate edit fields
-        edit_textarea = self.query_one("#edit-textarea", TextArea)
-        edit_textarea.text = memory_item.content
-
+        self.query_one("#edit-textarea", TextArea).text = memory_item.content
         tags_input = self.query_one("#edit-tags", Input)
         tags_input.value = ", ".join(memory_item.tags) if memory_item.tags else ""
 
@@ -416,37 +556,25 @@ class MemoryViewerScreen(ModalScreen[None]):
         if not self._selected_memory_id or not self._session.memory_store:
             return
 
-        edit_textarea = self.query_one("#edit-textarea", TextArea)
-        new_content = edit_textarea.text
-
-        # Parse tags from comma-separated input
+        new_content = self.query_one("#edit-textarea", TextArea).text
         tags_input = self.query_one("#edit-tags", Input)
         new_tags = [tag.strip().lstrip("#") for tag in tags_input.value.split(",") if tag.strip()]
 
-        # Update the memory
         self._session.memory_store.update_memory(self._selected_memory_id, content=new_content, tags=new_tags)
         # Tag edits can shift tag stats; keep bus consumers in sync.
         self._publish_stats_updated()
 
-        # Refresh the list and show detail again
         self._update_list(self.query_one("#memory-search", Input).value)
         self._show_detail(self._session.memory_store.get_memory(self._selected_memory_id))
         self.query_one("#memory-search", Input).focus()
 
     def _cancel_edit(self) -> None:
         """Cancel editing and restore detail view."""
-        if not self._selected_memory_id or not self._session.memory_store:
-            return
-
-        memory_item = self._session.memory_store.get_memory(self._selected_memory_id)
+        memory_item = self._selected_memory_from_store()
         if not memory_item:
             return
-
-        # Switch back to view panel
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).add_class("hidden")
-
-        # Rebuild detail content
         self._update_list(self.query_one("#memory-search", Input).value)
         self._show_detail(memory_item)
 
@@ -455,16 +583,20 @@ class MemoryViewerScreen(ModalScreen[None]):
         if not self._selected_memory_id or not self._session.memory_store:
             return
 
-        memory_id = self._selected_memory_id
-        self._session.memory_store.delete_memory(memory_id)
+        self._session.memory_store.delete_memory(self._selected_memory_id)
         # The store changed outside the memory tools; publish fresh stats so
         # web bridge / stats consumers do not drift until the next tool save.
         self._publish_stats_updated()
 
-        # Refresh the list and clear detail
         self._update_list("")
         self._clear_detail()
         self.query_one("#memory-search", Input).focus()
+
+    def _selected_memory_from_store(self) -> MemoryEntry | None:
+        """Fetch the currently selected memory, or None if unavailable."""
+        if not self._selected_memory_id or not self._session.memory_store:
+            return None
+        return self._session.memory_store.get_memory(self._selected_memory_id)
 
     def _publish_stats_updated(self) -> None:
         """Publish MemoryStatsUpdatedEvent after a direct store mutation.
@@ -480,8 +612,9 @@ class MemoryViewerScreen(ModalScreen[None]):
             stats_event = stats_updated_event(memory_store)
             if stats_event is not None:
                 event_bus.publish(stats_event)
-        except Exception:
-            pass
+        except Exception as stats_error:
+            # Best-effort contract: log instead of swallowing silently.
+            logger.warning("Failed to publish memory stats update: %s", stats_error)
 
     def action_dismiss_modal(self) -> None:
         """Close the memory viewer modal."""
