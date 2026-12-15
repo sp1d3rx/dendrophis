@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -217,11 +217,16 @@ class PrimerManager:
         event_bus: IEventBus | None = None,
         saver: Callable[[list[str] | None], str | None] | None = None,
         tool_registry: Any | None = None,
+        exclude_patterns: Sequence[str] | None = None,
     ) -> None:
         self._context = context
         self._understanding_detector = understanding_detector
         self._debug_logger = debug_logger
         self._subagent_executor = subagent_executor
+        # Configured fnmatch filters (caching.primer_exclude_patterns) layered
+        # on the built-in noise patterns; injected by SessionFactory so every
+        # capture path and load-primer prune honors them.
+        self._exclude_patterns: tuple[str, ...] = tuple(exclude_patterns or ())
         # Invoked after a background scout refresh completes (success or
         # failure) so the UI can refresh primer state. Set by the factory.
         self._scout_refresh_done_callback = scout_refresh_done_callback
@@ -307,7 +312,7 @@ class PrimerManager:
 
             project_id = _project_id(root)
             now_iso = datetime.now().isoformat()
-            existing_primer = load_primer(project_id)
+            existing_primer = load_primer(project_id, self._exclude_patterns)
             if existing_primer is not None:
                 primer = existing_primer
                 primer.project_root = str(root)
@@ -344,6 +349,9 @@ class PrimerManager:
 
             # Helper: capture a file into the primer with cached structure evidence.
             def _capture_file(relative_path: str) -> None:
+                if is_excluded_from_primer(relative_path, self._exclude_patterns):
+                    self._log(f"Skipped excluded file during primer save: {relative_path}")
+                    return
                 try:
                     text = (resolved_root / relative_path).read_text(encoding="utf-8", errors="replace")
                     primer.add_file(
@@ -495,7 +503,7 @@ class PrimerManager:
                 result["error"] = "no project root"
                 return result
 
-            primer = load_primer(project_id)
+            primer = load_primer(project_id, self._exclude_patterns)
             if primer is None:
                 result["error"] = "primer not found"
                 return result
@@ -622,7 +630,7 @@ class PrimerManager:
             if root is None:
                 return None
 
-            primer = load_primer(_project_id(root))
+            primer = load_primer(_project_id(root), self._exclude_patterns)
             if primer is None:
                 return None
 
@@ -684,7 +692,7 @@ class PrimerManager:
             if root is None:
                 return result
 
-            primer = load_primer(_project_id(root))
+            primer = load_primer(_project_id(root), self._exclude_patterns)
             if primer is None:
                 return result
 
@@ -836,7 +844,7 @@ class PrimerManager:
             if primer is None:
                 return False
 
-            if is_excluded_from_primer(path):
+            if is_excluded_from_primer(path, self._exclude_patterns):
                 self._log(f"Refused to track excluded temporary/noise file: {path}")
                 return False
 

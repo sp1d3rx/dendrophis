@@ -645,6 +645,9 @@ class Session:
             self._primer_manager._subagent_executor = (
                 self._subagent_bootstrapper.executor if self._subagent_bootstrapper else None
             )
+            # Refresh the exclusion snapshot so pattern edits (e.g. from the
+            # primer screen or a hand-edited config) apply without a restart.
+            self._primer_manager._exclude_patterns = tuple(self.config.caching.primer_exclude_patterns)
 
         if getattr(self, "mcp_manager", None):
             if hasattr(self.mcp_manager, "config"):

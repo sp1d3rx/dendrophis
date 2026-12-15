@@ -90,3 +90,25 @@ def test_permissions_auto_approve_tools_roundtrip() -> None:
     assert parsed.permissions.auto_approve_tools == ["delete_memory"]
     assert parsed.permissions.denied_tools == ["bash"]
     assert DendrophisConfig().permissions.auto_approve_tools == []
+
+
+def test_set_config_value_writes_nested_key_and_roundtrips(tmp_path: Path) -> None:
+    """set_config_value updates a nested key in raw YAML, saves, and re-validates."""
+    config_file_path = tmp_path / "config.yaml"
+    config_file_path.write_text("llm:\n  model: test-model\n", encoding="utf-8")
+
+    load_result = ConfigLoader.load(str(config_file_path))
+    loader = load_result.loader
+
+    loader.set_config_value(["caching", "primer_exclude_patterns"], ["docs/*", "*.bak"])
+    loader.set_config_value(["brand_new_section", "some_key"], 42)
+
+    saved_yaml = config_file_path.read_text(encoding="utf-8")
+    assert "docs/*" in saved_yaml
+    assert "some_key: 42" in saved_yaml
+
+    reloaded = ConfigLoader.load(str(config_file_path))
+    assert reloaded.config.caching.primer_exclude_patterns == ["docs/*", "*.bak"]
+
+    with pytest.raises(ValueError, match="at least one key"):
+        loader.set_config_value([], "nope")

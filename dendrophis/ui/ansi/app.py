@@ -371,6 +371,7 @@ class AnsiApp:
         self._reader = AnsiInputReader(
             commands_provider=self._slash_command_completions,
             skill_names_provider=self._skill_names,
+            exclude_patterns_provider=lambda: self._session.config.caching.primer_exclude_patterns,
             input_fn=input_fn,
             history_path=history_path,
         )

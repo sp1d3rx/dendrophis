@@ -747,10 +747,82 @@ def test_is_excluded_from_primer_patterns():
     assert is_excluded_from_primer("node_modules/pkg/index.js")
     assert is_excluded_from_primer("12-12-panels-review-findings.md")
 
-    # Real source files are never excluded.
+    # Real source files are never excluded (built-in list carries no test patterns;
+    # those come from caching.primer_exclude_patterns, tested below).
     assert not is_excluded_from_primer("dendrophis/session/primer.py")
     assert not is_excluded_from_primer("tests/test_primer_scout.py")
     assert not is_excluded_from_primer("tmp.py.bak")  # pattern is name-prefix on basename; .bak suffix stays real
+
+
+def test_is_excluded_from_primer_extra_patterns():
+    """Config-driven fnmatch filters layer on top of the built-in noise list."""
+    from dendrophis.config.schema import DEFAULT_PRIMER_EXCLUDE_PATTERNS
+    from dendrophis.memory.project import is_excluded_from_primer
+
+    defaults = DEFAULT_PRIMER_EXCLUDE_PATTERNS
+
+    # Test subtrees and test files are excluded with the default config list.
+    assert is_excluded_from_primer("tests/test_memory.py", defaults)
+    assert is_excluded_from_primer("src/tests/helpers.py", defaults)
+    assert is_excluded_from_primer("conftest.py", defaults)
+    assert is_excluded_from_primer("pkg/conftest.py", defaults)
+    # test_*.py matches by basename at any depth.
+    assert is_excluded_from_primer("dendrophis/test_helpers.py", defaults)
+
+    # Real source and lookalike names are not caught.
+    assert not is_excluded_from_primer("dendrophis/session/primer.py", defaults)
+
+    # A leading "*/" matches at any depth INCLUDING the project root: plain
+    # fnmatch would miss a root-level ".fingerprint/x" (no leading segment).
+    assert is_excluded_from_primer(".fingerprint/abc123.json", ["*/.fingerprint/*"])
+    assert is_excluded_from_primer("pkg/.fingerprint/abc123.json", ["*/.fingerprint/*"])
+    assert is_excluded_from_primer("a/b/.fingerprint/x", ["*/.fingerprint/*"])
+    # The pattern still requires the ".fingerprint" segment: unrelated paths pass.
+    assert not is_excluded_from_primer(".fingerprints/abc.json", ["*/.fingerprint/*"])
+    assert not is_excluded_from_primer("dendrophis/session/primer.py", ["*/.fingerprint/*"])
+    assert not is_excluded_from_primer("tests_utils/helper.py", defaults)
+    assert not is_excluded_from_primer("dendrophis/testing.py", defaults)
+
+    # Without extra patterns the built-in behavior is unchanged.
+    assert not is_excluded_from_primer("tests/test_memory.py")
+
+
+def test_load_primer_prunes_with_extra_exclude_patterns(tmp_path, monkeypatch):
+    """Configured exclusion patterns prune test entries from primers on load."""
+    import dendrophis.memory.project as project_module
+
+    primer_dir = tmp_path / "primers"
+    primer_dir.mkdir()
+    monkeypatch.setattr(project_module, "_PRIMER_DIR", primer_dir)
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    (project_root / "alpha.py").write_text("x = 1\n")
+    (project_root / "tests").mkdir()
+    (project_root / "tests" / "test_alpha.py").write_text("def test_alpha(): pass\n")
+
+    primer = project_module.ProjectPrimer(
+        project_id="proj-extra",
+        project_root=str(project_root),
+        project_name="proj",
+        key_files=[
+            project_module.FileEntry(path="alpha.py", content_hash="h1", language="python", summary="alpha"),
+            project_module.FileEntry(path="tests/test_alpha.py", content_hash="h2", language="python", summary="test"),
+        ],
+    )
+    project_module.save_primer(primer)
+
+    # Without the config patterns nothing is pruned.
+    unfiltered = project_module.load_primer("proj-extra")
+    assert sorted(entry.path for entry in unfiltered.key_files) == ["alpha.py", "tests/test_alpha.py"]
+
+    # With the default config patterns the test entry is pruned and persisted away.
+    from dendrophis.config.schema import DEFAULT_PRIMER_EXCLUDE_PATTERNS
+
+    reloaded = project_module.load_primer("proj-extra", DEFAULT_PRIMER_EXCLUDE_PATTERNS)
+    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+    raw_data = json.loads((primer_dir / "proj-extra.primer.json").read_text())
+    assert [entry["path"] for entry in raw_data["key_files"]] == ["alpha.py"]
 
 
 def test_load_primer_prunes_excluded_entries(tmp_path, monkeypatch):

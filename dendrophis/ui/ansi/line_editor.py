@@ -49,11 +49,13 @@ class LineEditor:
         self,
         commands_provider: Callable[[], list[str]] | None = None,
         skill_names_provider: Callable[[], list[str]] | None = None,
+        exclude_patterns_provider: Callable[[], list[str]] | None = None,
         history_path: Path | None = None,
         output_stream=None,
     ) -> None:
         self._commands_provider = commands_provider
         self._skill_names_provider = skill_names_provider
+        self._exclude_patterns_provider = exclude_patterns_provider
         self._history_path = history_path or (Path.home() / ".config" / "dendrophis" / "ansi_history")
         self._output_stream = output_stream
 
@@ -126,7 +128,8 @@ class LineEditor:
             self._matches = [item for item in self._all_completions() if item.startswith(token)]
         elif token.startswith("@"):
             file_prefix = token[1:]
-            matched_files = find_matching_files(file_prefix, limit=20)
+            exclude_patterns = self._exclude_patterns_provider() if self._exclude_patterns_provider else []
+            matched_files = find_matching_files(file_prefix, limit=20, exclude_patterns=exclude_patterns)
             self._matches = [f"@{matched_path}" for matched_path in matched_files]
         else:
             self._matches = []

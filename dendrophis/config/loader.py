@@ -183,6 +183,22 @@ class ConfigLoader:
         llm_map[key] = value
         self.save()
 
+    def set_config_value(self, keys: list[str], value: Any) -> None:
+        """Update a nested key (e.g. ``["caching", "primer_exclude_patterns"]``)
+        in the on-disk YAML config and save. Intermediate mappings are created
+        when missing or not a mapping."""
+        if not keys:
+            raise ValueError("set_config_value requires at least one key")
+        current_map = self._raw
+        for key in keys[:-1]:
+            existing = current_map.get(key)
+            if not isinstance(existing, dict):
+                existing = {}
+                current_map[key] = existing
+            current_map = existing
+        current_map[keys[-1]] = value
+        self.save()
+
     @property
     def raw_yaml(self) -> str:
         """Return current config serialised as a YAML string."""

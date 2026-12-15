@@ -75,18 +75,21 @@ class MainScreenAutocomplete:
 
     def _complete_files(self, autocomplete_widget: FileAutocomplete, prefix: str) -> None:
         """Find matching files asynchronously off the UI thread."""
+        exclude_patterns = self._session.config.caching.primer_exclude_patterns
         if not getattr(self, "is_running", False):
-            autocomplete_widget.set_suggestions(_find_matching_files(prefix, 15), kind="file")
+            autocomplete_widget.set_suggestions(_find_matching_files(prefix, 15, exclude_patterns), kind="file")
             return
         self.run_worker(
-            self._complete_files_async(autocomplete_widget, prefix),
+            self._complete_files_async(autocomplete_widget, prefix, exclude_patterns),
             group="file_autocomplete",
             exclusive=True,
         )
 
-    async def _complete_files_async(self, autocomplete_widget: FileAutocomplete, prefix: str) -> None:
+    async def _complete_files_async(
+        self, autocomplete_widget: FileAutocomplete, prefix: str, exclude_patterns: list[str]
+    ) -> None:
         """Run workspace file walk in a worker thread and apply suggestions."""
-        matched_files = await asyncio.to_thread(_find_matching_files, prefix, 15)
+        matched_files = await asyncio.to_thread(_find_matching_files, prefix, 15, exclude_patterns)
         input_bar = self.query_one(InputBar)
         if input_bar._completing:
             autocomplete_widget.set_suggestions(matched_files, kind="file")

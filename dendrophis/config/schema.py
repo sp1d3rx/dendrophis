@@ -58,6 +58,17 @@ def _coerce_value(value: Any, target: Any) -> Any:
     return value
 
 
+# Default fnmatch filters for caching.primer_exclude_patterns: keep test
+# suites out of the primer manifest. Patterns match the full project-relative
+# path or just the basename (see dendrophis.memory.project._matches_any_pattern).
+DEFAULT_PRIMER_EXCLUDE_PATTERNS: list[str] = [
+    "tests/*",
+    "*/tests/*",
+    "test_*.py",
+    "conftest.py",
+]
+
+
 def from_dict(cls: type, mapping: dict[str, Any]) -> Any:
     """Build a ConfigModel subclass from a raw mapping, ignoring unknown keys."""
     if not isinstance(mapping, dict):
@@ -268,6 +279,12 @@ class CachingConfig(ConfigModel):
     # Primer (project memory) feature controls
     # ──────────────────────────────────────────────────────────────────────
     pr_enabled: bool = True  # Enable/disable primer saving/loading entirely
+    # User-configured fnmatch filters for files kept out of the primer, layered
+    # on top of the built-in noise patterns in dendrophis.memory.project.
+    # Patterns match the full project-relative path or just the basename.
+    primer_exclude_patterns: list[str] = field(
+        default_factory=lambda: list(DEFAULT_PRIMER_EXCLUDE_PATTERNS),
+    )
 
 
 @dataclass

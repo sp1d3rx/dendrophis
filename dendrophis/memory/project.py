@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import configparser
+import fnmatch
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -282,20 +284,57 @@ _PRIMER_EXCLUDED_NAME_PATTERNS = (
 _PRIMER_EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"})
 
 
-def is_excluded_from_primer(relative_path: str) -> bool:
+def _matches_any_pattern(relative_path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    """fnmatch a project-relative posix path against patterns.
+
+    A pattern matches when it matches the full relative path or just the
+    basename, so noise patterns like ``tmp_*`` catch files at any depth while
+    path-shaped patterns like ``tests/*`` or ``*/tests/*`` target subtrees.
+    Note fnmatch ``*`` crosses ``/`` boundaries, so ``tests/*`` also matches
+    nested paths beneath a top-level ``tests/`` directory. A pattern with a
+    leading ``*/`` also matches at the project root (``*/.fingerprint/*``
+    catches ``.fingerprint/x``), since plain fnmatch would require at least
+    one leading directory segment.
+    """
+    if not patterns:
+        return False
+    normalized = relative_path.replace("\\", "/")
+    basename = normalized.rpartition("/")[2]
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(normalized, pattern) or fnmatch.fnmatchcase(basename, pattern):
+            return True
+        # A leading "*/" means any depth INCLUDING the project root: also test
+        # the path as if it sat one directory deeper, so "*/.fingerprint/*"
+        # catches a root-level ".fingerprint/x" (fnmatch alone requires at
+        # least one leading segment for the "*/" to consume).
+        if pattern.startswith("*/") and fnmatch.fnmatchcase(f"any/{normalized}", pattern):
+            return True
+    return False
+
+
+def is_excluded_from_primer(relative_path: str, extra_patterns: Sequence[str] = ()) -> bool:
     """Return True if a project-relative path is temporary/noise and should
-    never enter (or should be pruned from) the primer."""
+    never enter (or should be pruned from) the primer.
+
+    extra_patterns carries user/configured fnmatch filters (e.g. the
+    caching.primer_exclude_patterns config list, which defaults to test
+    directories) layered on top of the built-in noise patterns.
+    """
     path = Path(relative_path)
     if any(part in _PRIMER_EXCLUDED_DIR_NAMES for part in path.parts):
         return True
-    return any(path.match(pattern) for pattern in _PRIMER_EXCLUDED_NAME_PATTERNS)
+    return _matches_any_pattern(relative_path, _PRIMER_EXCLUDED_NAME_PATTERNS) or _matches_any_pattern(
+        relative_path, extra_patterns
+    )
 
 
-def load_primer(project_id: str) -> ProjectPrimer | None:
+def load_primer(project_id: str, extra_exclude_patterns: Sequence[str] = ()) -> ProjectPrimer | None:
     """Load a primer from disk. Returns None if not found or corrupt.
 
     Temporary/noise entries (see is_excluded_from_primer) are pruned on load
     and the cleaned primer is persisted back, so stale junk self-heals.
+    extra_exclude_patterns carries user/configured fnmatch filters so newly
+    excluded subtrees (e.g. tests) prune from existing primers too.
     """
     path = _primer_path(project_id)
     if not path.exists():
@@ -307,7 +346,9 @@ def load_primer(project_id: str) -> ProjectPrimer | None:
         logger.debug("Failed to load primer from %s: %s", path, exc)
         return None
 
-    excluded_entries = [entry for entry in primer.key_files if is_excluded_from_primer(entry.path)]
+    excluded_entries = [
+        entry for entry in primer.key_files if is_excluded_from_primer(entry.path, extra_exclude_patterns)
+    ]
     if excluded_entries:
         for entry in excluded_entries:
             primer.remove_file(entry.path)

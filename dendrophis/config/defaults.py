@@ -134,6 +134,12 @@ caching:
   # Primer (project memory) feature controls
   # ──────────────────────────────────────────────────────────────────────
   pr_enabled: true  # Enable/disable primer saving/loading entirely
+  # fnmatch filters for files kept out of the primer (match full relative path or basename)
+  primer_exclude_patterns:
+    - "tests/*"
+    - "*/tests/*"
+    - "test_*.py"
+    - "conftest.py"
 
 memory:
   # --- Memory Embedding Model (OpenAI-compatible embeddings API) ---

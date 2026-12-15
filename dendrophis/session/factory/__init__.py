@@ -117,6 +117,7 @@ class SessionFactory:
             subagent_executor=subagent_bootstrapper.executor,
             event_bus=bus,
             tool_registry=tool_registry,
+            exclude_patterns=config.caching.primer_exclude_patterns,
         )
         persister = SessionPersister(
             context=context,

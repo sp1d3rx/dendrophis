@@ -47,11 +47,13 @@ class AnsiInputReader:
         self,
         commands_provider: Callable[[], list[str]] | None = None,
         skill_names_provider: Callable[[], list[str]] | None = None,
+        exclude_patterns_provider: Callable[[], list[str]] | None = None,
         input_fn: Callable[[str], str] | None = None,
         history_path: Path | None = None,
     ) -> None:
         self._commands_provider = commands_provider
         self._skill_names_provider = skill_names_provider
+        self._exclude_patterns_provider = exclude_patterns_provider
         self._input_fn = input_fn or input
         self._history_path = history_path or (Path.home() / ".config" / "dendrophis" / "ansi_history")
         self._completion_matches: list[str] = []
@@ -70,6 +72,7 @@ class AnsiInputReader:
             self._line_editor = LineEditor(
                 commands_provider=self._commands_provider,
                 skill_names_provider=self._skill_names_provider,
+                exclude_patterns_provider=self._exclude_patterns_provider,
                 history_path=self._history_path,
                 output_stream=sys.stdout,
             )
@@ -167,7 +170,8 @@ class AnsiInputReader:
                 ]
             elif text.startswith("@"):
                 file_prefix = text[1:]
-                matched_files = find_matching_files(file_prefix, limit=20)
+                exclude_patterns = self._exclude_patterns_provider() if self._exclude_patterns_provider else []
+                matched_files = find_matching_files(file_prefix, limit=20, exclude_patterns=exclude_patterns)
                 self._completion_matches = [f"@{matched_path}" for matched_path in matched_files]
             else:
                 self._completion_matches = []

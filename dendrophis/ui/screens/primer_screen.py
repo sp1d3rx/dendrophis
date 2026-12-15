@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import os
+import asyncio
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.markup import escape
-from textual import events
+from textual import events, work
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Static
 
+from dendrophis.context.tokenizer import count_tokens
 from dendrophis.memory.project import _project_id, detect_project_root, load_primer
+from dendrophis.ui.common import find_matching_files
 from dendrophis.ui.widgets.input_bar import FileAutocomplete
 
 if TYPE_CHECKING:
@@ -24,6 +26,7 @@ class PrimerScreen(Screen):
 
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("escape", "dismiss_modal", "Close"),
+        ("delete", "untrack_selected", "Untrack selected file"),
     ]
 
     DEFAULT_CSS = """
@@ -43,21 +46,11 @@ class PrimerScreen(Screen):
         border-top: solid $primary 30%;
         padding-top: 1;
     }
-    #file-scroll {
+    #file-table {
         height: 1fr;
+        min-height: 12;
         border: solid $panel-lighten-1;
-        background: $panel;
-        padding: 0 1;
         margin-bottom: 1;
-        scrollbar-gutter: stable;
-    }
-    .file-row {
-        height: 3;
-        margin: 0;
-        color: $text;
-    }
-    .file-row:focus {
-        color: $accent;
     }
     #add-row {
         height: 3;
@@ -66,6 +59,22 @@ class PrimerScreen(Screen):
     #add-input {
         width: 1fr;
         margin-right: 1;
+    }
+    /* Explicit heights: the exclude row's Input/Label defaulted to auto and
+       stretched the row to 9, eating the file list's 1fr share. */
+    #exclude-row {
+        height: 3;
+        margin-top: 1;
+    }
+    #exclude-label {
+        width: 22;
+        height: 3;
+        padding: 1 1 0 0;
+        color: $text-muted;
+    }
+    #exclude-input {
+        width: 1fr;
+        height: 3;
     }
     #add-btn {
         width: 12;
@@ -77,17 +86,18 @@ class PrimerScreen(Screen):
     }
     #actions {
         height: auto;
-        dock: bottom;
         margin-top: 1;
+    }
+    #untrack-btn {
+        margin-right: 1;
     }
     #save-btn {
         margin-right: 1;
     }
-    FileAutocomplete {
-        dock: bottom;
-        layer: top;
-        offset: 2 -9;
-    }
+    /* Dropdown overlays the add-row area (layer: top keeps it above the
+       container). The vertical offset is computed in on_mount from the actual
+       input/footer geometry — FileAutocomplete's own DEFAULT_CSS (offset 2 -6)
+       wins over type selectors here, so it must not be relied on. */
     """
 
     def __init__(self, session: Session) -> None:
@@ -96,63 +106,185 @@ class PrimerScreen(Screen):
         self._file_paths: list[str] = []
         self._completing: bool = False
         self._applying_suggestion: bool = False
+        # Paths clicked for removal; confirmed by the Untrack button or Del.
+        self._mark_for_removal: set[str] = set()
+
+    def _current_exclude_patterns_text(self) -> str:
+        return ", ".join(self._session.config.caching.primer_exclude_patterns)
+
+    def _save_exclude_patterns(self) -> None:
+        """Persist the exclude-patterns input to caching.primer_exclude_patterns.
+
+        No-op when unchanged. On change: write the config, reload the session
+        config (refreshing the primer manager's patterns live), and refresh the
+        file list so newly excluded entries prune immediately.
+        """
+        status = self.query_one("#status-label", Label)
+        patterns_text = self.query_one("#exclude-input", Input).value
+        new_patterns = [pattern.strip() for pattern in patterns_text.split(",") if pattern.strip()]
+        if new_patterns == list(self._session.config.caching.primer_exclude_patterns):
+            return
+        try:
+            self._session.config_loader.set_config_value(["caching", "primer_exclude_patterns"], new_patterns)
+            # Mirror the change onto the in-memory config too: the file-list
+            # prune below reads session.config, and a real Session.refresh
+            # handles reload_config synchronously (no awaiting needed).
+            self._session.config.caching.primer_exclude_patterns = new_patterns
+            self._session.reload_config()
+        except Exception as save_error:
+            status.update(f"[red]Could not save exclude patterns: {escape(str(save_error))}[/red]")
+            return
+        self._refresh_list()
 
     def compose(self) -> ComposeResult:
         yield Header()
         with Vertical(id="primer-container"):
             yield Static("Project Primer — Tracked Files", classes="section-label")
             yield Label("", id="status-label")
-            with VerticalScroll(id="file-scroll"):
-                pass
+            yield DataTable(id="file-table", cursor_type="row", zebra_stripes=True)
             with Horizontal(id="add-row"):
                 yield Input(placeholder="File path to add (relative to project root)…", id="add-input")
                 yield Button("Add File", id="add-btn", variant="primary")
+            with Horizontal(id="exclude-row"):
+                yield Label("Exclude patterns:", id="exclude-label")
+                yield Input(value=self._current_exclude_patterns_text(), id="exclude-input")
             with Horizontal(id="actions"):
-                yield Button("Save", id="save-btn", variant="success")
+                yield Button("Untrack Selected", id="untrack-btn", variant="error")
+                yield Button("Save Patterns", id="save-btn", variant="success")
                 yield Button("Cancel (Esc)", id="close-btn")
         yield FileAutocomplete()
         yield Footer()
 
     def on_mount(self) -> None:
+        table = self.query_one("#file-table", DataTable)
+        table.add_column("File", key="path")
+        table.add_column("Language", key="language")
+        table.add_column("Summary Tokens", key="tokens")
         self._refresh_list()
         self.query_one("#add-input", Input).focus()
 
+    def _position_autocomplete(self) -> None:
+        """Anchor the dropdown directly below the add-input row.
+
+        FileAutocomplete's own DEFAULT_CSS docks it to the screen bottom with a
+        fixed offset tuned for the main input bar, which landed it on top of the
+        typing area here. Called lazily when suggestions appear — at mount time
+        the layout has not been measured yet. The dropdown sits entirely ABOVE
+        the add-input row (covering the file list, like the main screen's
+        dropdown above the input bar) so it never obscures what is being typed.
+        """
+        autocomplete = self.query_one(FileAutocomplete)
+        add_input = self.query_one("#add-input", Input)
+        footer = self.query_one(Footer)
+        exclude_row = self.query_one("#exclude-row", Horizontal)
+        actions = self.query_one("#actions", Horizontal)
+
+        # Empirically (Textual 6.x) the docked baseline absorbs the widget's own
+        # CSS offset: a lift of rows_to_clear + 1 puts the dropdown's bottom
+        # edge at the input row's bottom edge, so adding the input's own height
+        # lifts it clear to sit just above the input's top edge.
+        rows_to_clear = (
+            (exclude_row.size.height + 1)  # +1 margin
+            + (actions.size.height + 1)
+            + (self.screen.size.height - footer.region.y)  # footer strip
+        )
+        lift = rows_to_clear + 1 + add_input.region.height
+        autocomplete.styles.width = 50
+        autocomplete.styles.offset = (2, -lift)
+
     def _refresh_list(self) -> None:
         root = detect_project_root()
-        scroll = self.query_one("#file-scroll", VerticalScroll)
-        scroll.remove_children()
+        table = self.query_one("#file-table", DataTable)
+        table.clear()
 
         if root is None:
             self._file_paths = []
             self.query_one("#status-label", Label).update("No project root detected.")
             return
 
-        primer = load_primer(_project_id(root))
+        primer = load_primer(_project_id(root), self._session.config.caching.primer_exclude_patterns)
         if primer is None or not primer.key_files:
             self._file_paths = []
             self.query_one("#status-label", Label).update("No files tracked yet. Add one below.")
             return
 
         self._file_paths = [entry.path for entry in primer.key_files]
+        self._mark_for_removal.clear()
         count = len(self._file_paths)
-        self.query_one("#status-label", Label).update(f"{count} file(s) tracked — uncheck to remove")
-        for path in self._file_paths:
-            checkbox = Checkbox(path, value=True, classes="file-row")
-            checkbox.file_path = path
-            scroll.mount(checkbox)
+        self.query_one("#status-label", Label).update(f"{count} file(s) tracked — click a row to mark ✗ for removal")
+        total_tokens = 0
+        for entry in primer.key_files:
+            # Summary tokens: what this file actually costs the injected primer
+            # manifest, not the full file size.
+            tokens = count_tokens(entry.summary) if entry.summary else 0
+            total_tokens += tokens
+            table.add_row(entry.path, entry.language or "", f"{tokens:,}", key=entry.path)
+        if count:
+            self.query_one("#status-label", Label).update(
+                f"{count} file(s) tracked, {total_tokens:,} summary tokens total — click a row to mark ✗"
+            )
 
-    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        checked = sum(1 for checkbox in self.query(".file-row") if isinstance(checkbox, Checkbox) and checkbox.value)
-        unchecked = len(self._file_paths) - checked
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Clicking a row toggles its ✗ removal marker (arrow-nav only moves the cursor)."""
+        table = self.query_one("#file-table", DataTable)
+        path = event.row_key.value
+        row_index = next(
+            (index for index, tracked in enumerate(self._file_paths) if tracked == path),
+            None,
+        )
+        if row_index is None:
+            return
         status = self.query_one("#status-label", Label)
-        if unchecked:
-            status.update(f"{checked} file(s) tracked — {unchecked} pending removal (Save to apply)")
+        if path in self._mark_for_removal:
+            self._mark_for_removal.discard(path)
+            table.update_cell_at((row_index, 0), path)
+            status.update(f"Un-marked '{escape(path)}'")
         else:
-            status.update(f"{checked} file(s) tracked — uncheck to remove")
+            self._mark_for_removal.add(path)
+            table.update_cell_at((row_index, 0), f"✗ {path}")
+            status.update(f"Marked '{escape(path)}' for removal — Untrack or Del to apply")
+
+    def _untrack_selected(self) -> None:
+        """Remove all ✗-marked rows (or the cursor row if none are marked)."""
+        table = self.query_one("#file-table", DataTable)
+        status = self.query_one("#status-label", Label)
+        if table.row_count == 0:
+            return
+        if self._mark_for_removal:
+            paths_to_remove = sorted(self._mark_for_removal)
+            self._mark_for_removal.clear()
+        else:
+            cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
+            # RowKey is a StringKey wrapper; str() renders the object repr, not the path.
+            cursor_path = cell_key.row_key.value
+            # The cursor row is auto-marked on highlight; remove it and unmark so
+            # the toggle state stays consistent.
+            paths_to_remove = [cursor_path]
+            self._mark_for_removal.discard(cursor_path)
+        removed: list[str] = []
+        failed: list[str] = []
+        for path in paths_to_remove:
+            if self._session.untrack_file(path):
+                removed.append(path)
+            else:
+                failed.append(path)
+        for path in removed:
+            status.update(f"Untracked '{escape(path)}'")
+        if failed:
+            status.update(f"[red]Could not untrack: {escape(', '.join(failed))}[/red]")
+        if removed:
+            self._refresh_list()
+
+    def action_untrack_selected(self) -> None:
+        self._untrack_selected()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "add-btn":
             self._add_file()
+        elif event.button.id == "untrack-btn":
+            self._untrack_selected()
+        elif event.button.id == "close-btn":
+            self.dismiss()
         elif event.button.id == "save-btn":
             self._save_and_close()
         elif event.button.id == "close-btn":
@@ -163,11 +295,9 @@ class PrimerScreen(Screen):
             self._add_file()
 
     def _save_and_close(self) -> None:
-        for checkbox in self.query(".file-row"):
-            if isinstance(checkbox, Checkbox) and not checkbox.value:
-                path = getattr(checkbox, "file_path", None)
-                if path:
-                    self._session.untrack_file(path)
+        # File removal is immediate (Untrack Selected / Del); Save only persists
+        # the exclude-patterns field.
+        self._save_exclude_patterns()
         self.dismiss()
 
     def _add_file(self) -> None:
@@ -235,35 +365,30 @@ class PrimerScreen(Screen):
         if not cleaned_prefix:
             self._close_autocomplete()
             return
+        # Shared workspace walk (prunes ignored + primer-excluded directories,
+        # descends straight into named subdirectories) off the UI thread.
+        # Calling the decorated method starts the worker; exclusive=True in the
+        # decorator cancels any in-flight walk from an earlier keystroke.
+        self._autocomplete_job(cleaned_prefix)
 
-        excluded_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache"}
-        lower_prefix = cleaned_prefix.lower()
-        matches: list[str] = []
-        try:
-            for root_dir, dir_names, file_names in os.walk("."):
-                dir_names[:] = [
-                    directory_name
-                    for directory_name in dir_names
-                    if directory_name not in excluded_dirs and not directory_name.startswith(".git")
-                ]
-                rel_root = "" if root_dir == "." else root_dir.removeprefix("./").removeprefix(".\\")
-                for file_name in file_names:
-                    rel_path = f"{rel_root}/{file_name}" if rel_root else file_name
-                    if rel_path.lower().startswith(lower_prefix):
-                        matches.append(rel_path)
-                        if len(matches) >= 10:
-                            break
-                if len(matches) >= 10:
-                    break
-        except OSError:
-            pass
-
-        autocomplete_dropdown = self.query_one(FileAutocomplete)
-        if matches:
-            self._completing = True
-            autocomplete_dropdown.set_suggestions(matches, kind="file")
-        else:
+    @work(exclusive=True, group="primer_file_autocomplete")
+    async def _autocomplete_job(self, cleaned_prefix: str) -> None:
+        add_input = self.query_one("#add-input", Input)
+        prefix = add_input.value  # re-read: the user may have typed while walking
+        matches = await asyncio.to_thread(
+            find_matching_files,
+            prefix.strip().lstrip("./"),
+            10,
+            list(self._session.config.caching.primer_exclude_patterns),
+        )
+        if not matches or add_input.value.strip().lstrip("./") != prefix.strip().lstrip("./"):
             self._close_autocomplete()
+            return
+        autocomplete_dropdown = self.query_one(FileAutocomplete)
+        self._completing = True
+        # Position lazily: layout is measured by now, unlike at mount time.
+        self._position_autocomplete()
+        autocomplete_dropdown.set_suggestions(matches, kind="file")
 
     def action_dismiss_modal(self) -> None:
         self.dismiss()
