@@ -31,6 +31,7 @@
 - Every input file must appear in the output `files` list with its exact path.
 - Summaries are grounded in the provided content/structure — no invented APIs.
 - The narrative covers architecture and key flows, not a file-by-file catalogue.
+- When evidence is thin, state only what can be substantiated and stop. No meta-commentary about evidence quality, scouting process, sources, or what "cannot be asserted" — findings only.
 - Respond with ONLY valid JSON. No markdown, no code blocks.
 
 ## Invocation Pattern

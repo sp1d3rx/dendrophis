@@ -71,10 +71,10 @@ numeric price/rating/lat/long/position → error; ISO 4217 priceCurrency → err
 Policy: markup describes content visible on the page; structured data never guarantees
 a rich result. Rules consolidated from saizul/seo-audit-skills (MIT).
 
-## Scripts — `dendrophis/scripts/seo/`
+## Scripts — `{{scripts_dir}}/seo/`
 
-Eleven stdlib-only CLIs, offline except `onpage_review.py --fetch`. Run from the repo
-root: `python3 dendrophis/scripts/seo/<name>.py [args]`. `--json` where shown gives
+Eleven stdlib-only CLIs, offline except `onpage_review.py --fetch`. Run from any
+working directory: `python3 {{scripts_dir}}/seo/<name>.py [args]`. `--json` where shown gives
 machine-readable output. Source: [saizul/seo-audit-skills](https://github.com/saizul/seo-audit-skills)
 (MIT — LICENSE in that directory). `sitemap_check.py` imports `robots_check.py` — keep
 both together.

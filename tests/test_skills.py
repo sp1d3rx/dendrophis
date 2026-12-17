@@ -95,3 +95,16 @@ def test_deactivate_skill(skills_dir: Path) -> None:
     assert manager.deactivate("caveman")
     assert not manager.is_active("caveman")
     assert manager.get_instructions() == ""
+
+
+def test_scripts_dir_placeholder_expanded(skills_dir: Path) -> None:
+    _write_skill(
+        skills_dir,
+        "seo-audit.md",
+        "---\nname: seo-audit\ndescription: SEO\n---\n\nRun `python3 {{scripts_dir}}/seo/onpage_review.py`.\n",
+    )
+    manager = SkillManager(skills_dir)
+    manager.load_skills()
+    assert manager.activate("seo-audit")
+    expected = str(skills_dir.parent / "scripts")
+    assert f"python3 {expected}/seo/onpage_review.py" in manager.get_instructions()

@@ -102,6 +102,12 @@ class ToolConfirmationScreen(ModalScreen[bool]):
                 display_text = command
                 language = "bash"
 
+        if self.tool_name == "execute_code" and parsed_args is not None:
+            code = parsed_args.get("code", "")
+            if isinstance(code, str) and code:
+                display_text = code
+                language = "python"
+
         if len(display_text) > max_display_length:
             display_text = display_text[:max_display_length] + "\n\n[...truncated for display...]"
 

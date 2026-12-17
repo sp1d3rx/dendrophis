@@ -27,6 +27,7 @@ class WidgetKind(Enum):
     SLIDER = "slider"  # Numeric slider (int value)
     TEXT_LIST = "text_list"  # Comma-separated text list
     CHECKBOX_GRID = "checkbox_grid"  # Grid of checkboxes (one boolean per registry entry)
+    COLOR_INPUT = "color_input"  # Hex color input with live swatch preview and picker modal
 
 
 @dataclasses.dataclass(frozen=True)
@@ -257,7 +258,8 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         WidgetKind.SELECT,
                         options=(("Textual TUI", "tui"), ("ANSI Scrollback", "ansi")),
                     ),
-                    FieldSpec(("ui", "theme"), "Theme", WidgetKind.INPUT),
+                    # ui.theme is set via the /theme picker (validated against
+                    # available themes); raw YAML editing remains as fallback.
                     FieldSpec(("ui", "scrollback_limit"), "Scrollback Limit", WidgetKind.INPUT, parse=parse_int),
                     FieldSpec(
                         ("ui", "sidebar", "position"),
@@ -279,14 +281,14 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 title="UI Custom Colors",
                 columns=2,
                 fields=[
-                    FieldSpec(("ui", "colors", "primary"), "Primary Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "secondary"), "Secondary Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "success"), "Success Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "warning"), "Warning Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "danger"), "Danger Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "surface"), "Surface Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "text"), "Text Color", WidgetKind.INPUT),
-                    FieldSpec(("ui", "colors", "neutral"), "Neutral Color", WidgetKind.INPUT),
+                    FieldSpec(("ui", "colors", "primary"), "Primary Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "secondary"), "Secondary Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "success"), "Success Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "warning"), "Warning Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "danger"), "Danger Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "surface"), "Surface Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "text"), "Text Color", WidgetKind.COLOR_INPUT),
+                    FieldSpec(("ui", "colors", "neutral"), "Neutral Color", WidgetKind.COLOR_INPUT),
                 ],
             ),
         ],

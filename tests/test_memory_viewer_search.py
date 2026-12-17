@@ -61,8 +61,9 @@ def test_short_queries_do_not_search():
 def test_long_query_is_debounced_to_one_search():
     """Typing 'scroll' arms one live timer; only the final query is searched."""
     screen, _searcher = _build_screen_with_mock_searcher()
-    # Unmounted screen has no status label; stub the query path.
-    screen.query_one = lambda selector, expect_type=None: MagicMock()  # type: ignore[method-assign]
+    # This test covers timer scheduling only; the unmounted screen has no
+    # running app, so stub out the list-refresh work it would trigger.
+    screen._update_list = MagicMock()  # type: ignore[method-assign]
 
     pending: list = []
 
@@ -223,3 +224,182 @@ class TestLoadMorePaging:
         mounted_widgets = [call.args[0] for call in list_container.mount.call_args_list]
         # Each render mounts its memory cards followed by a "Load more" button.
         assert [isinstance(widget, MemoryCard) for widget in mounted_widgets] == [True, False, True, False]
+
+
+class TestEscapeDuringEdit:
+    """Escape in edit mode cancels the edit instead of discarding it silently."""
+
+    async def test_first_escape_cancels_edit_second_closes(self):
+        from textual.app import App, Screen
+
+        from dendrophis.memory.models import MemoryEntry
+        from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
+
+        session_mock = MagicMock()
+        stored_memory = MemoryEntry(id="aaa111", content="stored content", created_at="")
+        session_mock.memory_store.get_memory.return_value = stored_memory
+        session_mock.memory_store.list_memories.return_value = []
+
+        screen = MemoryViewerScreen(session_mock)
+        app = App()
+        async with app.run_test() as pilot:
+            # Mirror the real app: the viewer is always pushed over a base
+            # screen, so dismissing it pops to that screen rather than the
+            # empty stack.
+            app.push_screen(Screen())
+            await pilot.pause()
+            app.push_screen(screen)
+            await pilot.pause()
+
+            screen._show_detail(stored_memory)
+            screen._start_edit()
+            await pilot.pause()
+
+            edit_panel = screen.query_one("#detail-edit-panel")
+            assert not edit_panel.has_class("hidden")
+
+            # Unsaved change, then Escape: the edit is cancelled and the
+            # screen stays open showing the stored detail view.
+            screen.query_one("#edit-textarea").insert(" unsaved")
+            await pilot.press("escape")
+            await pilot.pause()
+
+            assert edit_panel.has_class("hidden")  # back to view mode
+            assert not screen.query_one("#detail-view-panel").has_class("hidden")
+            assert app.screen_stack[-1] is screen  # not dismissed
+
+            # Second Escape closes the modal.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.screen_stack[-1] is not screen
+
+
+class TestDeleteConfirmation:
+    """Delete requires two presses; the arm never outlives its memory."""
+
+    async def test_two_press_delete_and_disarm_on_selection_change(self):
+        from textual.app import App, Screen
+
+        from dendrophis.memory.models import MemoryEntry
+        from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
+
+        session_mock = MagicMock()
+        memory_one = MemoryEntry(id="aaa111", content="first", created_at="")
+        memory_two = MemoryEntry(id="bbb222", content="second", created_at="")
+        stored = {memory_one.id: memory_one, memory_two.id: memory_two}
+        session_mock.memory_store.get_memory.side_effect = lambda memory_id: stored.get(memory_id)
+        session_mock.memory_store.list_memories.return_value = []
+        session_mock.memory_store.delete_memory.side_effect = lambda memory_id: stored.pop(memory_id, None)
+
+        screen = MemoryViewerScreen(session_mock)
+        app = App()
+        async with app.run_test() as pilot:
+            # Mirror the real app: the viewer is always pushed over a base
+            # screen, so dismissing it pops to that screen rather than the
+            # empty stack.
+            app.push_screen(Screen())
+            await pilot.pause()
+            app.push_screen(screen)
+            await pilot.pause()
+
+            delete_button = screen.query_one("#detail-delete")
+
+            # First press only arms; nothing is deleted yet.
+            screen._show_detail(memory_one)
+            await pilot.pause()
+            delete_button.press()
+            await pilot.pause()
+            assert delete_button.label == "Sure? Delete?"
+            session_mock.memory_store.delete_memory.assert_not_called()
+
+            # Switching selection disarms; pressing once must not delete.
+            screen._show_detail(memory_two)
+            await pilot.pause()
+            assert delete_button.label == "Delete"
+            delete_button.press()
+            await pilot.pause()
+            assert memory_one.id in stored
+            assert memory_two.id in stored
+
+            # Two presses on the same memory delete exactly it.
+            screen._show_detail(memory_two)
+            await pilot.pause()
+            delete_button.press()
+            await pilot.pause()
+            delete_button.press()
+            await pilot.pause()
+            assert memory_one.id in stored
+            assert memory_two.id not in stored
+            session_mock.memory_store.delete_memory.assert_called_once_with(memory_two.id)
+
+
+class TestLongMemoryLayout:
+    """Action buttons must stay visible however long the memory content is."""
+
+    async def test_action_buttons_pinned_below_scrollable_content(self):
+        """Buttons sit below the content region, which scrolls on its own.
+
+        With a content-driven panel height (the pre-fix layout) a long memory
+        pushes the action row below the container's scroll fold; pinning the
+        content to 1fr keeps the buttons always visible without scrolling.
+        """
+        from textual.app import App, Screen
+        from textual.widgets import Button
+
+        from dendrophis.memory.models import MemoryEntry
+        from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
+
+        session_mock = MagicMock()
+        # Word-wrapping prose so the content region genuinely overflows.
+        long_memory = MemoryEntry(id="ccc333", content=("lorem ipsum dolor sit amet " * 200), created_at="")
+        session_mock.memory_store.get_memory.return_value = long_memory
+        session_mock.memory_store.list_memories.return_value = []
+
+        screen = MemoryViewerScreen(session_mock)
+        app = App()
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.push_screen(Screen())
+            await pilot.pause()
+            app.push_screen(screen)
+            await pilot.pause()
+
+            screen._show_detail(long_memory)
+            await pilot.pause()
+
+            detail_container = screen.query_one("#memory-detail-container")
+            detail_content = screen.query_one("#detail-content")
+
+            # Sanity: the content really overflows its region. (Static's
+            # virtual_size does not track overflow in this Textual version,
+            # so measure the wrapped render height directly.)
+            wrapped_height = len(list(detail_content.visual.wrap(detail_content.region.width)))
+            assert wrapped_height > detail_content.region.height, "test content should overflow"
+
+            # The fix: the content region owns the scrolling, so the action
+            # buttons never end up below the container's scroll fold. With
+            # the pre-fix content-driven heights these style rules were
+            # height:auto and the edit panel had no flex layout.
+            assert detail_content.styles.overflow_y == "auto"
+            # Explicit fraction heights (not content-driven auto) are the fix.
+            height_style = detail_content.styles.height
+            assert (height_style.value, str(height_style.unit)) == (1.0, "Unit.FRACTION")
+            assert screen.query_one("#detail-view-panel").styles.height is not None
+
+            # The action row is fully visible without scrolling the container.
+            for button_id in ("detail-edit", "detail-delete"):
+                button = screen.query_one(f"#{button_id}", Button)
+                assert (
+                    button.region.y + button.region.height <= detail_container.region.y + detail_container.region.height
+                )
+                assert detail_container.scroll_offset.y == 0
+
+            # And the edit panel's textarea flexes the same way: save/cancel
+            # stay visible for long memories too.
+            screen._start_edit()
+            await pilot.pause()
+            edit_panel = screen.query_one("#detail-edit-panel")
+            textarea = screen.query_one("#edit-textarea")
+            save_button = screen.query_one("#edit-save", Button)
+            assert edit_panel.region.height == detail_container.region.height
+            assert textarea.region.height < edit_panel.region.height  # slack left for tags + buttons
+            assert save_button.region.y + save_button.region.height <= edit_panel.region.y + edit_panel.region.height

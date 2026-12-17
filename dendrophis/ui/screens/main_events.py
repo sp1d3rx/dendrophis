@@ -488,8 +488,33 @@ class MainScreenEventHandler:
 
     @listen
     def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
-        """Rebuild the sidebar whenever the config is saved."""
-        self.call_later(self._rebuild_sidebar)
+        """Rebuild the sidebar only when its layout-affecting config changed."""
+        self.call_later(self._rebuild_sidebar_if_changed)
+
+    @staticmethod
+    def _sidebar_layout_snapshot(sidebar_config) -> tuple[str, int, tuple[str, ...]]:
+        """The sidebar config values that affect layout; changes need a remount."""
+        return (sidebar_config.position, sidebar_config.width, tuple(sidebar_config.panels))
+
+    def _rebuild_sidebar_if_changed(self) -> None:
+        """Remount the sidebar only when position/width/panel list actually changed.
+
+        A full remove-and-remount on every config save makes the sidebar
+        visibly disappear and reappear even when nothing layout-related was
+        edited; theme-only or stats-only changes should be no-ops here.
+        """
+        current_snapshot = self._sidebar_layout_snapshot(self._session.config.ui.sidebar)
+        if not hasattr(self, "_sidebar_layout_snapshot_value"):
+            # First reload since startup: adopt the current config as the
+            # baseline. The sidebar on screen was composed from this same
+            # config object, so there is nothing to remount.
+            self._sidebar_layout_snapshot_value = current_snapshot
+            return
+        previous_snapshot = getattr(self, "_sidebar_layout_snapshot_value", None)
+        if previous_snapshot == current_snapshot:
+            return
+        self._sidebar_layout_snapshot_value = current_snapshot
+        self._rebuild_sidebar()
 
     def _rebuild_sidebar(self) -> None:
         """Remove the existing sidebar and mount a fresh one from updated config."""

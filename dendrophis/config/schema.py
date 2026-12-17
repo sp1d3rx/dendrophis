@@ -289,16 +289,16 @@ class CachingConfig(ConfigModel):
 
 @dataclass
 class UIColors(ConfigModel):
-    """Custom color palette for the UI."""
+    """Custom color palette for the UI (dark by default)."""
 
-    primary: str = "#3B82F6"
-    secondary: str = "#8B5CF6"
-    success: str = "#16A34A"
-    warning: str = "#D97706"
-    danger: str = "#DC2626"
-    surface: str = "#FFFFFF"
-    text: str = "#111827"
-    neutral: str = "#FFFFFF"
+    primary: str = "#60A5FA"
+    secondary: str = "#A78BFA"
+    success: str = "#4ADE80"
+    warning: str = "#FBBF24"
+    danger: str = "#F87171"
+    surface: str = "#14171C"
+    text: str = "#D8DEE9"
+    neutral: str = "#9CA3AF"
 
 
 @dataclass
@@ -306,7 +306,9 @@ class UIConfig(ConfigModel):
     """Configuration for the terminal interface."""
 
     mode: Literal["tui", "ansi"] = "tui"
-    theme: str = "monokai"
+    #: Active theme: "dendrophis-custom" (built from ui.colors) or any
+    #: built-in Textual theme name; the /theme picker lists both.
+    theme: str = "dendrophis-custom"
     colors: UIColors = field(default_factory=UIColors)
     sidebar: SidebarConfig = field(default_factory=SidebarConfig)
     scrollback_limit: int = 100

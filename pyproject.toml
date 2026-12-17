@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dendrophis"
-version = "0.8.1"
+version = "0.9.0"
 description = "Python-native terminal coding agent"
 license = { text = "MPL-2.0" }
 authors = [{ name = "Derek S Wilson" }]

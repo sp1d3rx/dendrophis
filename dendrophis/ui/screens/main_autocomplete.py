@@ -52,6 +52,7 @@ class MainScreenAutocomplete:
                 ("/fork", "Fork current context into a new session branch"),
                 ("/origin", "Switch to the parent (origin) session of a fork"),
                 ("/export", "Export conversation to markdown file"),
+                ("/theme", "Pick a UI theme with live preview"),
             ]
         )
 

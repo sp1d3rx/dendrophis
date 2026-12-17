@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import ClassVar
 
 from textual.app import App
+from textual.color import Color
 from textual.notifications import SeverityLevel
+from textual.theme import Theme
 
 from dendrophis import __version__
 from dendrophis.config.loader import ConfigLoader
@@ -24,6 +26,9 @@ from dendrophis.events import (
 from dendrophis.session.factory import SessionFactory
 from dendrophis.ui.screens.debug_log import DebugLogScreen
 from dendrophis.ui.screens.main import MainScreen
+
+#: Name of the runtime theme built from ui.colors in config.
+CUSTOM_THEME_NAME = "dendrophis-custom"
 
 
 class DendrophisApp(App):
@@ -267,31 +272,56 @@ class DendrophisApp(App):
                 self.pop_screen()
 
     def _apply_colors(self) -> None:
-        """Apply custom colors from configuration to the application's CSS variables."""
-        try:
-            colors = self._session.config.ui.colors
-            variables = {
-                "primary": colors.primary,
-                "secondary": colors.secondary,
-                "success": colors.success,
-                "warning": colors.warning,
-                "error": colors.danger,
-                "surface": colors.surface,
-                "background": colors.surface,
-                "accent": colors.primary,
-                "panel": colors.surface,
-                "text": colors.text,
-                "neutral": colors.neutral,
-            }
-            # Add derived variables for the stylesheet
-            variables["panel-darken-2"] = f"{colors.surface} darken(10%)"
-            variables["panel-lighten-1"] = f"{colors.surface} lighten(5%)"
-            variables["text-muted"] = f"{colors.text} 60%"
+        """Activate the theme named by ``ui.theme``.
 
-            self.stylesheet.update_variables(variables)
+        Explicit selection, no inference: ``"dendrophis-custom"`` builds a
+        Theme from ``ui.colors``; any other value must name one of Textual's
+        built-in themes. Replaces the old ``stylesheet.update_variables``
+        call, which never existed on Textual's App and always raised,
+        silently dropping custom colors.
+        """
+        try:
+            ui_config = self._session.config.ui
+            if ui_config.theme == CUSTOM_THEME_NAME:
+                self._apply_custom_theme(ui_config.colors)
+            elif ui_config.theme in self.available_themes:
+                self.theme = ui_config.theme
+            else:
+                self.debug_log(
+                    f"Unknown ui.theme {ui_config.theme!r}; keeping current theme. "
+                    f"Available: {', '.join(sorted(self.available_themes))}"
+                )
         except Exception as error:
             # Fallback if colors are missing or invalid
             self.debug_log(f"Failed to apply custom colors: {error}")
+
+    def _apply_custom_theme(self, colors) -> None:
+        """Register and activate the user-defined theme from ui.colors."""
+        # Derived variables for the stylesheet's $panel-darken-2 / $text-muted
+        # references. Blend in Python because Textual's CSS tokenizer rejects
+        # darken()/lighten() suffixes inside theme variable values.
+        surface_color = Color.parse(colors.surface)
+        derived_variables = {
+            "panel-darken-2": surface_color.blend(Color.parse("black"), 0.1).hex,
+            "panel-lighten-1": surface_color.blend(Color.parse("white"), 0.05).hex,
+            "text-muted": f"{Color.parse(colors.text).hex} 60%",
+        }
+        theme = Theme(
+            CUSTOM_THEME_NAME,
+            primary=colors.primary,
+            secondary=colors.secondary,
+            success=colors.success,
+            warning=colors.warning,
+            error=colors.danger,
+            accent=colors.primary,
+            foreground=colors.text,
+            background=colors.surface,
+            surface=colors.surface,
+            panel=colors.surface,
+            variables=derived_variables,
+        )
+        self.register_theme(theme)
+        self.theme = CUSTOM_THEME_NAME
 
     def debug_log(self, message: str) -> None:
         """Write a message to the debug log if it's open."""

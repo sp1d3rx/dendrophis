@@ -33,6 +33,9 @@ PREVIEW_LENGTH = 180
 #: Project labels longer than this get truncated (terminal width budget).
 PROJECT_LABEL_LENGTH = 24
 
+#: Seconds a Delete press stays armed for confirmation before disarming.
+DELETE_CONFIRM_SECONDS = 3.0
+
 
 class MemoryCard(Button):
     """A clickable list-card representing one memory.
@@ -88,9 +91,11 @@ class MemoryViewerScreen(ModalScreen[None]):
     #memory-detail-container.hidden {
         display: none;
     }
+    /* Fill the container so long content scrolls inside the panel instead
+       of pushing the action buttons out of view. */
     .detail-panel {
         width: 100%;
-        height: 1fr;
+        height: 100%;
     }
     .detail-panel.hidden {
         display: none;
@@ -137,9 +142,10 @@ class MemoryViewerScreen(ModalScreen[None]):
         background: $boost;
         border-bottom: solid $accent;
     }
+    /* 1fr minus the two action rows keeps the buttons pinned at the bottom. */
     .detail-content {
         width: 100%;
-        height: auto;
+        height: 1fr;
         padding: 1;
         border: solid $panel-lighten-1;
         background: $surface;
@@ -153,6 +159,11 @@ class MemoryViewerScreen(ModalScreen[None]):
     }
     .action-buttons Button {
         width: 48%;
+    }
+    /* Flex the edit panel so the textarea absorbs slack and the save/cancel
+       row stays visible however long the memory is. */
+    #detail-edit-panel {
+        layout: vertical;
     }
     #edit-textarea {
         width: 100%;
@@ -179,6 +190,10 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._show_all_scopes = False
         # Cards rendered in the current unfiltered page-window (paging offset).
         self._loaded_count = 0
+        # Delete is a destructive action; the first press only arms the button,
+        # and the arm is bound to the memory id it was armed for.
+        self._delete_armed_timer: Timer | None = None
+        self._delete_armed_memory_id: str | None = None
 
     # ------------------------------------------------------------------
     # Composition
@@ -243,14 +258,20 @@ class MemoryViewerScreen(ModalScreen[None]):
             toggle_button.label = "Scope: current project"
             toggle_button.remove_class("scope-all")
 
+    def _effective_query(self) -> str:
+        """The search input's text if it has real substance, else empty.
+
+        Queries shorter than MIN_SEARCH_CHARS are treated as no query so
+        stale short-input state falls back to the recent list without an
+        embedder round-trip.
+        """
+        query_text = self.query_one("#memory-search", Input).value.strip()
+        return query_text if len(query_text) >= self.MIN_SEARCH_CHARS else ""
+
     def _refresh_after_scope_change(self) -> None:
         """Re-render the current query after the scope mode flipped."""
         self._refresh_scope_toggle_label()
-        current_query = self.query_one("#memory-search", Input).value.strip()
-        if current_query and len(current_query) < self.MIN_SEARCH_CHARS:
-            # Stale short-input state: drop back to the recent list.
-            current_query = ""
-        self._update_list(current_query)
+        self._update_list(self._effective_query())
 
     def action_toggle_scope(self) -> None:
         """Switch between the current-project scope and all memories."""
@@ -379,30 +400,21 @@ class MemoryViewerScreen(ModalScreen[None]):
         return load_more_button
 
     async def _refresh_memories_async(self, cleaned_query: str, offset: int = 0) -> None:
-        """Gather memories off the UI thread, then render (running-app path)."""
+        """Gather memories off the UI thread, then render."""
         try:
             status_message, scored_memories = await asyncio.to_thread(self._gather_memories, cleaned_query, offset)
         except Exception as error:
+            logger.exception("Memory gather failed for query=%r offset=%d", cleaned_query, offset)
             self._show_search_error(error)
             return
-        self._render_scored_memories(
-            self.query_one("#memory-list-container", Vertical),
-            self.query_one("#memory-picker-status", Label),
-            status_message,
-            scored_memories,
-            bool(cleaned_query),
-            is_append=offset > 0,
-        )
-
-    def _refresh_memories_sync(self, cleaned_query: str, offset: int = 0) -> None:
-        """Same flow without an event loop (pre-mount / test path)."""
-        try:
-            status_message, scored_memories = self._gather_memories(cleaned_query, offset)
-        except Exception as error:
-            self._show_search_error(error)
+        if not self.is_mounted:
             return
+        list_container = self.query_one("#memory-list-container", Vertical)
+        # Textual defers remove_children until awaited; free the pager button's
+        # ID before _render_scored_memories remounts it, or DuplicateIds fires.
+        await list_container.remove_children("#memory-load-more")
         self._render_scored_memories(
-            self.query_one("#memory-list-container", Vertical),
+            list_container,
             self.query_one("#memory-picker-status", Label),
             status_message,
             scored_memories,
@@ -412,19 +424,17 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     def _update_list(self, filter_text: str) -> None:
         """Rebuild the memory list based on search/filter criteria."""
-        cleaned_query = filter_text.strip()
-        if self.is_running:
-            self.run_worker(self._refresh_memories_async(cleaned_query), group="memory_search", exclusive=True)
-            return
-        self._refresh_memories_sync(cleaned_query)
+        self.run_worker(self._refresh_memories_async(filter_text.strip()), group="memory_search", exclusive=True)
 
     def _load_more_memories(self) -> None:
-        """Append the next page of recent memories to the current list."""
-        next_offset = self._loaded_count
-        if self.is_running:
-            self.run_worker(self._refresh_memories_async("", next_offset), group="memory_search", exclusive=True)
+        """Append the next page of recent memories to the current list.
+
+        Paging is only defined for the unfiltered list; a search result set
+        has no offset semantics, so ignore the request if a query is active.
+        """
+        if self._effective_query():
             return
-        self._refresh_memories_sync("", next_offset)
+        self.run_worker(self._refresh_memories_async("", self._loaded_count), group="memory_search", exclusive=True)
 
     # ------------------------------------------------------------------
     # Detail panel
@@ -436,6 +446,9 @@ class MemoryViewerScreen(ModalScreen[None]):
             return
 
         self._selected_memory_id = memory_item.id
+        # A stale arm belongs to the previous selection; disarm it so a second
+        # Delete press cannot delete this (different) memory.
+        self._disarm_delete(self.query_one("#detail-delete", Button))
 
         self.query_one("#memory-detail-container", Vertical).remove_class("hidden")
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
@@ -460,7 +473,9 @@ class MemoryViewerScreen(ModalScreen[None]):
             detail_parts.append(f"[bold cyan]Created:[/bold cyan] {escape(memory_item.created_at)}")
         if memory_item.updated_at:
             detail_parts.append(f"[bold cyan]Updated:[/bold cyan] {escape(memory_item.updated_at)}")
-        if memory_item.score:
+        # MemoryEntry.score defaults to 0.0, which means "never scored";
+        # suppress that sentinel explicitly rather than relying on truthiness.
+        if memory_item.score != 0.0:
             detail_parts.append(f"[bold cyan]Score:[/bold cyan] {memory_item.score}")
         if memory_item.tags:
             tags_markup = ", ".join(f"#{escape(tag_item)}" for tag_item in memory_item.tags)
@@ -469,10 +484,10 @@ class MemoryViewerScreen(ModalScreen[None]):
         detail_parts.extend(["", "[bold]Content:[/bold]", escape(memory_item.content)])
         return detail_parts
 
-    def _mark_selected_card(self, memory_id: str) -> None:
-        """Highlight the card whose memory is selected."""
+    def _mark_selected_card(self, memory_id: str | None) -> None:
+        """Highlight the selected card; ``None`` clears every highlight."""
         for card_widget in self.query_one("#memory-list-container", Vertical).query(MemoryCard):
-            if card_widget.memory.id == memory_id:
+            if memory_id is not None and card_widget.memory.id == memory_id:
                 card_widget.add_class("selected")
             else:
                 card_widget.remove_class("selected")
@@ -482,8 +497,7 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._selected_memory_id = None
         self.query_one("#detail-content", Static).update("")
         self.query_one("#memory-detail-container", Vertical).add_class("hidden")
-        for card_widget in self.query_one("#memory-list-container", Vertical).query(MemoryCard):
-            card_widget.remove_class("selected")
+        self._mark_selected_card(None)
 
     # ------------------------------------------------------------------
     # Search input
@@ -502,7 +516,7 @@ class MemoryViewerScreen(ModalScreen[None]):
         if self._search_timer is not None:
             self._search_timer.stop()
         query_text = event.value.strip()
-        if len(query_text) < self.MIN_SEARCH_CHARS:
+        if len(query_text) < self.MIN_SEARCH_CHARS:  # same threshold as _effective_query
             # Below the threshold: show the recent list immediately, no embed.
             self._update_list("")
             return
@@ -532,9 +546,7 @@ class MemoryViewerScreen(ModalScreen[None]):
             case "detail-delete":
                 self._delete_memory()
             case "scope-toggle":
-                self._show_all_scopes = not self._show_all_scopes
-                if self.is_mounted:
-                    self._refresh_after_scope_change()
+                self.action_toggle_scope()
             case "edit-save":
                 self._save_edit()
             case "edit-cancel":
@@ -564,24 +576,50 @@ class MemoryViewerScreen(ModalScreen[None]):
         # Tag edits can shift tag stats; keep bus consumers in sync.
         self._publish_stats_updated()
 
-        self._update_list(self.query_one("#memory-search", Input).value)
-        self._show_detail(self._session.memory_store.get_memory(self._selected_memory_id))
+        self._update_list(self._effective_query())
+        updated_memory = self._session.memory_store.get_memory(self._selected_memory_id)
+        if updated_memory is None:
+            # Deleted elsewhere between edit and save: drop out of the panel
+            # instead of stranding the user on stale content.
+            self._clear_detail()
+        else:
+            self._show_detail(updated_memory)
         self.query_one("#memory-search", Input).focus()
 
     def _cancel_edit(self) -> None:
         """Cancel editing and restore detail view."""
         memory_item = self._selected_memory_from_store()
-        if not memory_item:
-            return
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).add_class("hidden")
-        self._update_list(self.query_one("#memory-search", Input).value)
+        if not memory_item:
+            # The memory vanished while editing; leave the panel cleanly.
+            self._clear_detail()
+            return
+        self._update_list(self._effective_query())
         self._show_detail(memory_item)
 
     def _delete_memory(self) -> None:
-        """Delete the currently selected memory."""
+        """Delete the currently selected memory, behind a two-press confirmation.
+
+        The first press arms the button ("Sure? Delete?"); a second press
+        within DELETE_CONFIRM_SECONDS performs the delete. Any arm timer is
+        stopped on both paths so no callback fires against a stale button.
+        """
         if not self._selected_memory_id or not self._session.memory_store:
             return
+
+        delete_button = self.query_one("#detail-delete", Button)
+        if not self._is_delete_armed(delete_button):
+            if self._delete_armed_timer is not None:
+                self._delete_armed_timer.stop()
+            delete_button.label = "Sure? Delete?"
+            delete_button.add_class("danger")
+            self._delete_armed_memory_id = self._selected_memory_id
+            self._delete_armed_timer = self.set_timer(
+                DELETE_CONFIRM_SECONDS, lambda: self._disarm_delete(delete_button)
+            )
+            return
+        self._disarm_delete(delete_button)
 
         self._session.memory_store.delete_memory(self._selected_memory_id)
         # The store changed outside the memory tools; publish fresh stats so
@@ -591,6 +629,28 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._update_list("")
         self._clear_detail()
         self.query_one("#memory-search", Input).focus()
+
+    def _is_delete_armed(self, delete_button: Button) -> bool:
+        """True when the arm is live AND still points at the selected memory.
+
+        The id check closes the card-switch window: pressing another card
+        within DELETE_CONFIRM_SECONDS changes the selection, and a second
+        press must not delete the newly selected memory on the old arm.
+        """
+        return (
+            delete_button.label == "Sure? Delete?"
+            and self._delete_armed_memory_id is not None
+            and self._delete_armed_memory_id == self._selected_memory_id
+        )
+
+    def _disarm_delete(self, delete_button: Button) -> None:
+        """Reset the Delete button and clear any pending arm timer."""
+        if self._delete_armed_timer is not None:
+            self._delete_armed_timer.stop()
+            self._delete_armed_timer = None
+        delete_button.label = "Delete"
+        delete_button.remove_class("danger")
+        self._delete_armed_memory_id = None
 
     def _selected_memory_from_store(self) -> MemoryEntry | None:
         """Fetch the currently selected memory, or None if unavailable."""
@@ -617,5 +677,19 @@ class MemoryViewerScreen(ModalScreen[None]):
             logger.warning("Failed to publish memory stats update: %s", stats_error)
 
     def action_dismiss_modal(self) -> None:
-        """Close the memory viewer modal."""
+        """Close the memory viewer modal, first backing out of edit mode.
+
+        Escape while the edit panel is open would otherwise dismiss the
+        screen and silently discard unsaved edits; cancel the edit instead so
+        a second Escape is required to close.
+        """
+        edit_panel = self.query_one("#detail-edit-panel", Vertical)
+        if not edit_panel.has_class("hidden"):
+            self._cancel_edit()
+            return
+        self.dismiss()
+        edit_panel = self.query_one("#detail-edit-panel", Vertical)
+        if not edit_panel.has_class("hidden"):
+            self._cancel_edit()
+            return
         self.dismiss()

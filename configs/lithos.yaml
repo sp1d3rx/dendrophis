@@ -84,9 +84,9 @@ ui:
     success: '#10B981'
     warning: '#F59E0B'
     danger: '#EF4444'
-    surface: '#FFFFFF'
-    text: '#0F172A'
-    neutral: '#FFFFFF'
+    surface: '#14171C'
+    text: '#D8DEE9'
+    neutral: '#9CA3AF'
   sidebar:
     position: right
     width: 28
@@ -105,7 +105,7 @@ ui:
     - temp
     - todo
     - tokens
-  theme: monokai
+  theme: dendrophis-custom
   scrollback_limit: 100
 tools:
   extra_paths: []

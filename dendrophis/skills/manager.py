@@ -137,14 +137,16 @@ class SkillManager:
             return ""
 
         instructions = ["\n# Active Skills Instructions\n"]
+        scripts_dir = str(self.skills_dir.parent / "scripts")
         for skill in self.active_skills.values():
             parts = skill.raw_content.split("---", 2)
             if len(parts) >= 3:
-                instructions.append(parts[2].strip())
+                body = parts[2].strip()
             elif len(parts) >= 2:
-                instructions.append(parts[1].strip())
+                body = parts[1].strip()
             else:
-                instructions.append(skill.raw_content)
+                body = skill.raw_content
+            instructions.append(body.replace("{{scripts_dir}}", scripts_dir))
 
         return "\n".join(instructions)
 

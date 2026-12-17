@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.markup import escape
 from ruamel.yaml import YAML
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
@@ -19,6 +20,7 @@ from textual.widgets import (
     Input,
     Label,
     Select,
+    Static,
     Switch,
     TabbedContent,
     TabPane,
@@ -27,6 +29,7 @@ from textual.widgets import (
 
 from dendrophis.config.loader import discover_config_files
 from dendrophis.tools.bash_sandbox import CommandCategory
+from dendrophis.ui.screens.settings.color_picker import ColorInput, ColorPickerScreen, normalize_hex
 from dendrophis.ui.screens.settings.schema import SETTINGS_SCHEMA, WidgetKind
 from dendrophis.ui.screens.settings.widgets import McpServerListEditor, Slider
 from dendrophis.ui.widgets.panels import PanelRegistry
@@ -113,6 +116,18 @@ class SettingsScreen(Screen):
     .settings-input {
         width: 100%;
         height: 3;
+    }
+    .color-input-row {
+        width: 100%;
+        height: auto;
+        align: left middle;
+    }
+    .color-swatch {
+        width: 5;
+        height: 3;
+        content-align: center middle;
+        border: round $panel;
+        margin-right: 1;
     }
     .switch-row {
         height: auto;
@@ -348,6 +363,8 @@ class SettingsScreen(Screen):
             return self._make_input(field)
         if field.widget == WidgetKind.CHECKBOX_GRID:
             return self._make_checkbox_grid(field)
+        if field.widget == WidgetKind.COLOR_INPUT:
+            return self._make_color_input(field)
 
         # Fallback for unsupported widget types (should not happen)
         return Label(f"Unsupported widget type: {field.widget}", classes="error-label")
@@ -368,6 +385,57 @@ class SettingsScreen(Screen):
             ),
             classes="settings-row",
         )
+
+    def _make_color_input(self, field):
+        """Color row: label, live swatch preview, and a hex Input.
+
+        Focusing the input opens the ColorPickerScreen modal; typing a valid
+        hex value updates the swatch as you go.
+        """
+        value = str(self._get_config_value(field.key_path, default="") or "")
+        swatch = Static("", id=f"{field.widget_id}_swatch", classes="color-swatch")
+        normalized = normalize_hex(value)
+        if normalized:
+            swatch.styles.background = normalized
+        return Horizontal(
+            Label(field.label, classes="settings-label"),
+            Horizontal(
+                swatch,
+                ColorInput(value=value, id=field.widget_id, classes="settings-input color-input"),
+                classes="color-input-row",
+            ),
+            classes="settings-row",
+        )
+
+    @on(Input.Changed, ".color-input")
+    def _on_color_input_changed(self, event: Input.Changed) -> None:
+        """Preview the typed color in the swatch as long as it is valid hex."""
+        normalized = normalize_hex(event.value)
+        if normalized is None:
+            return
+        swatch = self.query_one(f"#{event.input.id}_swatch", Static)
+        swatch.styles.background = normalized
+
+    @on(ColorInput.ColorFocused)
+    def _on_color_input_focused(self, event: ColorInput.ColorFocused) -> None:
+        """Open the color picker when a color input gains focus.
+
+        Dismissing the picker refocuses the input, which would re-trigger
+        this handler; the guard flag breaks that loop.
+        """
+        if getattr(self, "_color_picker_open", False):
+            return
+        self._open_color_picker(event.input)
+
+    def _open_color_picker(self, color_input: Input) -> None:
+        self._color_picker_open = True
+
+        def apply_choice(chosen_color: str | None) -> None:
+            self._color_picker_open = False
+            if chosen_color:
+                self.query_one(f"#{color_input.id}", Input).value = chosen_color
+
+        self.app.push_screen(ColorPickerScreen(color_input.value), apply_choice)
 
     def _make_checkbox_grid(self, field):
         """Build a grid of checkboxes, one per registered sidebar panel."""

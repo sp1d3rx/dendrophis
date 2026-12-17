@@ -65,16 +65,16 @@ llm:
 ui:
   # Terminal interface mode: "tui" (full-screen Textual) or "ansi" (scrollback-native ANSI)
   mode: tui
-  theme: monokai
+  theme: dendrophis-custom # "dendrophis-custom" uses the colors below; or a built-in theme name (/theme picks)
   colors:
-    primary: "#3B82F6"
-    secondary: "#8B5CF6"
-    success: "#16A34A"
-    warning: "#D97706"
-    danger: "#DC2626"
-    surface: "#FFFFFF"
-    text: "#111827"
-    neutral: "#FFFFFF"
+    primary: "#60A5FA"
+    secondary: "#A78BFA"
+    success: "#4ADE80"
+    warning: "#FBBF24"
+    danger: "#F87171"
+    surface: "#14171C"
+    text: "#D8DEE9"
+    neutral: "#9CA3AF"
   scrollback_limit: 100
   sidebar:
     position: right

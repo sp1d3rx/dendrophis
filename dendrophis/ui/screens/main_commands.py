@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -92,6 +93,12 @@ class MainScreenCommands:
         )
         self._debug_widget.write(f"[NOTIFY] Switched to origin session {self._session.session_id[:8]}")
 
+    def _open_theme_picker(self) -> None:
+        """Push the theme picker modal (live preview, persists on confirm)."""
+        from dendrophis.ui.screens.theme_picker import ThemePickerScreen
+
+        self.app.push_screen(ThemePickerScreen(self._session))
+
     def _show_help(self) -> None:
         """Show available slash commands in the chat as a single compact message."""
         chat = self.query_one(ChatView)
@@ -114,6 +121,7 @@ class MainScreenCommands:
                 ("  /fork        ", "Fork current context into a new session branch"),
                 ("  /origin      ", "Switch to the parent (origin) session of a fork"),
                 ("  /export      ", "Export conversation to markdown file"),
+                ("  /theme       ", "Pick a UI theme with live preview"),
             ]
         )
 
@@ -155,60 +163,8 @@ class MainScreenCommands:
         chat.add_system_message("\n".join(message_sections))
 
     def _process_input(self, event: InputBar.Submitted) -> None:
-        """Handle user input from the chat bar."""
-        command_string = event.text.strip().lower()
-        if command_string == "/export":
-            self._export_session()
-            return
-        if command_string == "/clear":
-            self.action_clear_chat()
-            return
-        if command_string == "/fresh":
-            self._fresh_chat()
-            return
-        if command_string == "/compact":
-            self._compact_context()
-            return
-        if command_string == "/help":
-            self._show_help()
-            return
-        if command_string == "/hello":
-            chat = self.query_one(ChatView)
-            chat.add_system_message("Hello! 👋 I'm Dendrophis, your coding assistant.")
-            return
-        if command_string.startswith("/fork") and (len(command_string) == 5 or command_string[5] == " "):
-            chat = self.query_one(ChatView)
-            if not self._session.context.messages:
-                chat.add_system_message(
-                    "[warning]Context is empty — write some messages before forking context.[/warning]"
-                )
-                return
-
-            fork_name_argument = event.text.strip()[5:].strip() or None
-            new_session_id = self._session.fork(name=fork_name_argument)
-            self.app._update_title()
-
-            name_label = f" named '[bold cyan]{fork_name_argument}[/bold cyan]'" if fork_name_argument else ""
-            chat.add_system_message(
-                f"🍴 Context forked into new session branch [bold green]{new_session_id[:8]}[/bold green]{name_label}! "
-                "Subsequent messages will be saved to this new session branch."
-            )
-            return
-        if command_string == "/origin":
-            self._go_to_origin()
-            return
+        """Route chat-bar input: slash commands dispatch, everything else sends."""
         stripped_input = event.text.strip()
-        if command_string == "/set" or command_string.startswith("/set "):
-            chat = self.query_one(ChatView)
-            override_text = stripped_input[4:].strip()
-            if not override_text:
-                chat.add_system_message("Usage: /set <replacement_text>")
-                return
-            if self._session.context.replace_last_assistant(override_text):
-                chat.add_system_message("Last response overridden.")
-            else:
-                chat.add_system_message("No assistant message to override.")
-            return
         if stripped_input.startswith("/"):
             self._execute_slash_command(stripped_input)
             return
@@ -322,26 +278,38 @@ class MainScreenCommands:
         self._execute_slash_command(f"/{event.skill_name}")
 
     def _execute_slash_command(self, command: str) -> None:
-        """Execute a slash command immediately and provide feedback."""
+        """Single dispatcher for every slash command.
+
+        All builtin handlers live in one dict and receive the argument text
+        (stripped, case preserved). A handler may return False to suppress the
+        success feedback when it bails out on its own validation (e.g. /set
+        with no replacement text). Skill resolution and the unknown-command
+        error follow below.
+        """
         command_parts = command[1:].split(maxsplit=1)
         command_name = command_parts[0].lower() if command_parts else ""
+        argument_text = command_parts[1].strip() if len(command_parts) > 1 else ""
 
-        builtin_commands = {
-            "hello": lambda: self.query_one(ChatView).add_system_message(
+        builtin_commands: dict[str, Callable[[str], object]] = {
+            "hello": lambda _argument: self.query_one(ChatView).add_system_message(
                 "Hello! 👋 I'm Dendrophis, your coding assistant."
             ),
-            "help": self._show_help,
-            "clear": self.action_clear_chat,
-            "fresh": self._fresh_chat,
-            "compact": self._compact_context,
-            "fork": lambda: self._process_input(InputBar.Submitted(command, [])),
-            "export": self._export_session,
-            "set": lambda: self._process_input(InputBar.Submitted(command, [])),
+            "help": lambda _argument: self._show_help(),
+            "clear": lambda _argument: self.action_clear_chat(),
+            "fresh": lambda _argument: self._fresh_chat(),
+            "compact": lambda _argument: self._compact_context(),
+            "fork": self._fork_command,
+            "set": self._set_command,
+            "origin": lambda _argument: self._go_to_origin(),
+            "export": lambda _argument: self._export_session(),
+            "theme": lambda _argument: self._open_theme_picker(),
         }
 
         if command_name in builtin_commands:
-            builtin_commands[command_name]()
-            feedback_message = f"[bold]✅[/bold] Command [code]/{command_name}[/code] executed"
+            if builtin_commands[command_name](argument_text) is not False:
+                feedback_message = f"[bold]✅[/bold] Command [code]/{command_name}[/code] executed"
+            else:
+                feedback_message = ""
         else:
             skill_manager_available = (
                 hasattr(self, "_session")
@@ -389,3 +357,40 @@ class MainScreenCommands:
 
         chat = self.query_one(ChatView)
         chat.add_system_message(feedback_message)
+
+    def _fork_command(self, argument_text: str) -> bool | None:
+        """/fork [name] — branch the session context into a new session.
+
+        Returns False (suppressing success feedback) when there is nothing to
+        fork; the fork name keeps its original case.
+        """
+        chat = self.query_one(ChatView)
+        if not self._session.context.messages:
+            chat.add_system_message("[warning]Context is empty — write some messages before forking context.[/warning]")
+            return False
+
+        fork_name_argument = argument_text or None
+        new_session_id = self._session.fork(name=fork_name_argument)
+        self.app._update_title()
+
+        name_label = f" named '[bold cyan]{fork_name_argument}[/bold cyan]'" if fork_name_argument else ""
+        chat.add_system_message(
+            f"🍴 Context forked into new session branch [bold green]{new_session_id[:8]}[/bold green]{name_label}! "
+            "Subsequent messages will be saved to this new session branch."
+        )
+        return None
+
+    def _set_command(self, argument_text: str) -> bool | None:
+        """/set <replacement_text> — override the last assistant message.
+
+        Returns False (suppressing success feedback) when no text was given.
+        """
+        chat = self.query_one(ChatView)
+        if not argument_text:
+            chat.add_system_message("Usage: /set <replacement_text>")
+            return False
+        if self._session.context.replace_last_assistant(argument_text):
+            chat.add_system_message("Last response overridden.")
+        else:
+            chat.add_system_message("No assistant message to override.")
+        return None
