@@ -43,7 +43,7 @@ class MainScreenCommands:
             markdown_parts.append(f"**Model:** {self._session.config.llm.model}\n")
             markdown_parts.append("---\n")
 
-            for message in self._session.context.messages:
+            for message in self._session.context.transcript or self._session.context.messages:
                 role_name = message.get("role", "unknown").capitalize()
                 message_content = message.get("content", "")
                 if isinstance(message_content, list):

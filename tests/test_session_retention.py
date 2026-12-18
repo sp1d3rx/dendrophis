@@ -87,6 +87,7 @@ class TestSaveTriggersPrune:
 
         class _Context:
             messages: typing.ClassVar[list] = [{"role": "user", "content": "hello"}]
+            transcript: typing.ClassVar[list] = [{"role": "user", "content": "hello"}]
 
             def clear_read_hashes(self) -> None:
                 pass
@@ -121,6 +122,7 @@ class TestSaveTriggersPrune:
 
         class _EmptyContext:
             messages: typing.ClassVar[list] = []
+            transcript: typing.ClassVar[list] = []
 
         persister = SessionPersister(context=_EmptyContext(), stats=SessionStats(), config=config)  # type: ignore[arg-type]
         assert persister.save(session_id="empty12345") is None

@@ -14,6 +14,7 @@ import lzma
 import time
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -77,7 +78,9 @@ def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) 
             fork_name = session_payload.get("fork_name")
             timestamp = session_payload.get("timestamp", "")
             model_name = session_payload.get("model", "unknown")
-            messages = session_payload.get("messages", [])
+            # Prefer the full-fidelity transcript for preview/counts; fall back
+            # to the LLM working set for sessions saved before it existed.
+            messages = session_payload.get("transcript") or session_payload.get("messages", [])
 
             first_user_prompt = ""
             for message in messages:
@@ -195,6 +198,7 @@ class SessionPersister:
             "timestamp": datetime.now().isoformat(),
             "model": self._config.llm.model,
             "messages": self._context.messages,
+            "transcript": self._context.transcript,
             "stats": {
                 "prompt_tokens": self._stats.prompt_tokens,
                 "completion_tokens": self._stats.completion_tokens,
@@ -293,6 +297,13 @@ class SessionPersister:
             loaded_messages = session_payload.get("messages", [])
             loaded_messages = _sanitize_tool_messages(loaded_messages)
             self._context.messages = loaded_messages
+            # Restore the full-fidelity transcript. Sessions saved before the
+            # transcript existed fall back to the (already lossy) working set;
+            # deep-copied so later in-place pruning cannot corrupt it.
+            loaded_transcript = session_payload.get("transcript")
+            if loaded_transcript is None:
+                loaded_transcript = deepcopy(loaded_messages)
+            self._context.transcript = _sanitize_tool_messages(loaded_transcript)
             self._context.clear_read_hashes()
             self._context.recalculate_tokens()
 
@@ -328,7 +339,7 @@ class SessionPersister:
             self._context._turn_to_index = turn_index_map
 
             session_summary = {
-                "message_count": sum(1 for message in self._context.messages if message.get("role") != "system"),
+                "message_count": sum(1 for message in self._context.transcript if message.get("role") != "system"),
                 "model": saved_model,
                 "fork_name": fork_name,
                 "parent_session_id": parent_session_id,

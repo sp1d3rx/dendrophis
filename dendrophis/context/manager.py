@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import pkgutil
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,33 @@ def _normalized_dedup_path(path: str) -> str:
     return str(Path(path).resolve())
 
 
+def _merge_nudge_exchange(triplet: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Merge a continuation-nudge exchange (assistant, user nudge, assistant).
+
+    Returns the merged assistant message, or None when the triplet is not a
+    nudge exchange or merging would produce an empty assistant turn the API
+    may reject. The pre-nudge turn has no tool calls (that's what triggered
+    the nudge), so the post-nudge turn's tool_calls/reasoning are the ones
+    to keep.
+    """
+    before, nudge, last = triplet[-3], triplet[-2], triplet[-1]
+    if last.get("role") != "assistant" or nudge.get("role") != "user" or before.get("role") != "assistant":
+        return None
+    before_content = before.get("content") or ""
+    last_content = last.get("content") or ""
+    merged_content = (before_content + "\n\n" + last_content).strip()
+    if not merged_content and not last.get("tool_calls"):
+        return None
+    merged: dict[str, Any] = {"role": "assistant", "content": merged_content or None}
+    if last.get("tool_calls"):
+        merged["tool_calls"] = last["tool_calls"]
+    if last.get("reasoning_content"):
+        merged["reasoning_content"] = last["reasoning_content"]
+    elif before.get("reasoning_content"):
+        merged["reasoning_content"] = before["reasoning_content"]
+    return merged
+
+
 class ContextManager:
     """Owns the conversation message list and token bookkeeping."""
 
@@ -135,6 +163,13 @@ class ContextManager:
     ) -> None:
         self._config = config
         self.messages: list[dict[str, Any]] = []
+        # Full-fidelity record of everything appended, captured before any
+        # lossy transform (read-dedup stubs, pruning, compaction) touches the
+        # LLM working set above. Display, export, and persistence read from
+        # this list, so scroll-back and session files keep original content
+        # while the model still receives the compacted view. Mirrored as deep
+        # copies: prune()/compact() mutate working-set dicts in place.
+        self.transcript: list[dict[str, Any]] = []
         self.token_count: int = 0
         self._system_prompt = config.system_prompt
         self._turn_count: int = 0  # Incremented each time user sends a message
@@ -153,6 +188,7 @@ class ContextManager:
             system_content = self._system_prompt
             msg: dict[str, Any] = {"role": "system", "content": system_content}
             self.messages = [msg]
+            self.transcript = [deepcopy(msg)]
             if self._config.llm.visual_system_prompt:
                 # Visual rendering ignores text length; use the fixed estimate.
                 self.token_count = _VISUAL_SYSTEM_PROMPT_TOKENS
@@ -191,9 +227,23 @@ class ContextManager:
             self.messages.insert(insert_index, message)
         self.token_count += content_tokens + _MESSAGE_OVERHEAD_TOKENS
 
+    def _mirror_to_transcript(self, message: dict[str, Any], insert_index: int | None = None) -> None:
+        """Append a deep copy of a message to the full-fidelity transcript.
+
+        The copy is mandatory: prune()/compact()/tail-shrinking mutate the
+        LLM working-set dicts in place, and the transcript must keep the
+        original content for display and persistence.
+        """
+        mirrored = deepcopy(message)
+        if insert_index is None:
+            self.transcript.append(mirrored)
+        else:
+            self.transcript.insert(min(insert_index, len(self.transcript)), mirrored)
+
     def append_user(self, text: str) -> None:
         msg = make_user_message(text)
         self._record_message(msg, count_tokens(text))
+        self._mirror_to_transcript(msg)
         self._turn_count += 1
         self._turn_to_index[self._turn_count] = len(self.messages) - 1
 
@@ -201,6 +251,7 @@ class ContextManager:
         """Append a system message (e.g., for memory associations)."""
         msg: dict[str, Any] = {"role": "system", "content": text}
         self._record_message(msg, count_tokens(text))
+        self._mirror_to_transcript(msg)
 
     def insert_system_after_prompt(self, text: str) -> None:
         """Insert a stable system message right after the system prompt (index 1).
@@ -214,6 +265,7 @@ class ContextManager:
         msg: dict[str, Any] = {"role": "system", "content": text}
         insert_index = 1 if self.messages and self.messages[0].get("role") == "system" else 0
         self._record_message(msg, count_tokens(text), insert_index=insert_index)
+        self._mirror_to_transcript(msg, insert_index=insert_index)
         # Insertion at `insert_index` shifted every later position by one.
         for turn_number in range(self._turn_count, 0, -1):
             self._turn_to_index[turn_number] += 1
@@ -237,6 +289,11 @@ class ContextManager:
         removal_set = set(removed_indices)
         self.messages = [
             message for message_index, message in enumerate(self.messages) if message_index not in removal_set
+        ]
+        self.transcript = [
+            message
+            for message in self.transcript
+            if not (isinstance(message.get("content"), str) and message["content"].startswith(prefix))
         ]
         self._rebuild_indexes_after_removal(removal_set)
         return len(removed_indices)
@@ -280,6 +337,7 @@ class ContextManager:
             count_tokens(content) + (count_tokens(reasoning_content) if reasoning_content else 0) + tool_calls_tokens
         )
         self._record_message(assistant_message, content_tokens)
+        self._mirror_to_transcript(assistant_message)
 
     def append_tool_result(self, tool_call_id: str, name: str, content: str) -> None:
         """Append a tool result message, maintaining the read-dedup caches.
@@ -288,6 +346,9 @@ class ContextManager:
         dropped, keeping assistant.tool_calls strictly paired with tool messages.
         """
         _reject_synthetic_tool_name(name)
+        # Mirror the original result before read-dedup stubbing replaces it:
+        # the transcript keeps full content for display and persistence.
+        self._mirror_to_transcript(make_tool_result_message(tool_call_id, name, content))
         self._invalidate_hashes_for_tool_result(name, content)
         if name in _READ_TOOL_NAMES:
             content = self._stub_if_unchanged_read(content)
@@ -534,6 +595,10 @@ class ContextManager:
             if assistant_message.get("tool_calls"):
                 continue
             assistant_message["content"] = content
+            for transcript_message in reversed(self.transcript):
+                if transcript_message.get("role") == "assistant" and not transcript_message.get("tool_calls"):
+                    transcript_message["content"] = content
+                    break
             self.recalculate_tokens()
             return True
         return False
@@ -544,35 +609,19 @@ class ContextManager:
         The nudge is a user message sandwiched between two assistant turns.
         Remove it and merge the two assistant turns into one, so the nudge never
         pollutes the persisted transcript. Safe to call repeatedly for
-        back-to-back nudges (each call collapses one nudge).
+        back-to-back nudges (each call collapses one nudge). Applied to both
+        the LLM working set and the full-fidelity transcript.
         """
         if len(self.messages) < 3:
             return
-        last = self.messages[-1]
-        nudge = self.messages[-2]
-        before = self.messages[-3]
-        if last.get("role") != "assistant" or nudge.get("role") != "user" or before.get("role") != "assistant":
+        merged = _merge_nudge_exchange(self.messages[-3:])
+        if merged is None:
             return
-
-        before_content = before.get("content") or ""
-        last_content = last.get("content") or ""
-        merged_content = (before_content + "\n\n" + last_content).strip()
-        if not merged_content and not last.get("tool_calls"):
-            # Merging would produce an empty assistant turn the API may reject;
-            # leave the exchange untouched rather than corrupt the transcript.
-            return
-
-        merged: dict[str, Any] = {"role": "assistant", "content": merged_content or None}
-        # The pre-nudge turn has no tool calls (that's what triggered the nudge),
-        # so the post-nudge turn's tool_calls/reasoning are the ones to keep.
-        if last.get("tool_calls"):
-            merged["tool_calls"] = last["tool_calls"]
-        if last.get("reasoning_content"):
-            merged["reasoning_content"] = last["reasoning_content"]
-        elif before.get("reasoning_content"):
-            merged["reasoning_content"] = before["reasoning_content"]
-
         self.messages[-3:] = [merged]
+        if len(self.transcript) >= 3:
+            transcript_merged = _merge_nudge_exchange(self.transcript[-3:])
+            if transcript_merged is not None:
+                self.transcript[-3:] = [transcript_merged]
 
         # The nudge's append_user incremented the turn count; undo it since the
         # user message is now gone.
@@ -585,6 +634,7 @@ class ContextManager:
 
     def reset(self) -> None:
         self.messages = []
+        self.transcript = []
         self.token_count = 0
         self._turn_count = 0
         self._turn_to_index = {0: 0}

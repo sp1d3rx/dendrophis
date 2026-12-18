@@ -367,7 +367,12 @@ class MainScreenEventHandler:
         messages can be matched back to their arguments.
         """
         pending_tool_calls: dict[str, dict[str, Any]] = {}
-        for message in self._session.context.messages:
+        # Replay from the full-fidelity transcript so scroll-back shows the
+        # original content; fall back to the LLM working set for contexts
+        # built before transcript mirroring existed.
+        context = self._session.context
+        replay_source = context.transcript or context.messages
+        for message in replay_source:
             try:
                 role = message.get("role", "unknown")
                 content = self._message_text(message)

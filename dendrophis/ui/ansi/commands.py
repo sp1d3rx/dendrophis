@@ -364,7 +364,7 @@ class AnsiCommands:
             f"**Model:** {self._session.config.llm.model}\n",
             "---\n",
         ]
-        for message in self._session.context.messages:
+        for message in self._session.context.transcript or self._session.context.messages:
             role_title = message.get("role", "unknown").capitalize()
             content_value = message.get("content", "")
             if isinstance(content_value, list):

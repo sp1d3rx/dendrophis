@@ -89,7 +89,7 @@ class FakeChat:
 def make_host(messages: list) -> MainScreenEventHandler:
     """Build a mixin instance without running __init__ (it's a mixin)."""
     host = MainScreenEventHandler.__new__(MainScreenEventHandler)
-    host._session = SimpleNamespace(context=SimpleNamespace(messages=messages))
+    host._session = SimpleNamespace(context=SimpleNamespace(messages=messages, transcript=messages))
     host._debug_widget = FakeDebug()
     return host
 
@@ -127,6 +127,20 @@ def test_replay_mixed_conversation_order_and_tool_matching() -> None:
         ("tool_result", "read", "print(1)", '{"path": "a.py"}', 0, "call_2"),
     ]
     assert host._debug_widget.lines == []
+
+
+def test_replay_prefers_transcript_over_working_set() -> None:
+    """Scroll-back replays the full-fidelity transcript, not the pruned working set."""
+    working_set = [{"role": "user", "content": "[TOOL:bash] stubbed working set"}]
+    transcript = [{"role": "user", "content": "full original content"}]
+    host = MainScreenEventHandler.__new__(MainScreenEventHandler)
+    host._session = SimpleNamespace(context=SimpleNamespace(messages=working_set, transcript=transcript))
+    host._debug_widget = FakeDebug()
+    chat = FakeChat()
+
+    host._replay_context(chat)
+
+    assert chat.calls == [("user", "full original content")]
 
 
 def test_replay_tool_result_without_pending_call_uses_empty_arguments() -> None:
