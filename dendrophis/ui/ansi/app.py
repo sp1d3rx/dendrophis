@@ -417,11 +417,14 @@ class AnsiApp(AnsiCommands):
             self._writeln(f"{DIM}💡 {hint_text}{RESET}")
 
     async def _safe_fetch_models(self) -> None:
+        # LLMClient.fetch_models already degrades to the offline catalog and logs
+        # its own failures. This wrapper only guards against unexpected defects in
+        # the session-side reconciliation (context-limit matching, cache flags),
+        # which should stay visible in the debug log rather than kill startup.
         try:
             await self._session.fetch_models()
         except Exception as fetch_error:
-            # Offline fallback list is still usable; model refresh is non-fatal.
-            self._on_debug_log(f"model fetch failed: {fetch_error}")
+            self._on_debug_log(f"model list reconciliation failed: {fetch_error}")
 
     async def _prompt_api_key(self) -> None:
         async with self._approval_lock:
