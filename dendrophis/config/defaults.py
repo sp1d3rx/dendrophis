@@ -75,7 +75,7 @@ ui:
     surface: "#14171C"
     text: "#D8DEE9"
     neutral: "#9CA3AF"
-  scrollback_limit: 100
+  scrollback_limit: 200
   sidebar:
     # left | right | disabled (hides the sidebar entirely)
     position: right

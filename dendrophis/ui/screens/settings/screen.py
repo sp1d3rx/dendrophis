@@ -612,7 +612,7 @@ class SettingsScreen(Screen):
         frequency_penalty = parse_required_float("llm_frequency_penalty", "0.0", "Frequency Penalty")
         compaction_threshold = parse_required_float("llm_compaction_threshold", "0.85", "Compaction Threshold")
         visual_threshold_chars = parse_required_int("llm_visual_threshold_chars", "1000", "Visual Threshold")
-        scrollback_limit = parse_required_int("ui_scrollback_limit", "100", "Scrollback Limit")
+        scrollback_limit = parse_required_int("ui_scrollback_limit", "200", "Scrollback Limit")
         sidebar_width = parse_required_int("ui_sidebar_width", "28", "Sidebar Width")
         stable_turns = parse_required_int("caching_tier2_file_blocks_stable_turns", "3", "File Caching Stable Turns")
         min_turns = parse_required_int(

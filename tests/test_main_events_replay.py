@@ -25,6 +25,9 @@ class FakeDebug:
 class FakeChat:
     """Records every ChatView call made by the replay logic."""
 
+    keep_window = 8
+    max_scrollback = 200
+
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
@@ -85,6 +88,12 @@ class FakeChat:
     def hide_generating_status(self) -> None:
         self.calls.append(("generating_hidden",))
 
+    def add_flattened_message(self, widget) -> None:
+        self.calls.append(("flattened", widget))
+
+    def snap_to_latest(self) -> None:
+        self.calls.append(("snap_to_latest",))
+
 
 def make_host(messages: list) -> MainScreenEventHandler:
     """Build a mixin instance without running __init__ (it's a mixin)."""
@@ -125,6 +134,7 @@ def test_replay_mixed_conversation_order_and_tool_matching() -> None:
         ("assistant_finish",),
         ("tool_result", "bash", "file.txt", '{"cmd": "ls"}', 0, "call_1"),
         ("tool_result", "read", "print(1)", '{"path": "a.py"}', 0, "call_2"),
+        ("snap_to_latest",),
     ]
     assert host._debug_widget.lines == []
 
@@ -140,7 +150,7 @@ def test_replay_prefers_transcript_over_working_set() -> None:
 
     host._replay_context(chat)
 
-    assert chat.calls == [("user", "full original content")]
+    assert chat.calls == [("user", "full original content"), ("snap_to_latest",)]
 
 
 def test_replay_tool_result_without_pending_call_uses_empty_arguments() -> None:
@@ -151,7 +161,7 @@ def test_replay_tool_result_without_pending_call_uses_empty_arguments() -> None:
     chat = FakeChat()
     host._replay_context(chat)
 
-    assert chat.calls == [("tool_result", "bash", "orphan result", "", 0, "call_orphan")]
+    assert chat.calls == [("tool_result", "bash", "orphan result", "", 0, "call_orphan"), ("snap_to_latest",)]
 
 
 def test_replay_tool_result_reads_raw_content_not_list_joined() -> None:
@@ -164,7 +174,7 @@ def test_replay_tool_result_reads_raw_content_not_list_joined() -> None:
     chat = FakeChat()
     host._replay_context(chat)
 
-    assert chat.calls == [("tool_result", "bash", ["raw", "list"], "", 0, "c1")]
+    assert chat.calls == [("tool_result", "bash", ["raw", "list"], "", 0, "c1"), ("snap_to_latest",)]
 
 
 def test_replay_malformed_message_is_logged_and_replay_continues() -> None:
@@ -179,6 +189,60 @@ def test_replay_malformed_message_is_logged_and_replay_continues() -> None:
     assert ("user", "still works") in chat.calls
     assert any(line.startswith("MESSAGE REPLAY ERROR: AttributeError") for line in host._debug_widget.lines)
     assert any(line.startswith("TRACEBACK:") for line in host._debug_widget.lines)
+
+
+def test_replay_flattens_messages_beyond_keep_window() -> None:
+    """Inside the scrollback window but past the keep-window: flattened, not live."""
+    messages = [{"role": "user", "content": f"msg {index}"} for index in range(11)]
+    host = make_host(messages)
+    chat = FakeChat()
+
+    host._replay_context(chat)
+
+    flattened = [call for call in chat.calls if call[0] == "flattened"]
+    live = [call for call in chat.calls if call[0] == "user"]
+    assert len(flattened) == 3
+    assert [call[1] for call in live] == [f"msg {index}" for index in range(3, 11)]
+    assert chat.calls[-1] == ("snap_to_latest",)
+
+
+def test_replay_skips_messages_beyond_scrollback() -> None:
+    """Older than the scrollback window: not mounted at all."""
+    messages = [{"role": "user", "content": f"msg {index}"} for index in range(10)]
+    host = make_host(messages)
+    chat = FakeChat()
+    chat.max_scrollback = 5
+
+    host._replay_context(chat)
+
+    assert [call[1] for call in chat.calls if call[0] == "user"] == [f"msg {index}" for index in range(5, 10)]
+    assert not any(call[0] == "flattened" for call in chat.calls)
+
+
+def test_replay_flattened_tool_result_matches_arguments_across_window() -> None:
+    """Tool-call tracking spans the whole transcript, not just the live window."""
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": '{"cmd": "ls"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "file.txt"},
+        {"role": "user", "content": "latest"},
+    ]
+    host = make_host(messages)
+    chat = FakeChat()
+    chat.keep_window = 1  # only the final user message stays live
+
+    host._replay_context(chat)
+
+    flattened = [call[1] for call in chat.calls if call[0] == "flattened"]
+    assert len(flattened) == 2
+    tool_widget = flattened[1]
+    group = tool_widget.content
+    plain_texts = [renderable.plain for renderable in group.renderables if hasattr(renderable, "plain")]
+    assert any("ls" in text for text in plain_texts)
+    assert any("file.txt" in text for text in plain_texts)
 
 
 def test_message_text_variants() -> None:

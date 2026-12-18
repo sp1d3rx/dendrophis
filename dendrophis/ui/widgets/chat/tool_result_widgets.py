@@ -3,12 +3,60 @@
 from __future__ import annotations
 
 import json
+from typing import Any, NamedTuple
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Static
 
 from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
+
+
+class ProcessedToolResult(NamedTuple):
+    """Display-ready form of a raw tool result."""
+
+    full_output_content: str
+    is_error: bool
+    parsed_bash: Any | None
+
+
+def process_tool_result(tool_name: str, content: str, consecutive_failures: int = 0) -> ProcessedToolResult:
+    """Process raw tool-result content into display form.
+
+    Shared by ToolResultMessage and history flattening so old tool results
+    render exactly like the live widget without mounting one.
+    """
+    is_error = consecutive_failures > 0
+    parsed_bash: Any | None = None
+    if tool_name == "bash" and content:
+        try:
+            parsed_bash = json.loads(content)
+            if isinstance(parsed_bash, dict) and parsed_bash.get("returncode", 0) != 0:
+                is_error = True
+        except json.JSONDecodeError:
+            # Bash output is not JSON; treat it as plain text.
+            parsed_bash = None
+
+    if tool_name == "bash":
+        # isinstance guard: non-dict JSON (e.g. a list) has no .get.
+        bash_payload = parsed_bash if isinstance(parsed_bash, dict) else {}
+        stdout = str(bash_payload.get("stdout") or "").strip()
+        stderr = str(bash_payload.get("stderr") or "").strip()
+        combined = [part for part in (stdout, stderr) if part]
+        full_output_content = "\n".join(combined) if combined else (content or "")
+    elif tool_name in ("edit", "edit_function") and content:
+        try:
+            parsed_result = json.loads(content)
+            if isinstance(parsed_result, dict) and "diff" in parsed_result:
+                full_output_content = parsed_result["diff"]
+            else:
+                full_output_content = content
+        except json.JSONDecodeError:
+            # Not JSON; show the raw content as-is.
+            full_output_content = content
+    else:
+        full_output_content = content or ""
+    return ProcessedToolResult(full_output_content, is_error, parsed_bash)
 
 
 class ToolResultMessage(Vertical):
@@ -47,44 +95,13 @@ class ToolResultMessage(Vertical):
         self._content = content
         self._description = description
         self._arguments = arguments
-        self._is_error = consecutive_failures > 0
         self._show_detail = consecutive_failures >= 2
         self._expanded = False
 
-        self._parsed_bash = None
-        if self._tool_name == "bash" and self._content:
-            try:
-                self._parsed_bash = json.loads(self._content)
-                if isinstance(self._parsed_bash, dict):
-                    returncode = self._parsed_bash.get("returncode", 0)
-                    if returncode != 0:
-                        self._is_error = True
-            except json.JSONDecodeError:
-                # Bash output is not JSON; treat it as plain text.
-                pass
-
-        # Compute self._full_output_content
-        if self._tool_name == "bash":
-            stdout = self._parsed_bash.get("stdout", "").strip() if self._parsed_bash else ""
-            stderr = self._parsed_bash.get("stderr", "").strip() if self._parsed_bash else ""
-            combined = []
-            if stdout:
-                combined.append(stdout)
-            if stderr:
-                combined.append(stderr)
-            self._full_output_content = "\n".join(combined) if combined else (self._content or "")
-        elif self._tool_name in ("edit", "edit_function") and self._content:
-            try:
-                parsed_result = json.loads(self._content)
-                if isinstance(parsed_result, dict) and "diff" in parsed_result:
-                    self._full_output_content = parsed_result["diff"]
-                else:
-                    self._full_output_content = self._content
-            except json.JSONDecodeError:
-                # Not JSON; show the raw content as-is.
-                self._full_output_content = self._content
-        else:
-            self._full_output_content = self._content or ""
+        processed = process_tool_result(tool_name, content, consecutive_failures)
+        self._is_error = processed.is_error
+        self._parsed_bash = processed.parsed_bash
+        self._full_output_content = processed.full_output_content
 
     def on_mount(self) -> None:
         """Initialize widget states once mounted."""
@@ -128,7 +145,7 @@ class ToolResultMessage(Vertical):
         display_args = _format_tool_args(self._tool_name, self._arguments, self._content)
 
         exit_str = ""
-        if self._parsed_bash is not None:
+        if isinstance(self._parsed_bash, dict):
             returncode = self._parsed_bash.get("returncode", 0)
             exit_str = " [green](exit: 0)[/green]" if returncode == 0 else f" [red](exit: {returncode})[/red]"
 

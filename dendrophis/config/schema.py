@@ -317,7 +317,7 @@ class UIConfig(ConfigModel):
     theme: str = "dendrophis-custom"
     colors: UIColors = field(default_factory=UIColors)
     sidebar: SidebarConfig = field(default_factory=SidebarConfig)
-    scrollback_limit: int = 100
+    scrollback_limit: int = 200
 
 
 @dataclass

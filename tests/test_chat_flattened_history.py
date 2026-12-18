@@ -1,0 +1,273 @@
+"""Flattened history: old messages become full-content read-only statics.
+
+Messages beyond ChatView's keep-window are replaced by a single FlattenedMessage
+holding their COMPLETE content (rendered once). Unlike the old collapse-to-
+summary + hydrate-on-scroll machinery there is no re-layout on scroll, and
+scroll-back shows the actual messages rather than one-line summaries.
+"""
+
+from __future__ import annotations
+
+import pytest
+from rich.console import Group
+from rich.markdown import Markdown as RichMarkdown
+from rich.text import Text
+from textual.app import App
+from textual.pilot import Pilot
+
+from dendrophis.ui.widgets.chat.flattened_history import (
+    KEEP_WINDOW,
+    FlattenedMessage,
+    flatten_message,
+    flatten_widget,
+)
+from dendrophis.ui.widgets.chat.message_widgets import UserMessage
+from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+from dendrophis.ui.widgets.chat_view import ChatView
+
+
+class _ChatApp(App):
+    def __init__(self, chat_view: ChatView) -> None:
+        super().__init__()
+        self._chat_view = chat_view
+
+    def on_mount(self) -> None:
+        self.mount(self._chat_view)
+
+
+def _renderable_text(renderable) -> str:
+    if isinstance(renderable, Text):
+        return renderable.plain
+    if isinstance(renderable, RichMarkdown):
+        return renderable.markup
+    if isinstance(renderable, Group):
+        return "\n".join(_renderable_text(child) for child in renderable.renderables)
+    return ""
+
+
+def _flattened_text(flat: FlattenedMessage) -> str:
+    """Concatenate the plain text of every renderable in a flattened message."""
+    content = flat.content
+    renderables = content.renderables if isinstance(content, Group) else [content]
+    return "\n".join(_renderable_text(renderable) for renderable in renderables)
+
+
+async def _add_user_messages(pilot: Pilot, chat_view: ChatView, count: int, start: int = 0) -> None:
+    for index in range(start, start + count):
+        chat_view.add_user_message(f"message {index}")
+        await pilot.pause()
+
+
+# ── flatten_message (dict path, session replay) ────────────────────────────
+
+
+def test_flatten_message_user() -> None:
+    flat = flatten_message({"role": "user", "content": "hello there"})
+    assert flat is not None
+    assert "hello there" in _flattened_text(flat)
+    assert "👤 You" in _flattened_text(flat)
+
+
+def test_flatten_message_system() -> None:
+    flat = flatten_message({"role": "system", "content": "model switched"})
+    assert flat is not None
+    assert "model switched" in _flattened_text(flat)
+    assert flatten_message({"role": "system", "content": ""}) is None
+
+
+def test_flatten_message_assistant_full_content() -> None:
+    flat = flatten_message(
+        {
+            "role": "assistant",
+            "content": "body text here",
+            "reasoning_content": "thinking it through",
+            "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": '{"cmd": "ls"}'}}],
+        }
+    )
+    assert flat is not None
+    text = _flattened_text(flat)
+    assert "thinking it through" in text
+    assert "body text here" in text
+    assert "bash" in text
+
+
+def test_flatten_message_assistant_empty_returns_none() -> None:
+    assert flatten_message({"role": "assistant", "content": ""}) is None
+
+
+def test_flatten_message_unknown_role_returns_none() -> None:
+    assert flatten_message({"role": "mystery", "content": "x"}) is None
+
+
+def test_flatten_message_tool_result_bash_json() -> None:
+    flat = flatten_message(
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "bash",
+            "content": '{"returncode": 0, "stdout": "line one\\nline two", "stderr": ""}',
+        },
+        tool_arguments='{"cmd": "ls"}',
+    )
+    assert flat is not None
+    text = _flattened_text(flat)
+    assert "line one" in text
+    assert "line two" in text
+    assert "exit: 0" in text
+    assert "ls" in text  # matched call arguments in the header
+
+
+def test_flatten_message_tool_result_error_returncode() -> None:
+    flat = flatten_message(
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "bash",
+            "content": '{"returncode": 1, "stdout": "", "stderr": "boom"}',
+        }
+    )
+    assert flat is not None
+    text = _flattened_text(flat)
+    assert "boom" in text
+    assert "exit: 1" in text
+
+
+def test_flatten_message_list_content_parts() -> None:
+    flat = flatten_message({"role": "user", "content": [{"text": "part one"}, {"text": "part two"}]})
+    assert flat is not None
+    assert "part one part two" in _flattened_text(flat)
+
+
+# ── flatten_widget (live age-out path) ────────────────────────────────────
+
+
+def test_flatten_widget_user_message() -> None:
+    flat = flatten_widget(UserMessage("full user text"))
+    assert "full user text" in _flattened_text(flat)
+
+
+def test_flatten_widget_tool_result_keeps_full_output() -> None:
+    long_output = "\n".join(f"output line {index}" for index in range(50))
+    widget = ToolResultMessage("bash", long_output, arguments='{"cmd": "seq 50"}')
+    flat = flatten_widget(widget)
+    text = _flattened_text(flat)
+    # The live widget truncates to 10 lines behind a click-to-expand hint;
+    # the flattened static keeps every line.
+    assert "output line 49" in text
+    assert "output line 0" in text
+
+
+def test_flatten_widget_unsupported_type_raises() -> None:
+    with pytest.raises(TypeError):
+        flatten_widget(object())
+
+
+# ── ChatView behavior (app tests) ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_messages_beyond_keep_window_flatten_to_full_content() -> None:
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW + 4)
+        await pilot.pause()
+
+        flattened = [w for w in chat_view._message_widgets if isinstance(w, FlattenedMessage)]
+        live = [w for w in chat_view._message_widgets if isinstance(w, UserMessage)]
+        assert len(flattened) == 4
+        assert len(live) == KEEP_WINDOW
+        # Full content, not one-line summaries.
+        assert "message 0" in _flattened_text(flattened[0])
+        assert "message 3" in _flattened_text(flattened[3])
+
+
+@pytest.mark.asyncio
+async def test_scrolling_up_does_not_change_widget_tree() -> None:
+    """No hydration: scrolling through flattened history mounts nothing."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW + 10)
+        await pilot.pause()
+
+        widgets_before = list(chat_view._message_widgets)
+        count_before = len(list(chat_view.query("*")))
+
+        chat_view.scroll_to(y=0, animate=False, immediate=True)
+        await pilot.pause()
+        await pilot.pause()
+        chat_view.scroll_to(y=100, animate=False, immediate=True)
+        await pilot.pause()
+
+        assert list(chat_view._message_widgets) == widgets_before
+        assert len(list(chat_view.query("*"))) == count_before
+
+
+@pytest.mark.asyncio
+async def test_scrolling_flattened_history_never_raises_banner() -> None:
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW + 10)
+        await pilot.pause()
+
+        # Scroll away from the bottom, then scroll around the history.
+        chat_view.scroll_to(y=0, animate=False, immediate=True)
+        await pilot.pause()
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+        for y in (0, 50, 120, 30):
+            chat_view.scroll_to(y=y, animate=False, immediate=True)
+            await pilot.pause()
+
+        assert chat_view._new_output_while_away is False
+        assert chat_view._follow_prompt is None
+
+
+@pytest.mark.asyncio
+async def test_eviction_beyond_scrollback() -> None:
+    chat_view = ChatView(max_scrollback=10)
+    app = _ChatApp(chat_view)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, 15)
+        await pilot.pause()
+
+        assert len(chat_view._message_widgets) == 10
+        texts = [_flattened_text(w) if isinstance(w, FlattenedMessage) else w._text for w in chat_view._message_widgets]
+        assert not any("message 0" in text or "message 4" in text for text in texts)
+        assert any("message 14" in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_assistant_flatten_preserves_reasoning_body_and_tools() -> None:
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        chat_view.start_assistant_message(model_id="test-model", loading=False)
+        chat_view.append_reasoning_delta("reasoning trace text")
+        chat_view.append_text_delta("assistant body text")
+        chat_view.add_tool_status("bash", arguments='{"cmd": "ls"}', index=0, tool_call_id="c1")
+        chat_view.add_tool_result("bash", "tool output text", arguments='{"cmd": "ls"}', tool_call_id="c1")
+        chat_view.finish_assistant_message()
+        # Let the markdown workers flush segment sources.
+        for _ in range(20):
+            await pilot.pause()
+
+        # Age the bubble out of the keep-window.
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW + 1)
+        await pilot.pause()
+
+        flattened = [w for w in chat_view._message_widgets if isinstance(w, FlattenedMessage)]
+        # The bubble plus the oldest user message aged out of the keep-window.
+        assert len(flattened) == 2
+        text = _flattened_text(flattened[0])
+        assert "reasoning trace text" in text
+        assert "assistant body text" in text
+        assert "bash" in text
+        assert "tool output text" in text

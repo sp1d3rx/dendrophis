@@ -53,6 +53,7 @@ from dendrophis.ui.screens.primer_screen import PrimerScreen
 from dendrophis.ui.screens.python_exec_confirmation import PythonExecConfirmationScreen
 from dendrophis.ui.screens.tool_confirmation import ToolConfirmationScreen
 from dendrophis.ui.screens.write_confirmation import WriteConfirmationScreen
+from dendrophis.ui.widgets.chat.flattened_history import flatten_message
 from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.input_bar import InputBar
 from dendrophis.ui.widgets.sidebar import Sidebar
@@ -363,51 +364,93 @@ class MainScreenEventHandler:
     def _replay_context(self, chat: ChatView) -> None:
         """Replay the persisted conversation into the chat view.
 
-        Assistant tool calls are tracked by tool_call_id so tool-result
-        messages can be matched back to their arguments.
+        Source is the full-fidelity transcript (falling back to the LLM
+        working set for contexts built before transcript mirroring existed).
+        Messages older than the chat's scrollback window are skipped;
+        messages inside the window but beyond the live keep-window are
+        mounted as pre-flattened read-only statics (fast path — no live
+        widget construction); only the newest keep-window messages are built
+        as live interactive widgets. Tool calls are tracked by tool_call_id
+        across the WHOLE transcript so tool results anywhere in the window
+        match back to their arguments.
         """
-        pending_tool_calls: dict[str, dict[str, Any]] = {}
-        # Replay from the full-fidelity transcript so scroll-back shows the
-        # original content; fall back to the LLM working set for contexts
-        # built before transcript mirroring existed.
         context = self._session.context
         replay_source = context.transcript or context.messages
-        for message in replay_source:
+        window_start = max(0, len(replay_source) - chat.max_scrollback)
+        live_start = max(window_start, len(replay_source) - chat.keep_window)
+
+        pending_tool_calls: dict[str, dict[str, Any]] = {}
+        for index, message in enumerate(replay_source):
             try:
                 role = message.get("role", "unknown")
                 content = self._message_text(message)
+                in_window = index >= window_start
+                live = index >= live_start
                 if role == "user":
-                    chat.add_user_message(content)
+                    if live:
+                        chat.add_user_message(content)
+                    elif in_window:
+                        self._mount_flattened(chat, message)
                 elif role == "assistant":
-                    self._replay_assistant_message(chat, message, content, pending_tool_calls)
+                    self._track_tool_calls(message, pending_tool_calls)
+                    if live:
+                        self._replay_assistant_message(chat, message, content)
+                    elif in_window:
+                        self._mount_flattened(chat, message)
                 elif role == "tool":
-                    self._replay_tool_message(chat, message, pending_tool_calls)
+                    call_arguments = self._match_tool_arguments(message, pending_tool_calls)
+                    if live:
+                        self._replay_tool_message(chat, message, call_arguments)
+                    elif in_window:
+                        self._mount_flattened(chat, message, call_arguments)
                 elif role == "system":
-                    chat.add_system_message(content)
+                    if live:
+                        chat.add_system_message(content)
+                    elif in_window:
+                        self._mount_flattened(chat, message)
             except Exception as replay_error:
                 self._debug_widget.write(f"MESSAGE REPLAY ERROR: {type(replay_error).__name__}: {replay_error!s}")
                 self._debug_widget.write(f"TRACEBACK: {traceback.format_exc()}")
+        chat.snap_to_latest()
+
+    def _track_tool_calls(self, message: dict[str, Any], pending_tool_calls: dict[str, dict[str, Any]]) -> None:
+        """Remember an assistant message's tool calls by id for later result matching."""
+        for tool_call in message.get("tool_calls", []):
+            tool_call_id = tool_call.get("id")
+            if tool_call_id:
+                pending_tool_calls[tool_call_id] = tool_call
+
+    def _match_tool_arguments(self, message: dict[str, Any], pending_tool_calls: dict[str, dict[str, Any]]) -> str:
+        """Pop the matched tool-call arguments for a tool-result message."""
+        tool_call_identifier = message.get("tool_call_id")
+        if tool_call_identifier and tool_call_identifier in pending_tool_calls:
+            function_dict = pending_tool_calls[tool_call_identifier].get("function", {})
+            del pending_tool_calls[tool_call_identifier]
+            return function_dict.get("arguments", "")
+        return ""
+
+    def _mount_flattened(self, chat: ChatView, message: dict[str, Any], tool_arguments: str = "") -> None:
+        """Mount a transcript message as a pre-flattened read-only static."""
+        flattened = flatten_message(message, tool_arguments)
+        if flattened is not None:
+            chat.add_flattened_message(flattened)
 
     def _replay_assistant_message(
         self,
         chat: ChatView,
         message: dict[str, Any],
         content: str,
-        pending_tool_calls: dict[str, dict[str, Any]],
     ) -> None:
-        """Replay one assistant message: reasoning, text, and tool-call status lines."""
+        """Replay one assistant message live: reasoning, text, and tool-call status lines."""
         chat.start_assistant_message(loading=False)
         reasoning = message.get("reasoning_content")
         if reasoning:
             chat.append_reasoning_delta(reasoning)
         if content:
             chat.append_text_delta(content)
-        # Store tool calls to match with results later and display status lines
         for call_index, tool_call in enumerate(message.get("tool_calls", [])):
             tool_call_id = tool_call.get("id")
             function_info = tool_call.get("function", {})
-            if tool_call_id:
-                pending_tool_calls[tool_call_id] = tool_call
             chat.add_tool_status(
                 tool_name=function_info.get("name", "unknown"),
                 description="",
@@ -421,22 +464,16 @@ class MainScreenEventHandler:
         self,
         chat: ChatView,
         message: dict[str, Any],
-        pending_tool_calls: dict[str, dict[str, Any]],
+        call_arguments: str,
     ) -> None:
-        """Replay one tool-result message, matched to its pending call's arguments."""
-        tool_call_identifier = message.get("tool_call_id")
-        call_arguments = ""
-        if tool_call_identifier and tool_call_identifier in pending_tool_calls:
-            function_dict = pending_tool_calls[tool_call_identifier].get("function", {})
-            call_arguments = function_dict.get("arguments", "")
-            del pending_tool_calls[tool_call_identifier]
+        """Replay one tool-result message live, with its matched call arguments."""
         chat.add_tool_result(
             message.get("name", "unknown"),
             message.get("content", ""),
             description="",
             arguments=call_arguments,
             consecutive_failures=0,
-            tool_call_id=tool_call_identifier,
+            tool_call_id=message.get("tool_call_id"),
         )
 
     @listen
