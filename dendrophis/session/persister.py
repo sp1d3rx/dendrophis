@@ -53,6 +53,71 @@ def prune_old_sessions(sessions_directory: Path, retention_days: int) -> int:
     return removed_count
 
 
+def _summarize_session_payload(session_payload: dict[str, Any], session_file: Path) -> dict[str, Any]:
+    """Build the picker summary dict from a parsed session payload."""
+    session_id = session_payload.get("session_id", "unknown")
+    fork_name = session_payload.get("fork_name")
+    timestamp = session_payload.get("timestamp", "")
+    model_name = session_payload.get("model", "unknown")
+    # Prefer the full-fidelity transcript for preview/counts; fall back
+    # to the LLM working set for sessions saved before it existed.
+    messages = session_payload.get("transcript") or session_payload.get("messages", [])
+
+    first_user_prompt = ""
+    for message in messages:
+        if message.get("role") == "user":
+            content = message.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+            first_user_prompt = str(content).strip().replace("\n", " ")
+            break
+
+    message_count = sum(1 for message in messages if message.get("role") != "system")
+    return {
+        "path": str(session_file),
+        "session_id": session_id,
+        "fork_name": fork_name,
+        "timestamp": timestamp,
+        "model": model_name,
+        "message_count": message_count,
+        "preview": first_user_prompt,
+    }
+
+
+# Per-file scan summaries keyed by (path, mtime_ns, size). Repeated picker
+# opens previously re-decompressed every session file (measured 600ms for 50
+# large files); mtime+size keying invalidates naturally on re-save/replace.
+_SCAN_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_SCAN_CACHE_LIMIT = 256
+
+
+def _scan_session_file(session_file: Path) -> dict[str, Any] | None:
+    """Read and summarize one session file, with an mtime-keyed cache."""
+    try:
+        stat = session_file.stat()
+    except OSError as err:
+        logger.debug("Skipping unreadable session file %s: %s", session_file, err)
+        return None
+    cache_key = (str(session_file), stat.st_mtime_ns, stat.st_size)
+    cached = _SCAN_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    try:
+        if session_file.suffix == ".xz":
+            with lzma.open(session_file, "rb") as file_handle:
+                session_payload = json.loads(file_handle.read().decode("utf-8"))
+        else:
+            session_payload = json.loads(session_file.read_text(encoding="utf-8"))
+        summary = _summarize_session_payload(session_payload, session_file)
+    except (OSError, lzma.LZMAError, UnicodeDecodeError, json.JSONDecodeError, TypeError, AttributeError) as err:
+        logger.debug("Skipping unreadable session file %s: %s", session_file, err)
+        return None
+    if len(_SCAN_CACHE) >= _SCAN_CACHE_LIMIT:
+        _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
+    _SCAN_CACHE[cache_key] = summary
+    return dict(summary)
+
+
 def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) -> list[dict[str, Any]]:
     """Read and summarize up to ``limit`` recent saved session files."""
     target_dir = sessions_directory or (Path.home() / ".config" / "dendrophis" / "sessions")
@@ -65,48 +130,10 @@ def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) 
         reverse=True,
     )
     loaded_sessions: list[dict[str, Any]] = []
-
     for session_file in session_files[:limit]:
-        try:
-            if session_file.suffix == ".xz":
-                with lzma.open(session_file, "rb") as file_handle:
-                    session_payload = json.loads(file_handle.read().decode("utf-8"))
-            else:
-                session_payload = json.loads(session_file.read_text(encoding="utf-8"))
-
-            session_id = session_payload.get("session_id", "unknown")
-            fork_name = session_payload.get("fork_name")
-            timestamp = session_payload.get("timestamp", "")
-            model_name = session_payload.get("model", "unknown")
-            # Prefer the full-fidelity transcript for preview/counts; fall back
-            # to the LLM working set for sessions saved before it existed.
-            messages = session_payload.get("transcript") or session_payload.get("messages", [])
-
-            first_user_prompt = ""
-            for message in messages:
-                if message.get("role") == "user":
-                    content = message.get("content", "")
-                    if isinstance(content, list):
-                        content = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
-                    first_user_prompt = str(content).strip().replace("\n", " ")
-                    break
-
-            message_count = sum(1 for message in messages if message.get("role") != "system")
-            loaded_sessions.append(
-                {
-                    "path": str(session_file),
-                    "session_id": session_id,
-                    "fork_name": fork_name,
-                    "timestamp": timestamp,
-                    "model": model_name,
-                    "message_count": message_count,
-                    "preview": first_user_prompt,
-                }
-            )
-        except (OSError, lzma.LZMAError, UnicodeDecodeError, json.JSONDecodeError, TypeError, AttributeError) as err:
-            logger.debug("Skipping unreadable session file %s: %s", session_file, err)
-            continue
-
+        summary = _scan_session_file(session_file)
+        if summary is not None:
+            loaded_sessions.append(summary)
     return loaded_sessions
 
 
