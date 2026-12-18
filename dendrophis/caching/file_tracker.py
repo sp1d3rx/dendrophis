@@ -97,6 +97,22 @@ class FileBlockTracker:
             return self._files[path].message_index
         return -1
 
+    def all_file_blocks(self) -> list[FileBlock]:
+        """All tracked file blocks (mutation-safe for index rebasing)."""
+        return list(self._files.values())
+
+    def shift_message_indexes(self, removed_count: int, inserted_count: int) -> None:
+        """Rebase stored message indexes after the message list changed in place.
+
+        Every tracked index moves by (inserted_count - removed_count): messages
+        inserted before a position push it down, messages removed pull it up.
+        Positions >= 0 only; untracked (-1) entries stay as-is.
+        """
+        index_shift = inserted_count - removed_count
+        for file_block in self._files.values():
+            if file_block.message_index >= 0:
+                file_block.message_index += index_shift
+
     def list_cached_files(self) -> list[str]:
         """Return list of currently cached files."""
         return [path for path, block in self._files.items() if block.cached]

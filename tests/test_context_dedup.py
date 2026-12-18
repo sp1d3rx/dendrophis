@@ -1,7 +1,7 @@
 import json
 
 from dendrophis.config.schema import DendrophisConfig
-from dendrophis.context.manager import ContextManager
+from dendrophis.context.manager import ContextManager, _normalized_dedup_path
 
 
 def test_context_manager_file_deduplication() -> None:
@@ -63,14 +63,108 @@ def test_context_manager_capping() -> None:
         result = f'{{"type": "file", "path": "file_{index}.py", "content": "print({index})"}}'
         context.append_tool_result(f"call_{index}", "read", result)
 
-    # Check that the dict size is capped at 500
+    # Check that the dict size is capped at 500 (keys are normalized absolute paths)
     assert len(context._read_file_hashes) == 500
 
     # Check that the oldest file ("file_0.py") was evicted
-    assert "file_0.py" not in context._read_file_hashes
+    assert _normalized_dedup_path("file_0.py") not in context._read_file_hashes
 
     # Check that newer files are still present
-    assert "file_501.py" in context._read_file_hashes
+    assert _normalized_dedup_path("file_501.py") in context._read_file_hashes
+
+
+def test_read_dedup_path_spelling_variants_share_one_hash() -> None:
+    """A read under './x.py' and one under the absolute path of x.py dedup together."""
+    import os
+
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    relative_path = "solver.py"
+    absolute_path = os.path.join(os.getcwd(), relative_path)
+    read_payload = json.dumps({"type": "file", "path": relative_path, "content": "score = 1"})
+
+    context.append_tool_result("call_rel", "read", read_payload)
+    absolute_payload = json.dumps({"type": "file", "path": absolute_path, "content": "score = 1"})
+    context.append_tool_result("call_abs", "read", absolute_payload)
+
+    # Same file, same content, different spelling -> stubbed, not re-served in full.
+    assert json.loads(context.messages[-1]["content"])["status"] == "unchanged_since_last_read"
+
+
+def test_mutation_invalidates_read_hash_via_relative_path() -> None:
+    """An edit issued as './x.py' invalidates the hash stored under 'x.py'."""
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    original_read = json.dumps({"type": "file", "path": "solver.py", "content": "score = 1"})
+    context.append_tool_result("call_read_1", "read", original_read)
+    context.append_tool_result("call_edit_1", "edit", json.dumps({"success": True, "file_path": "./solver.py"}))
+    context.append_tool_result("call_read_2", "read", original_read)
+
+    assert "score = 1" in context.messages[-1]["content"]
+
+
+def test_insert_system_after_prompt_rebases_indexes() -> None:
+    """Insertion at index 1 must not leave stale positional indexes behind."""
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    context.append_user("first question")  # turn 1 -> message index 1
+    context.append_assistant("answer")
+    context.insert_system_after_prompt("[Primer manifest]")  # lands at index 1
+
+    # The turn map must still point at the surviving user message (now index 2).
+    assert context._turn_to_index[1] == 2
+    assert context.messages[context._turn_to_index[1]]["role"] == "user"
+
+
+def test_remove_messages_with_prefix_rebases_indexes() -> None:
+    """Prefix removal shifts later positions up and rebuilds the turn map."""
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    context.append_user("first question")  # turn 1
+    context.insert_system_after_prompt("[Primer manifest v1]")
+    context.append_user("second question")  # turn 2
+
+    removed = context.remove_messages_with_prefix("[Primer manifest")
+    assert removed == 1
+    assert context._turn_count == 2
+    # Both user messages still resolve to their actual positions.
+    user_indexes = [index for index, message in enumerate(context.messages) if message["role"] == "user"]
+    assert [context._turn_to_index[turn] for turn in (1, 2)] == user_indexes
+
+
+def test_replace_last_assistant_skips_tool_call_turns() -> None:
+    """An assistant turn with tool_calls is never overridden (pairing invariant)."""
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    context.append_user("read the file")
+    context.append_assistant(
+        "Reading.",
+        tool_calls=[{"function": {"name": "read", "arguments": "{}"}, "id": "call_1"}],
+    )
+
+    assert context.replace_last_assistant("replacement") is False
+    # The tool_calls survived intact.
+    assert context.messages[-1]["tool_calls"] is not None
+
+
+def test_merge_last_turns_skips_empty_merge() -> None:
+    """Two empty assistant turns must not merge into an empty assistant message."""
+    config = DendrophisConfig()
+    context = ContextManager(config=config)
+
+    context.append_user("user text")
+    context.append_assistant("")
+    context.append_user("nudge text")
+    context.append_assistant("")
+    before = len(context.messages)
+
+    context.merge_last_turns()
+    assert len(context.messages) == before
 
 
 def test_merge_last_turns_collapses_nudge() -> None:

@@ -392,5 +392,5 @@ class MainScreenCommands:
         if self._session.context.replace_last_assistant(argument_text):
             chat.add_system_message("Last response overridden.")
         else:
-            chat.add_system_message("No assistant message to override.")
+            chat.add_system_message("No text-only assistant message to override.")
         return None

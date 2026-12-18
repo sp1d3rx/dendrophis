@@ -65,6 +65,18 @@ class FakeContext:
     def insert_system_after_prompt(self, text: str) -> None:
         self.messages.insert(1, {"role": "system", "content": text})
 
+    def remove_messages_with_prefix(self, prefix: str) -> int:
+        removed_indices = [
+            index
+            for index, message in enumerate(self.messages)
+            if isinstance(message.get("content"), str) and message["content"].startswith(prefix)
+        ]
+        if not removed_indices:
+            return 0
+        removal_set = set(removed_indices)
+        self.messages = [m for index, m in enumerate(self.messages) if index not in removal_set]
+        return len(removed_indices)
+
     def recalculate_tokens(self) -> None:
         pass
 

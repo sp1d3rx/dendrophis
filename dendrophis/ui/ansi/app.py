@@ -844,7 +844,7 @@ class AnsiApp:
         if self._session.context.replace_last_assistant(argument_text):
             self._info("Last assistant response overridden.")
         else:
-            self._error("No assistant message to override.")
+            self._error("No text-only assistant message to override.")
 
     def _cmd_normal(self, _argument_text: str) -> None:
         skill_mgr = self._session.skill_manager

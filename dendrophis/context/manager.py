@@ -17,12 +17,54 @@ from dendrophis.llm.models import (
     make_user_message,
 )
 
+# Fixed per-message framing overhead (role, separators) as estimated by the tokenizer.
+_MESSAGE_OVERHEAD_TOKENS = 4
+
+# Token-count estimate for the visual-system-prompt rendering path.
+_VISUAL_SYSTEM_PROMPT_TOKENS = 310
+
+# Tool-name policy for context bookkeeping — the single source of truth.
+# Includes alias names ("read_file", "write_file", "replace_function") that models
+# sometimes emit; aliases have no registry entry, so these sets cannot be fully
+# derived from BaseTool metadata alone.
+_READ_TOOL_NAMES = frozenset({"read", "read_file", "glob", "list_dir"})
+_PATH_MUTATING_TOOL_NAMES = frozenset(
+    {"edit", "patch", "write", "write_file", "append", "edit_function", "replace_function"}
+)
+# Tools that can touch arbitrary paths (shell, exec, subagents): the mutated set is
+# unknown, so every dedup hash must be cleared.
+_BLANKET_INVALIDATING_TOOL_NAMES = frozenset({"bash", "execute_code", "invoke_subagent"})
+
+# Cap on the read-dedup hash caches to prevent unbounded growth.
+_READ_HASH_CACHE_LIMIT = 500
+
+
+def _reject_synthetic_tool_name(name: str) -> None:
+    """Reject 9-char hex strings used as tool names.
+
+    Such IDs are hashed placeholders leaking from tool-call processing; a real
+    tool name can never look like this, so its presence indicates an upstream bug.
+    """
+    if len(name) == 9 and all(character in "0123456789abcdef" for character in name):
+        raise ValueError(f"Tool name cannot be hashed ID: {name}. This indicates a bug in tool call processing.")
+
 
 def _file_fence(path: str, content: str) -> str:
     """Wrap file content in a markdown fenced block with path header."""
     suffix = Path(path).suffix.lstrip(".")
     lang = suffix or "text"
     return f"[File: {path}]\n```{lang}\n{content}\n```"
+
+
+def _normalized_dedup_path(path: str) -> str:
+    """Canonical form of a path for read-dedup hash keys.
+
+    Resolves symlinks and relative prefixes ("./foo.py", absolute paths to the
+    same file) so a read tracked under one spelling still matches invalidation
+    and re-reads issued under another. Non-existent paths keep their absolute
+    form via strict=False.
+    """
+    return str(Path(path).resolve())
 
 
 class ContextManager:
@@ -42,9 +84,11 @@ class ContextManager:
         self._turn_to_index: dict[int, int] = {0: 0}  # Turn 0 is system prompt
         # File tracking for Phase 2 caching
         self._file_tracker = FileBlockTracker(_stable_threshold=config.caching.tier2_file_blocks_stable_turns)
-        # Dedup: track SHA256 hashes of read contents (skip identical read results per file path)
+        # Dedup: track SHA256 hashes of read contents (skip identical read results per file path).
+        # Both dicts double as FIFO caches: insertion order decides which entry is evicted
+        # first when the cap is exceeded.
         self._read_file_hashes: dict[str, str] = {}
-        self._raw_read_hashes: set[str] = set()
+        self._raw_read_hashes: dict[str, None] = {}
         self._init_system()
 
     def _init_system(self) -> None:
@@ -52,8 +96,9 @@ class ContextManager:
             system_content = self._system_prompt
             msg: dict[str, Any] = {"role": "system", "content": system_content}
             self.messages = [msg]
-            if getattr(self._config.llm, "visual_system_prompt", False):
-                self.token_count = 310
+            if self._config.llm.visual_system_prompt:
+                # Visual rendering ignores text length; use the fixed estimate.
+                self.token_count = _VISUAL_SYSTEM_PROMPT_TOKENS
             else:
                 self.token_count = count_tokens(system_content)
 
@@ -76,30 +121,90 @@ class ContextManager:
 
     # ── Appenders ──────────────────────────────────────────────────────────────
 
+    def _record_message(self, message: dict[str, Any], content_tokens: int, insert_index: int | None = None) -> None:
+        """Place a message into context and account for its tokens in one place.
+
+        Every message added to the conversation goes through this so the token-count
+        invariant (content tokens + fixed per-message overhead) cannot drift between
+        append sites.
+        """
+        if insert_index is None:
+            self.messages.append(message)
+        else:
+            self.messages.insert(insert_index, message)
+        self.token_count += content_tokens + _MESSAGE_OVERHEAD_TOKENS
+
     def append_user(self, text: str) -> None:
         msg = make_user_message(text)
-        self.messages.append(msg)
-        self.token_count += count_tokens(text) + 4
+        self._record_message(msg, count_tokens(text))
         self._turn_count += 1
         self._turn_to_index[self._turn_count] = len(self.messages) - 1
 
     def append_system(self, text: str) -> None:
         """Append a system message (e.g., for memory associations)."""
         msg: dict[str, Any] = {"role": "system", "content": text}
-        self.messages.append(msg)
-        self.token_count += count_tokens(text) + 4
+        self._record_message(msg, count_tokens(text))
 
     def insert_system_after_prompt(self, text: str) -> None:
         """Insert a stable system message right after the system prompt (index 1).
 
         Used for content that belongs to the cacheable prefix (e.g. the primer
         manifest): placing it early keeps it stable across turns so prompt
-        caching can reuse it.
+        caching can reuse it. Any stored positional index (turn map, file
+        blocks) is rebased afterwards — never let raw list indexes escape this
+        class without a rebase.
         """
         msg: dict[str, Any] = {"role": "system", "content": text}
         insert_index = 1 if self.messages and self.messages[0].get("role") == "system" else 0
-        self.messages.insert(insert_index, msg)
-        self.token_count += count_tokens(text) + 4
+        self._record_message(msg, count_tokens(text), insert_index=insert_index)
+        # Insertion at `insert_index` shifted every later position by one.
+        for turn_number in range(self._turn_count, 0, -1):
+            self._turn_to_index[turn_number] += 1
+        self._file_tracker.shift_message_indexes(removed_count=0, inserted_count=1)
+
+    def remove_messages_with_prefix(self, prefix: str) -> int:
+        """Remove every message whose string content starts with `prefix`.
+
+        Returns the number of messages removed. Used for idempotent re-injection
+        of prefixed blocks (e.g. the primer manifest). Rebases the turn map and
+        file-block indexes; token counts must be recomputed by the caller via
+        recalculate_tokens().
+        """
+        removed_indices = [
+            message_index
+            for message_index, message in enumerate(self.messages)
+            if isinstance(message.get("content"), str) and message["content"].startswith(prefix)
+        ]
+        if not removed_indices:
+            return 0
+        removal_set = set(removed_indices)
+        self.messages = [
+            message for message_index, message in enumerate(self.messages) if message_index not in removal_set
+        ]
+        self._rebuild_indexes_after_removal(removal_set)
+        return len(removed_indices)
+
+    def _rebuild_indexes_after_removal(self, removed_indices: set[int]) -> None:
+        """Rebase the turn map and file-block indexes after messages were removed.
+
+        Turn 0 keeps pointing at the current head (the system prompt in the
+        normal case); turn numbers are reassigned to surviving user messages so
+        no stale positional index escapes into long-lived state.
+        """
+        rebuilt_turn_map: dict[int, int] = {0: 0}
+        surviving_turn_count = 0
+        for message_index, message in enumerate(self.messages):
+            if message.get("role") == "user":
+                surviving_turn_count += 1
+                rebuilt_turn_map[surviving_turn_count] = message_index
+        self._turn_count = surviving_turn_count
+        self._turn_to_index = rebuilt_turn_map
+
+        for file_block in self._file_tracker.all_file_blocks():
+            if file_block.message_index < 0:
+                continue
+            removals_before = sum(1 for removed_index in removed_indices if removed_index < file_block.message_index)
+            file_block.message_index -= removals_before
 
     def append_assistant(
         self,
@@ -108,105 +213,116 @@ class ContextManager:
         reasoning_content: str | None = None,
     ) -> None:
         assistant_message = make_assistant_message(content, tool_calls, reasoning_content)
-        self.messages.append(assistant_message)
         tool_calls_tokens = 0
         if tool_calls:
             for call_entry in tool_calls:
                 function_spec = call_entry.get("function", {}) if isinstance(call_entry, dict) else {}
                 tool_calls_tokens += count_tokens(str(function_spec.get("name", "")))
                 tool_calls_tokens += count_tokens(str(function_spec.get("arguments", "")))
-        self.token_count += (
-            count_tokens(content)
-            + (count_tokens(reasoning_content) if reasoning_content else 0)
-            + tool_calls_tokens
-            + 4
+        content_tokens = (
+            count_tokens(content) + (count_tokens(reasoning_content) if reasoning_content else 0) + tool_calls_tokens
         )
+        self._record_message(assistant_message, content_tokens)
 
     def append_tool_result(self, tool_call_id: str, name: str, content: str) -> None:
-        # REJECT hashed IDs as tool names - they should never appear
-        if len(name) == 9 and all(character in "0123456789abcdef" for character in name):
-            raise ValueError(f"Tool name cannot be hashed ID: {name}. This indicates a bug in tool call processing.")
+        """Append a tool result message, maintaining the read-dedup caches.
 
-        # Invalidate cached read hash when a file-mutating tool modifies a path so
-        # reverting a file to an earlier state still returns full content on re-read.
-        if name in ("edit", "patch", "write", "write_file", "append", "edit_function", "replace_function"):
-            try:
-                mutation_data = json.loads(content)
-                if isinstance(mutation_data, dict) and "error" not in mutation_data:
-                    mutated_path = (
-                        mutation_data.get("path") or mutation_data.get("file_path") or mutation_data.get("file")
-                    )
-                    if isinstance(mutated_path, str) and mutated_path:
-                        stale_keys = [
-                            tracked_key
-                            for tracked_key in self._read_file_hashes
-                            if tracked_key == mutated_path or tracked_key.startswith(f"{mutated_path}#")
-                        ]
-                        for stale_key in stale_keys:
-                            self._read_file_hashes.pop(stale_key, None)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        elif name in ("bash", "execute_code", "invoke_subagent"):
+        Unchanged read results are replaced with a compact stub rather than
+        dropped, keeping assistant.tool_calls strictly paired with tool messages.
+        """
+        _reject_synthetic_tool_name(name)
+        self._invalidate_hashes_for_tool_result(name, content)
+        if name in _READ_TOOL_NAMES:
+            content = self._stub_if_unchanged_read(content)
+            self._evict_oldest_read_hashes()
+        tool_message = make_tool_result_message(tool_call_id, name, content)
+        self._record_message(tool_message, count_tokens(content))
+
+    def _invalidate_hashes_for_tool_result(self, tool_name: str, content: str) -> None:
+        """Maintain read-dedup caches after a tool result arrives.
+
+        Blanket-invalidating tools (shell, exec, subagents) can touch arbitrary
+        paths, so all hashes are cleared. Path-mutating tools drop the hash for
+        the mutated path, so reverting a file to an earlier state still returns
+        full content on re-read.
+        """
+        if tool_name in _BLANKET_INVALIDATING_TOOL_NAMES:
             self._read_file_hashes.clear()
             self._raw_read_hashes.clear()
+            return
+        if tool_name not in _PATH_MUTATING_TOOL_NAMES:
+            return
+        try:
+            mutation_data = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(mutation_data, dict) or "error" in mutation_data:
+            return
+        mutated_path = mutation_data.get("path") or mutation_data.get("file_path") or mutation_data.get("file")
+        if isinstance(mutated_path, str) and mutated_path:
+            self._invalidate_read_hashes_for(_normalized_dedup_path(mutated_path))
 
-        # Deduplicate unchanged read results by replacing the body with a compact stub
-        # rather than dropping the message, keeping assistant.tool_calls strictly paired.
-        if name in ("read", "read_file"):
-            dedup_file_path: str | None = None
-            is_duplicate_read = False
-            try:
-                result_data = json.loads(content)
-                if isinstance(result_data, dict) and "error" in result_data:
-                    pass
-                elif isinstance(result_data, dict) and (result_data.get("type") == "file" or "content" in result_data):
-                    file_path = result_data.get("path") or result_data.get("file")
-                    file_content = result_data.get("content", "")
-                    if file_path and isinstance(file_content, str):
-                        dedup_file_path = file_path
-                        showing_lines = result_data.get("showing_lines")
-                        total_lines = result_data.get("total_lines")
-                        is_partial_slice = bool(showing_lines and total_lines and showing_lines != f"1-{total_lines}")
-                        cache_key = f"{file_path}#{showing_lines}" if is_partial_slice else file_path
-                        content_hash = hashlib.sha256(file_content.encode(errors="replace")).hexdigest()
-                        if self._read_file_hashes.get(cache_key) == content_hash:
-                            is_duplicate_read = True
-                        else:
-                            self._read_file_hashes[cache_key] = content_hash
-                    else:
-                        content_hash = hashlib.sha256(content.encode(errors="replace")).hexdigest()
-                        if content_hash in self._raw_read_hashes:
-                            is_duplicate_read = True
-                        else:
-                            self._raw_read_hashes.add(content_hash)
-                else:
-                    content_hash = hashlib.sha256(content.encode(errors="replace")).hexdigest()
-                    if content_hash in self._raw_read_hashes:
-                        is_duplicate_read = True
-                    else:
-                        self._raw_read_hashes.add(content_hash)
-            except (json.JSONDecodeError, TypeError):
-                content_hash = hashlib.sha256(content.encode(errors="replace")).hexdigest()
-                if content_hash in self._raw_read_hashes:
-                    is_duplicate_read = True
-                else:
-                    self._raw_read_hashes.add(content_hash)
+    def _invalidate_read_hashes_for(self, path: str) -> None:
+        """Drop dedup hashes tracked for one normalized file path and its line-slice variants.
 
-            # Cap dictionary size to 500 to prevent unbounded growth
-            if len(self._read_file_hashes) > 500:
-                self._read_file_hashes.pop(next(iter(self._read_file_hashes)), None)
-            if len(self._raw_read_hashes) > 500:
-                self._raw_read_hashes.pop()
+        Callers must pass a _normalized_dedup_path()-canonicalized path; hash
+        keys are stored under the same normalization.
+        """
+        stale_keys = [
+            tracked_key
+            for tracked_key in self._read_file_hashes
+            if tracked_key == path or tracked_key.startswith(f"{path}#")
+        ]
+        for stale_key in stale_keys:
+            self._read_file_hashes.pop(stale_key, None)
 
-            if is_duplicate_read:
-                stub_payload: dict[str, Any] = {"status": "unchanged_since_last_read"}
-                if dedup_file_path:
-                    stub_payload["path"] = dedup_file_path
-                content = json.dumps(stub_payload)
+    def _evict_oldest_read_hashes(self) -> None:
+        """Enforce the cache cap by evicting oldest-inserted entries (FIFO)."""
+        while len(self._read_file_hashes) > _READ_HASH_CACHE_LIMIT:
+            self._read_file_hashes.pop(next(iter(self._read_file_hashes)), None)
+        while len(self._raw_read_hashes) > _READ_HASH_CACHE_LIMIT:
+            self._raw_read_hashes.pop(next(iter(self._raw_read_hashes)), None)
 
-        tool_message = make_tool_result_message(tool_call_id, name, content)
-        self.messages.append(tool_message)
-        self.token_count += count_tokens(content) + 4
+    def _stub_if_unchanged_read(self, content: str) -> str:
+        """Replace an unchanged read result with a compact stub.
+
+        Path-keyed dedup: identical content for the same path (and same line
+        slice) collapses to a stub; changed or first-seen content is tracked and
+        returned in full. Error results are never deduped or tracked.
+        """
+        try:
+            result_data = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            return self._stub_if_raw_content_seen(content)
+        if not isinstance(result_data, dict):
+            return self._stub_if_raw_content_seen(content)
+        if "error" in result_data:
+            return content
+
+        is_file_payload = result_data.get("type") == "file" or "content" in result_data
+        file_content = result_data.get("content", "")
+        candidate_path = result_data.get("path") or result_data.get("file")
+        if not is_file_payload or not candidate_path or not isinstance(file_content, str):
+            return self._stub_if_raw_content_seen(content)
+
+        showing_lines = result_data.get("showing_lines")
+        total_lines = result_data.get("total_lines")
+        is_partial_slice = bool(showing_lines and total_lines and showing_lines != f"1-{total_lines}")
+        normalized_path = _normalized_dedup_path(candidate_path)
+        cache_key = f"{normalized_path}#{showing_lines}" if is_partial_slice else normalized_path
+        content_hash = hashlib.sha256(file_content.encode(errors="replace")).hexdigest()
+        if self._read_file_hashes.get(cache_key) == content_hash:
+            return json.dumps({"status": "unchanged_since_last_read", "path": candidate_path})
+        self._read_file_hashes[cache_key] = content_hash
+        return content
+
+    def _stub_if_raw_content_seen(self, content: str) -> str:
+        """Raw-content dedup for read results without a file payload."""
+        content_hash = hashlib.sha256(content.encode(errors="replace")).hexdigest()
+        if content_hash in self._raw_read_hashes:
+            return json.dumps({"status": "unchanged_since_last_read"})
+        self._raw_read_hashes[content_hash] = None
+        return content
 
     def append_file(self, path: str, content: str) -> None:
         encoded_bytes = content.encode("utf-8")
@@ -253,13 +369,7 @@ class ContextManager:
         deduped to a stub when the original has been pruned away.
         """
         for path in paths:
-            stale_keys = [
-                tracked_key
-                for tracked_key in self._read_file_hashes
-                if tracked_key == path or tracked_key.startswith(f"{path}#")
-            ]
-            for stale_key in stale_keys:
-                self._read_file_hashes.pop(stale_key, None)
+            self._invalidate_read_hashes_for(path)
         self._raw_read_hashes.clear()
 
     def clear_read_hashes(self) -> None:
@@ -273,6 +383,7 @@ class ContextManager:
             if message.get("role") == "user":
                 turn_counter += 1
                 turn_index_map[turn_counter] = message_index
+        self._turn_count = turn_counter
         self._turn_to_index = turn_index_map
 
     # ── Caching (Phase 2) ──────────────────────────────────────────────────────
@@ -320,7 +431,9 @@ class ContextManager:
         idx = self._turn_to_index.get(checkpoint_turn)
         if idx is not None and idx < len(self.messages):
             msg = self.messages[idx]
-            if "cache_control" not in msg:
+            # cache_control belongs on user-message boundaries only; never stamp
+            # a tool result or assistant turn even if the map is ever stale.
+            if msg.get("role") == "user" and "cache_control" not in msg:
                 msg["cache_control"] = {"type": "ephemeral"}
 
     def get_file_tracker(self) -> FileBlockTracker:
@@ -351,13 +464,21 @@ class ContextManager:
         return list(self.messages)
 
     def replace_last_assistant(self, content: str) -> bool:
-        """Replace the content of the last assistant message. Returns True if found."""
-        for msg in reversed(self.messages):
-            if msg.get("role") == "assistant":
-                msg["content"] = content
-                msg.pop("tool_calls", None)
-                self.recalculate_tokens()
-                return True
+        """Replace the content of the last text-only assistant message.
+
+        Returns True only when an override actually happened. Assistant turns
+        carrying tool_calls are never touched: popping them would orphan the
+        paired tool-result messages and produce a history the API rejects, so
+        such turns are skipped rather than silently corrupted.
+        """
+        for assistant_message in reversed(self.messages):
+            if assistant_message.get("role") != "assistant":
+                continue
+            if assistant_message.get("tool_calls"):
+                continue
+            assistant_message["content"] = content
+            self.recalculate_tokens()
+            return True
         return False
 
     def merge_last_turns(self) -> None:
@@ -378,9 +499,13 @@ class ContextManager:
 
         before_content = before.get("content") or ""
         last_content = last.get("content") or ""
-        merged_content = (before_content + "\n\n" + last_content).strip() or None
+        merged_content = (before_content + "\n\n" + last_content).strip()
+        if not merged_content and not last.get("tool_calls"):
+            # Merging would produce an empty assistant turn the API may reject;
+            # leave the exchange untouched rather than corrupt the transcript.
+            return
 
-        merged: dict[str, Any] = {"role": "assistant", "content": merged_content}
+        merged: dict[str, Any] = {"role": "assistant", "content": merged_content or None}
         # The pre-nudge turn has no tool calls (that's what triggered the nudge),
         # so the post-nudge turn's tool_calls/reasoning are the ones to keep.
         if last.get("tool_calls"):
@@ -408,5 +533,5 @@ class ContextManager:
         self._turn_to_index = {0: 0}
         self._file_tracker = FileBlockTracker(_stable_threshold=self._config.caching.tier2_file_blocks_stable_turns)
         self._read_file_hashes = {}
-        self._raw_read_hashes = set()
+        self._raw_read_hashes = {}
         self._init_system()

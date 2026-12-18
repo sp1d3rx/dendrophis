@@ -709,15 +709,10 @@ class PrimerManager:
 
             # Replace any previously injected manifest in place (idempotent
             # re-injection, e.g. after /clear), then place the fresh copy in
-            # the stable system prefix.
-            removed_manifest = False
-            for message in list(self._context.messages):
-                content = message.get("content")
-                # Any role: pre-fix builds injected the manifest as a user message.
-                if isinstance(content, str) and content.startswith(_MANIFEST_PREFIX):
-                    self._context.messages.remove(message)
-                    removed_manifest = True
-            if removed_manifest:
+            # the stable system prefix. remove_messages_with_prefix rebases the
+            # context's turn/file-block indexes; any role counts, because
+            # pre-fix builds injected the manifest as a user message.
+            if self._context.remove_messages_with_prefix(_MANIFEST_PREFIX):
                 self._context.recalculate_tokens()
             self._context.insert_system_after_prompt(manifest_text)
 

@@ -65,18 +65,24 @@ def _file_log(message: str, log_path: Path) -> None:
         logger.warning("Failed to write debug log: %s", exception)
 
 
-@dataclass
-class SessionStats:
-    """Cumulative and per-turn token/speed statistics for a session."""
+@dataclass(frozen=True, slots=True)
+class TokenArrival:
+    """Outcome of recording one completion token's arrival."""
 
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cached_tokens: int = 0
-    visual_tokens_saved: int = 0
-    total_cost_usd: float = 0.0
-    tokens_per_sec: float = 0.0
-    time_to_first_token: float = 0.0
-    # transient stream timing — reset each turn
+    # Set only on the turn's first token; None otherwise.
+    time_to_first_token: float | None
+    # True when this token crossed a TPS sample-interval boundary.
+    tps_sampled: bool
+
+
+@dataclass
+class StreamTimer:
+    """Transient per-turn streaming timing; reset each turn via start_turn().
+
+    TPS duration counts from the first token, deliberately excluding time-to-first-token:
+    generation speed should not be diluted by provider latency before the first token.
+    """
+
     _stream_start: float = field(default=0.0, repr=False)
     _first_token_at: float = field(default=0.0, repr=False)
     _segment_first_token_at: float = field(default=0.0, repr=False)
@@ -87,7 +93,12 @@ class SessionStats:
 
     def start_turn(self) -> None:
         """Reset per-turn timing counters at the start of a new message."""
+        self.reset()
         self._stream_start = time.monotonic()
+
+    def reset(self) -> None:
+        """Zero all timing state."""
+        self._stream_start = 0.0
         self._first_token_at = 0.0
         self._segment_first_token_at = 0.0
         self._turn_completion = 0
@@ -95,34 +106,27 @@ class SessionStats:
         self._total_streaming_tokens = 0
         self._segment_completion_tokens = 0
 
-    def record_token(self, text_delta: str) -> bool:
-        """Record arrival of one completion token; samples TPS every 8 tokens.
-
-        Returns:
-            True if TPS was sampled/updated, False otherwise.
-        """
+    def on_token(self, delta_tokens: int) -> TokenArrival:
+        """Record the arrival of one completion token's worth of text."""
         now = time.monotonic()
+        time_to_first_token: float | None = None
         if self._first_token_at == 0.0:
             self._first_token_at = now
-            self.time_to_first_token = self._first_token_at - self._stream_start
             self._segment_first_token_at = now
+            time_to_first_token = now - self._stream_start
         elif self._segment_first_token_at == 0.0:
             self._segment_first_token_at = now
 
-        delta_tokens = 1 if len(text_delta) <= 6 else count_tokens(text_delta)
         self._segment_completion_tokens += delta_tokens
         previous_turn_completion = self._turn_completion
         self._turn_completion = self._total_streaming_tokens + self._segment_completion_tokens
 
         # Sample TPS when crossing a multiple of TPS_SAMPLE_INTERVAL
-        if (self._turn_completion // TPS_SAMPLE_INTERVAL) > (previous_turn_completion // TPS_SAMPLE_INTERVAL):
-            self.tokens_per_sec = self.current_tps
-            return True
-        return False
+        tps_sampled = (self._turn_completion // TPS_SAMPLE_INTERVAL) > (previous_turn_completion // TPS_SAMPLE_INTERVAL)
+        return TokenArrival(time_to_first_token=time_to_first_token, tps_sampled=tps_sampled)
 
-    def record_segment(self, duration: float, completion_tokens: int = 0) -> None:
-        """Record the duration of a completed streaming segment and reset segment timing."""
-        _ = duration
+    def close_segment(self, completion_tokens: int = 0) -> None:
+        """Close the active streaming segment and roll its tokens into the turn total."""
         if self._segment_first_token_at > 0.0:
             self._total_streaming_duration += time.monotonic() - self._segment_first_token_at
             self._segment_first_token_at = 0.0
@@ -136,29 +140,75 @@ class SessionStats:
         self._turn_completion = self._total_streaming_tokens
 
     @property
-    def current_tps(self) -> float:
-        """Dynamically calculate tokens per second based on active streaming time."""
-        now = time.monotonic()
+    def turn_completion_tokens(self) -> int:
+        """Completion tokens counted so far this turn."""
+        return self._turn_completion
+
+    @property
+    def active_duration(self) -> float:
+        """Streaming seconds so far: closed segments plus the open segment, from first token."""
         current_segment_duration = 0.0
         if self._segment_first_token_at > 0.0:
-            current_segment_duration = now - self._segment_first_token_at
+            current_segment_duration = time.monotonic() - self._segment_first_token_at
+        return self._total_streaming_duration + current_segment_duration
 
-        total_duration = self._total_streaming_duration + current_segment_duration
+    @property
+    def current_tps(self) -> float:
+        """Tokens per second over active streaming time."""
+        total_duration = self.active_duration
         if self._turn_completion == 0 or total_duration <= 0.0:
             return 0.0
         return self._turn_completion / total_duration
 
+
+@dataclass
+class SessionStats:
+    """Cumulative and per-turn token/speed statistics for a session.
+
+    Cumulative fields persist across turns; transient stream timing lives in
+    StreamTimer and is reset each turn.
+    """
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    visual_tokens_saved: int = 0
+    total_cost_usd: float = 0.0
+    tokens_per_sec: float = 0.0
+    time_to_first_token: float = 0.0
+    timer: StreamTimer = field(default_factory=StreamTimer, repr=False)
+
+    def start_turn(self) -> None:
+        """Reset per-turn timing counters at the start of a new message."""
+        self.timer.start_turn()
+
+    def record_token(self, text_delta: str) -> bool:
+        """Record arrival of one completion token; samples TPS every 8 tokens.
+
+        Returns:
+            True if TPS was sampled/updated, False otherwise.
+        """
+        delta_tokens = 1 if len(text_delta) <= 6 else count_tokens(text_delta)
+        token_arrival = self.timer.on_token(delta_tokens)
+        if token_arrival.time_to_first_token is not None:
+            self.time_to_first_token = token_arrival.time_to_first_token
+        if token_arrival.tps_sampled:
+            self.tokens_per_sec = self.timer.current_tps
+        return token_arrival.tps_sampled
+
+    def record_segment(self, completion_tokens: int = 0) -> None:
+        """Record the end of a completed streaming segment and roll up its tokens."""
+        self.timer.close_segment(completion_tokens)
+
+    @property
+    def current_tps(self) -> float:
+        """Dynamically calculate tokens per second based on active streaming time."""
+        return self.timer.current_tps
+
     def finish_turn(self) -> None:
         """Finalise TPS for the completed turn."""
-        if self._turn_completion > 0:
-            now = time.monotonic()
-            current_segment_duration = 0.0
-            if self._segment_first_token_at > 0.0:
-                current_segment_duration = now - self._segment_first_token_at
-
-            total_duration = self._total_streaming_duration + current_segment_duration
-            if total_duration > 0.0:
-                self.tokens_per_sec = self._turn_completion / total_duration
+        if self.timer.turn_completion_tokens > 0 and self.timer.active_duration > 0.0:
+            self.tokens_per_sec = self.timer.current_tps
 
     def update(
         self,
@@ -201,13 +251,7 @@ class SessionStats:
         self.total_cost_usd = 0.0
         self.tokens_per_sec = 0.0
         self.time_to_first_token = 0.0
-        self._stream_start = 0.0
-        self._first_token_at = 0.0
-        self._segment_first_token_at = 0.0
-        self._turn_completion = 0
-        self._total_streaming_duration = 0.0
-        self._total_streaming_tokens = 0
-        self._segment_completion_tokens = 0
+        self.timer.reset()
 
 
 # --- Stall-recovery intent detection (see ChatOrchestrator._signals_unfinished_intent) ---
@@ -806,9 +850,6 @@ class ChatOrchestrator:
             partial_reasoning: str = ""
             segment_completion_tokens = 0
 
-            # Start timing the streaming segment
-            segment_start = time.monotonic()
-
             async for event in self.llm.stream_chat(
                 self.context.get_messages_for_api(),
                 tools=tools_schema,
@@ -899,8 +940,8 @@ class ChatOrchestrator:
                 else:
                     self._emit(event)
 
-            # End timing the streaming segment and record duration
-            self.stats.record_segment(time.monotonic() - segment_start, segment_completion_tokens)
+            # Close the streaming segment and roll up its tokens
+            self.stats.record_segment(segment_completion_tokens)
 
             if turn is None:
                 if truncated_tool_call_error is not None and truncation_recoveries < max_truncation_recoveries:
