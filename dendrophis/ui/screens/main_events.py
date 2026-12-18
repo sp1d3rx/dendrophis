@@ -503,7 +503,7 @@ class MainScreenEventHandler:
         visibly disappear and reappear even when nothing layout-related was
         edited; theme-only or stats-only changes should be no-ops here.
         """
-        current_snapshot = self._sidebar_layout_snapshot(self._session.config.ui.sidebar)
+        current_snapshot = MainScreenEventHandler._sidebar_layout_snapshot(self._session.config.ui.sidebar)
         if not hasattr(self, "_sidebar_layout_snapshot_value"):
             # First reload since startup: adopt the current config as the
             # baseline. The sidebar on screen was composed from this same
