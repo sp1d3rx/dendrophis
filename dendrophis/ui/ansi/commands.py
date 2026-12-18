@@ -58,6 +58,12 @@ SLASH_COMMAND_SPECS: tuple[SlashCommandSpec, ...] = (
     ),
     SlashCommandSpec("sessions", "/sessions", "List recent saved sessions", "_cmd_sessions"),
     SlashCommandSpec("memories", "/memories [query]", "List recent memories or search by query", "_cmd_memories"),
+    SlashCommandSpec(
+        "recall",
+        "/recall [hint]",
+        "Surface a memory association right now",
+        "_cmd_recall",
+    ),
     SlashCommandSpec("clear", "/clear", "Clear chat and reset context (re-injects primer)", "_cmd_clear"),
     SlashCommandSpec("fresh", "/fresh", "Clear chat without primer", "_cmd_fresh"),
     SlashCommandSpec("compact", "/compact", "Compact older conversation history", "_cmd_compact"),
@@ -331,6 +337,21 @@ class AnsiCommands:
             self._writeln(
                 f"  {CYAN}{match_result.memory.id[:8]}{RESET} {YELLOW}({match_result.score:.2f}){RESET} {snippet}"
             )
+
+    async def _cmd_recall(self, hint_text: str) -> None:
+        """Force a memory association now instead of waiting for the turn interval."""
+        if self._session.association_generator is None:
+            self._error("Memory associations are not available (no memory store).")
+            return
+        # Association runs SQLite + embedding queries; keep the UI thread free.
+        surfaced_association = await asyncio.to_thread(self._session.recall_memory, hint_text or "recall request")
+        if surfaced_association is None:
+            self._info("No memories to surface right now.")
+            return
+        self._writeln(
+            f"{DIM}this reminds me of{RESET} "
+            f"{CYAN}{surfaced_association.memory_summary or surfaced_association.memory_content[:80]}{RESET}"
+        )
 
     def _export_markdown(self) -> None:
         short_id = self._session.session_id[:8]

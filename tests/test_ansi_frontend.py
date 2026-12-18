@@ -598,6 +598,57 @@ def test_ansi_identical_parallel_tool_calls_pair_on_call_id(tmp_path: Path) -> N
         pass  # no shutdown needed; handlers are synchronous here
 
 
+@pytest.mark.asyncio
+async def test_ansi_recall_command_registered_and_forces_association(tmp_path: Path) -> None:
+    """/recall must exist in the ANSI registry and reach Session.recall_memory."""
+    from dendrophis.ui.ansi.commands import _COMMAND_LOOKUP
+
+    assert "recall" in _COMMAND_LOOKUP, "/recall missing from ANSI slash registry"
+
+    loader = _make_config_loader(tmp_path)
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    recall_calls: list[str] = []
+
+    class _SurfacedAssociation:
+        memory_summary = "sticky latch regression"
+        memory_content = "scroll-follow latch fix"
+
+    class _RecallSession:
+        association_generator = object()  # non-None gate check
+
+        def recall_memory(self, trigger: str = "") -> _SurfacedAssociation | None:
+            recall_calls.append(trigger)
+            return _SurfacedAssociation()
+
+    ansi_app._session = _RecallSession()  # type: ignore[assignment]
+    try:
+        await ansi_app._handle_slash_command("/recall some hint")
+        assert recall_calls == ["some hint"]
+        assert "sticky latch regression" in output_buffer.getvalue()
+        await ansi_app._handle_slash_command("/recall")
+        # Empty hint falls back to the generic trigger, matching the orchestrator default.
+        assert recall_calls == ["some hint", "recall request"]
+    finally:
+        ansi_app._events.unsubscribe_all()
+        ansi_app._event_bus.shutdown(wait=False)
+
+
+def test_session_recall_memory_returns_surfaced_association() -> None:
+    """Session.recall_memory must return the association so frontends can render it."""
+    import inspect
+
+    from dendrophis.session.session import Session
+
+    return_annotation = inspect.signature(Session.recall_memory).return_annotation
+    assert return_annotation not in (None, "None"), "recall_memory must return the surfaced association"
+
+
 def test_tool_confirmation_preview_extracts_bash_and_python_bodies() -> None:
     """Preview extraction is a pure function: bash command / python code surface raw, others pretty JSON."""
     from dendrophis.ui.ansi.app import tool_confirmation_preview

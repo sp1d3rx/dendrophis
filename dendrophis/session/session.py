@@ -27,6 +27,7 @@ from dendrophis.events import (
     ContextUpdatedEvent,
     EventBus,
     McpSyncCompletedEvent,
+    MemoryAssociationEvent,
     ModelSwitchedEvent,
     PrimerLoadedEvent,
     SessionResetEvent,
@@ -215,6 +216,11 @@ class Session:
             return self._chat.is_caching_enabled()
         return False
 
+    @property
+    def association_generator(self) -> Any:
+        """The memory association generator, or None when no memory store is configured."""
+        return getattr(self._chat, "association_generator", None) if self._chat else None
+
     def cancel_streaming(self) -> None:
         """Cancel the current streaming operation."""
         if self._chat:
@@ -222,10 +228,11 @@ class Session:
         else:
             self._cancel_flag.set()
 
-    def recall_memory(self, trigger: str = "") -> None:
-        """Force a memory association right now instead of waiting for the turn interval."""
+    def recall_memory(self, trigger: str = "") -> MemoryAssociationEvent | None:
+        """Force a memory association right now; returns the surfaced event or None."""
         if self._chat:
-            self._chat._surface_association(trigger or "recall request")
+            return self._chat._surface_association(trigger or "recall request")
+        return None
 
     def get_understanding_stats(self) -> dict[str, Any]:
         """Return understanding phase detection statistics."""
