@@ -57,8 +57,8 @@ async def test_banner_click_snaps_to_bottom():
         await pilot.pause()
         assert chat.scroll_offset.y == 0
 
-        # Content grows while scrolled up -> banner appears
-        chat._follow_scroll_end()
+        # Content grows while scrolled up (a tool result is new output) -> banner appears
+        chat.add_tool_result("bash", "some output", tool_call_id="call-1")
         await pilot.pause()
         assert chat._follow_prompt is not None
         banner = chat._follow_prompt
@@ -86,7 +86,7 @@ async def test_banner_visible_while_scrolled_up():
         )
         chat.scroll_to(y=0, animate=False)
         await pilot.pause()
-        chat._follow_scroll_end()
+        chat.add_tool_result("bash", "some output", tool_call_id="call-1")  # new output while away
         await pilot.pause()
 
         banner = chat._follow_prompt
@@ -100,6 +100,39 @@ async def test_banner_visible_while_scrolled_up():
         await pilot.pause()
         assert chat._follow_prompt is banner
         assert banner.region.y < 12, f"banner pushed out: {banner.region}"
+
+
+@pytest.mark.asyncio
+async def test_banner_absent_when_only_hydration_grows_content():
+    """Scrolling up (hydration) is not new output: no banner without tokens.
+
+    Hydration grows virtual_size by hundreds of rows while the user reads
+    scrollback; that growth must never raise the "new output" banner.
+    """
+    app = _ChatApp()
+    async with app.run_test(size=(40, 12)) as pilot:
+        chat = app.query_one(ChatView)
+        for line_index in range(30):
+            chat.add_user_message(f"line {line_index} " + "x" * 30)
+            await pilot.pause()
+        await pilot.pause()
+
+        chat.on_mouse_scroll_up(
+            MouseScrollUp(widget=chat, x=20, y=6, delta_x=0, delta_y=-1, button=0, shift=False, meta=False, ctrl=False)
+        )
+        chat.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+
+        # Extra follow checks (what a resize or stale timer would do).
+        chat._schedule_follow_check()
+        await pilot.pause()
+        await pilot.pause()
+        chat._follow_scroll_end()
+        await pilot.pause()
+
+        assert chat._follow_prompt is None, "hydration growth raised the new-output banner"
 
 
 @pytest.mark.asyncio
@@ -287,7 +320,14 @@ async def test_scroll_away_stops_follow_during_stream():
         await pilot.pause()
         await pilot.pause()
         assert chat.scroll_offset.y == 0, f"yanked back: offset={chat.scroll_offset.y}"
-        assert chat._follow_prompt is not None, "banner should show while reading scrollback"
+        # A status line is not new output: no banner yet.
+        assert chat._follow_prompt is None, "banner shown without new tokens"
+
+        # Non-reasoning tokens arrive while away -> banner appears.
+        chat.append_text_delta("the answer")
+        chat._do_scroll()  # deterministic stand-in for the throttle timer
+        await pilot.pause()
+        assert chat._follow_prompt is not None, "banner should show once tokens arrive while away"
 
         # Returning to the bottom via the user path (banner click / input
         # focus -> snap_to_latest) re-arms follow

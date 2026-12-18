@@ -206,11 +206,40 @@ def test_banner_never_doubled_when_reference_pending_mount():
     reuse guard is now reference identity, not is_mounted.
     """
     chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat.append_text_delta("hello")  # output while away arms the banner
     # Two follow checks in one batch, before either mount has registered.
     chat._follow_scroll_end()
     chat._follow_scroll_end()
     assert chat.mounted_prompt is not None
     assert chat._follow_prompt is chat.mounted_prompt  # same object reused
+
+
+def test_banner_absent_without_output_while_away():
+    """Follow checks alone must never mount the banner.
+
+    The banner claims "new output"; with no tokens or messages arriving since
+    the user became unsticky, any number of follow checks must stay silent.
+    """
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat._do_scroll()
+    chat._follow_scroll_end()
+    chat._follow_scroll_end()
+    assert chat.mounted_prompt is None
+    assert chat._follow_prompt is None
+
+
+def test_only_non_reasoning_tokens_arm_the_banner():
+    """Reasoning tokens never arm the banner; text tokens do."""
+    chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat.append_reasoning_delta("thinking hard")  # no bubble: no-op, must not arm
+    assert chat._new_output_while_away is False
+    chat._do_scroll()
+    assert chat.mounted_prompt is None
+
+    chat.append_text_delta("the answer")  # arms even without a bubble
+    assert chat._new_output_while_away is True
+    chat._do_scroll()
+    assert isinstance(chat.mounted_prompt, _FakePrompt)
 
 
 def test_thought_completed_re_follows_during_stream():
@@ -238,6 +267,7 @@ def test_thought_completed_respects_user_scroll_away():
 
     chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
     chat._active_bubble = _StubBubble()
+    chat._new_output_while_away = True  # output arrived while away (arming tested elsewhere)
     chat._do_scroll()  # not at bottom -> banner mounts
     assert chat.mounted_prompt is not None
 
@@ -267,6 +297,7 @@ def _key_event(key_name: str) -> SimpleNamespace:
 def test_manual_scroll_to_bottom_rearms_sticky():
     """Wheel-down / page-down / down-arrow at the bottom re-arms sticky."""
     chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat.append_text_delta("hello")  # output while away arms the banner
     chat._do_scroll()  # banner mounts while scrolled away
     assert chat.mounted_prompt is not None
 
@@ -352,5 +383,6 @@ def test_sticky_latch_cleared_only_by_explicit_intent():
 def test_latched_sticky_banner_test_follows_real_user_path():
     """Sanity: the latch does not break the genuine scroll-away banner."""
     chat = _FakeChat(at_bottom=False, user_scrolled_away=True)
+    chat.append_text_delta("hello")  # output while away arms the banner
     chat._do_scroll()
     assert isinstance(chat.mounted_prompt, _FakePrompt)

@@ -84,6 +84,10 @@ class ChatView(VerticalScroll):
         self._scroll_pending = False
         # Banner shown when content grows while the user reads scrollback.
         self._follow_prompt: FollowPrompt | None = None
+        # Set when output actually arrives while the user is scrolled away;
+        # the jump-to-latest banner may only claim "new output" when this is
+        # set. Cleared whenever following resumes (see _hide_follow_prompt).
+        self._new_output_while_away = False
         # Set when the user scrolls away from the bottom; cleared only when
         # they return to the bottom (banner click, input focus, or scroll).
         self._user_scrolled_away = False
@@ -98,11 +102,11 @@ class ChatView(VerticalScroll):
         self._expand_pending = False
         # Same de-dup latch for the scroll-down re-collapse pass.
         self._recollapse_pending = False
-        # Pre-hydration viewport snapshot for scroll anchoring across the
-        # expand pass: sources that grew above the reader are measured after
-        # layout settles and their delta added to the scroll offset.
-        self._anchor_widgets_above: list[Widget] = []
-        self._anchor_scroll_before = 0.0
+        # Scroll target of a pending anchor restore. The restore's own scroll
+        # correction is an internal adjustment, not user intent: when it
+        # applies, watch_scroll_y must not treat it as a scroll-down that
+        # re-collapses history (which would snap the reader to the bottom).
+        self._anchor_restore_target: float | None = None
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -241,14 +245,15 @@ class ChatView(VerticalScroll):
             # instead of flashing the banner for a geometry artifact.
             self.scroll_end(animate=False)
             self._schedule_follow_check()
-        elif self._follow_prompt is None or not self._follow_prompt.is_mounted:
-            # While the user reads scrollback, keep a "jump to latest" banner
-            # visible instead of silently growing content below the viewport.
-            # Reuse the single mounted banner; build a fresh one only when
-            # the reference is stale (removed without the cache being cleared,
-            # e.g. removal racing an async teardown) — mounting a second
-            # banner would collide on the 'follow-prompt' ID and Textual
-            # aborts the app (DuplicateIdsError).
+        elif self._new_output_while_away and (self._follow_prompt is None or not self._follow_prompt.is_mounted):
+            # Only claim "new output" when output actually arrived while the
+            # user was scrolled away — a follow-check triggered by layout
+            # churn (resize, hydration, a stale timer) must not flash the
+            # banner on its own. Reuse the single mounted banner; build a
+            # fresh one only when the reference is stale (removed without the
+            # cache being cleared, e.g. removal racing an async teardown) —
+            # mounting a second banner would collide on the 'follow-prompt'
+            # ID and Textual aborts the app (DuplicateIdsError).
             self._follow_prompt = self._make_follow_prompt()
             self.mount(self._follow_prompt)
 
@@ -274,6 +279,9 @@ class ChatView(VerticalScroll):
             self.scroll_end(animate=False)
 
     def _hide_follow_prompt(self) -> None:
+        # Every caller resumes following (bottom reached, banner clicked,
+        # forced follow), so any pending "new output" claim is resolved.
+        self._new_output_while_away = False
         if self._follow_prompt is not None:
             prompt_to_hide = self._follow_prompt
             self._follow_prompt = None
@@ -329,10 +337,18 @@ class ChatView(VerticalScroll):
         without super() freezes the scrollbar in place.
         """
         super().watch_scroll_y(previous_y, current_y)
+        # Consume any pending anchor-restore marker: the restore's own scroll
+        # correction is an internal adjustment, not user intent, and must not
+        # trigger the scroll-down re-collapse (which would snap the reader
+        # back to the bottom mid-read).
+        restore_target = self._anchor_restore_target
+        self._anchor_restore_target = None
+        is_anchor_restore = restore_target is not None and current_y == restore_target
         if current_y > previous_y:
             # Scrolling down: once back at the bottom, re-collapse any history
             # the user expanded earlier so widget count stays bounded.
-            self._schedule_recollapse_at_bottom()
+            if not is_anchor_restore:
+                self._schedule_recollapse_at_bottom()
             return
         if current_y == previous_y:
             return
@@ -348,38 +364,112 @@ class ChatView(VerticalScroll):
         self._expand_pending = False
         if self._is_following or self._active_bubble is not None:
             return
-        # Anchor the viewport across the mutation: expanding swaps 1-row
-        # summaries for multi-row messages. Only growth ABOVE the viewport top
-        # shifts the content the user is reading; growth below the fold should
-        # leave their position untouched (they stay near the bottom of what
-        # has hydrated, with the newly revealed content waiting below). The
-        # expand pass records which lines grew above the reader; we measure
-        # their real height delta once layout settles and compensate by it.
-        self._anchor_scroll_before = self.scroll_offset.y
-        expanded_above = self._expand_collapsed_in_view()
-        if not expanded_above:
+        top = self.scroll_offset.y
+        zone = self._hydration_zone(top)
+        if not zone:
             return
-        # virtual_size is layout-cached, so the growth is NOT visible inside
-        # this callback: anchor on the next refresh once layout has settled.
-        self._anchor_widgets_above = expanded_above
-        self.call_after_refresh(self._anchor_after_expand)
+        # Anchor BELOW the hydration zone: the first widget this pass does not
+        # remove, at or below the viewport top. All of the zone's growth —
+        # including a summary straddling the top edge — is then compensated,
+        # so the reader's content below stays on the same screen rows.
+        # (Anchoring on a hydrating line itself would follow it to its source
+        # and let the full message's growth push the reader's target down.)
+        # virtual_region is scroll-independent and layout-settled here, so the
+        # anchor and its row offset are exact.
+        anchor = self._find_viewport_anchor(top, skip=set(zone))
+        if anchor is None:
+            return  # no stable widget to anchor on; retry on the next scroll
+        widget, row_offset = anchor
+        predicted = self._predict_restore_target(zone, widget, row_offset)
+        scroll_before = self.scroll_offset.y
+        for line in zone:
+            self._expand_line(line)
+        scroll_at_mutation = self.scroll_offset.y
+        if predicted is not None:
+            # Apply the predicted correction synchronously, in the same
+            # callback as the mutation, so the frame that renders the mutation
+            # already shows the corrected position — no displaced frame.
+            # set_scroll bypasses the stale pre-mutation max_scroll_y clamp;
+            # the watcher is invoked manually (set_scroll skips watchers) to
+            # sync the scrollbar and consume the restore marker.
+            self.set_scroll(None, predicted)
+            applied = self.scroll_offset.y
+            self._anchor_restore_target = applied
+            self.watch_scroll_y(scroll_before, applied)
+            scroll_at_mutation = applied
+        # virtual_region is layout-cached, so the exact post-mutation geometry
+        # is only measurable on the next frame: the restore fine-tunes there.
+        self.call_after_refresh(lambda: self._anchor_after_expand(widget, row_offset, scroll_at_mutation))
 
-    def _anchor_after_expand(self) -> None:
-        """Restore the pre-hydration viewport position after layout settles.
+    def _predict_restore_target(
+        self, lines: list[CollapsedHistoryLine], anchor: Widget, row_offset: float
+    ) -> float | None:
+        """Predicted restore target, simulating the post-mutation vertical layout.
 
-        Runs one refresh after the expand pass. Adds only the growth that
-        occurred above the viewport top (content above the reader moved down;
-        the scroll offset must follow it). Growth below the viewport is left
-        uncompensated so the reader stays near the bottom of the hydrated
-        region instead of being shoved down into it.
+        Hydrated lines are replaced by their sources; a detached source retains
+        its last arranged height in ``outer_size`` and its margins in styles,
+        so the simulation is exact whenever the width and content have not
+        changed since the source was last mounted. Returns None when any
+        needed geometry is unknown — the caller then relies on the exact
+        next-frame restore alone.
+
+        Vertical layout (textual/layouts/vertical.py): content tops advance by
+        each widget's height plus the collapsed margin max(bottom_i, top_{i+1}),
+        starting at the first widget's top margin; a widget's margin-box top is
+        its content top minus its own top margin. Only widgets up to the anchor
+        are walked — growth below the anchor cannot move it. The pre-mutation
+        anchor position is already encoded in ``row_offset``.
         """
-        widgets_above = self._anchor_widgets_above
-        scroll_before = self._anchor_scroll_before
-        self._anchor_widgets_above = []
-        growth_above = sum(widget.size.height - 1 for widget in widgets_above if widget.is_mounted)
-        if growth_above <= 0:
-            return
-        self.scroll_to(y=scroll_before + growth_above, animate=False)
+        line_ids = {id(line) for line in lines}
+        seq: list[tuple[float, float, float]] = []  # (height, margin_top, margin_bottom) post-mutation
+        for entry in self._message_widgets:
+            if id(entry) in line_ids:
+                source = entry.source
+                assert source is not None
+                height = source.outer_size.height
+                if height <= 0:
+                    return None  # source never laid out; height unknown
+                margin = source.styles.margin
+            else:
+                region = entry.virtual_region
+                if region.height == 0:
+                    return None
+                height = region.height
+                margin = entry.styles.margin
+            seq.append((height, margin.top, margin.bottom))
+            if entry is anchor:
+                break
+        else:
+            return None  # anchor not in the deque; nothing to simulate
+        content_top = seq[0][1]
+        for i in range(len(seq) - 1):
+            height, _top, bottom = seq[i]
+            content_top += height + max(bottom, seq[i + 1][1])
+        _height, margin_top, _bottom = seq[-1]
+        return content_top - margin_top + row_offset
+
+    def _anchor_after_expand(self, anchor: Widget, row_offset: float, scroll_at_mutation: float) -> None:
+        """Fine-tune the restore with exact post-layout geometry.
+
+        Runs one frame after the expand pass, when the post-mutation layout
+        has been composed and virtual_region reflects it. If the synchronous
+        prediction in the expand pass was exact this is a no-op; otherwise it
+        corrects the residual. A scroll the user made since the mutation is
+        composed on top of the compensation (added to the target) rather than
+        cancelling it — skipping would leave the growth uncompensated and
+        displace the reader's content toward older rows.
+        """
+        if anchor.parent is None:
+            return  # torn down unexpectedly; nothing safe to measure
+        region = anchor.virtual_region_with_margin
+        if region.height == 0:
+            return  # no settled geometry; nothing reliable to measure
+        user_delta = self.scroll_offset.y - scroll_at_mutation
+        target = region.y + row_offset + user_delta
+        if round(target) == round(self.scroll_offset.y):
+            return  # prediction was exact; nothing to correct
+        self._anchor_restore_target = target
+        self.scroll_to(y=target, animate=False, immediate=True)
 
     def _schedule_recollapse_at_bottom(self) -> None:
         """Queue a re-collapse pass once the viewport is back at the bottom.
@@ -420,57 +510,49 @@ class ChatView(VerticalScroll):
         self._rearm_follow_at_bottom()
         self.scroll_end(animate=False)
 
-    def _expand_collapsed_in_view(self) -> list[Widget]:
-        """Re-mount the source widget for collapsed lines the viewport has reached.
+    def _hydration_zone(self, top: float) -> list[CollapsedHistoryLine]:
+        """Collapsed lines at or above the viewport top that a pass would hydrate.
 
-        Walks the tracking deque (the authoritative message list) and computes
-        each entry's content-space position from measured heights rather than
-        on-screen ``region``: per-child geometry is stale immediately after a
-        scroll (and frozen under headless test), while the container's
-        ``scroll_offset`` and each widget's ``size`` are stable. A collapsed
-        line is expanded once the viewport's top edge has scrolled past its
-        position. Each line is expanded at most once (``is_expanded`` latch),
-        so repeated scroll events are cheap no-ops after the first reveal.
-
-        Returns the source widgets that grew strictly ABOVE the viewport top —
-        the only growth that shifts what the reader is looking at and so must
-        be compensated in the scroll offset. Growth at or below the top (the
-        line being hydrated, and everything further down) is left alone: the
-        reader stays near the bottom of the hydrated region. Real heights are
-        not measurable until layout settles, so the caller measures them on
-        the next refresh.
+        A line hydrates once the viewport's top edge has reached or scrolled
+        past its position, so scrolling all the way to the top still expands
+        the oldest collapsed message. Positions come from each line's own
+        virtual_region — exact content-space geometry — not a running height
+        total, which drifted by every widget's margins and wrapped summary
+        rows and so expanded the wrong lines.
         """
-        visible_top = self.scroll_offset.y
-        content_y = 0
-        expanded_above: list[Widget] = []
-        for entry in list(self._message_widgets):
+        zone: list[CollapsedHistoryLine] = []
+        for entry in self._message_widgets:
             if not isinstance(entry, CollapsedHistoryLine):
-                content_y += self._content_row_height(entry)
                 continue
-            row_height = 1  # collapsed summary lines are always one row
-            # Reveal the line once the viewport's top edge has reached or
-            # scrolled past it (content_y <= visible_top), so scrolling all the
-            # way to the top still expands the oldest collapsed message.
-            if not entry.is_expanded and entry.source is not None and content_y <= visible_top:
-                self._expand_line(entry)
-                # A line at content_y < visible_top sits above the reader; its
-                # growth pushes everything below it (including the viewport)
-                # down and must be compensated. A line at content_y >= visible_top
-                # is the one being hydrated: its growth lands below the reader.
-                if content_y < visible_top and entry.source is not None:
-                    expanded_above.append(entry.source)
-            content_y += row_height
-        return expanded_above
+            if entry.is_expanded or entry.source is None or entry.parent is None:
+                continue
+            region = entry.virtual_region
+            if region.height == 0:
+                continue  # no settled geometry yet; a later pass will retry
+            if region.y <= top:
+                zone.append(entry)
+        return zone
 
-    def _content_row_height(self, child: Widget) -> int:
-        """Best-effort content-space height of a fully-mounted message widget.
+    def _find_viewport_anchor(self, top: float, skip: set[Widget]) -> tuple[Widget, float] | None:
+        """First widget below the hydration zone to anchor the viewport on.
 
-        Uses the widget's measured size when layout has produced one; falls
-        back to a single row for unmeasured widgets so the running offset never
-        under-counts and expands the wrong line.
+        The anchor is the first widget (in content order) that this pass does
+        not remove and whose margin box extends below the viewport's top row,
+        plus the row offset of the top edge within its margin box (negative
+        when the anchor's top sits below the viewport top). Anchoring below
+        the zone keeps the reader's content on the same screen rows across
+        hydration. Positions come from virtual_region_with_margin — exact,
+        scroll-independent geometry once layout has settled.
         """
-        measured = child.size.height if child.is_mounted else 0
-        return measured if measured > 0 else 1
+        for entry in self._message_widgets:
+            if entry in skip or entry.parent is None:
+                continue
+            region = entry.virtual_region_with_margin
+            if region.height == 0:
+                continue
+            if region.y + region.height > top:
+                return entry, top - region.y
+        return None
 
     def _expand_line(self, line: CollapsedHistoryLine) -> None:
         """Swap a collapsed summary line back for its retained source widget."""
@@ -502,6 +584,8 @@ class ChatView(VerticalScroll):
         self._message_widgets.append(widget)
         # Collapse after appending so the keep-window counts the incoming message.
         self._collapse_old_messages()
+        if self._user_scrolled_away:
+            self._new_output_while_away = True
         self._follow_scroll_end(force=force)
 
     def add_user_message(self, text: str) -> None:
@@ -517,9 +601,14 @@ class ChatView(VerticalScroll):
         self.post_message(self.StreamingStarted())
 
     def append_text_delta(self, delta: str) -> None:
+        if self._user_scrolled_away:
+            # Non-reasoning tokens arrived after the user became unsticky:
+            # the jump-to-latest banner may claim "new output".
+            self._new_output_while_away = True
         self._on_active_bubble(lambda bubble: bubble.append_delta(delta))
 
     def append_reasoning_delta(self, delta: str) -> None:
+        # Reasoning tokens never raise the jump-to-latest banner.
         self._on_active_bubble(lambda bubble: bubble.append_reasoning(delta))
 
     def finish_assistant_message(self) -> None:
@@ -553,6 +642,9 @@ class ChatView(VerticalScroll):
         tool_call_id: str | None = None,
     ) -> None:
         """Add a tool result. If streaming, inject inline inside the active bubble."""
+        if self._user_scrolled_away:
+            # A tool result is new readable output below the viewport.
+            self._new_output_while_away = True
         if self._active_bubble:
             self._active_bubble.add_inline_result(
                 tool_name, content, description, arguments, consecutive_failures, tool_call_id
@@ -629,6 +721,7 @@ class ChatView(VerticalScroll):
         self._active_bubble = None
         self._retry_status = None
         self._follow_prompt = None
+        self._new_output_while_away = False
         self._message_widgets.clear()
         # Fresh log: re-arm follow so new content is tracked from the bottom.
         self._scroll_pending = False

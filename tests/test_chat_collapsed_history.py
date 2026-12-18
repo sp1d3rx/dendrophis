@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from textual.app import App
 from textual.pilot import Pilot
+from textual.widget import Widget
 
 from dendrophis.ui.widgets.chat.collapsed_history import KEEP_WINDOW, CollapsedHistoryLine
 from dendrophis.ui.widgets.chat.message_widgets import UserMessage
@@ -26,10 +27,61 @@ class _ChatApp(App):
         self.mount(self._chat_view)
 
 
-async def _add_messages(pilot: Pilot, chat_view: ChatView, count: int) -> None:
+async def _add_messages(pilot: Pilot, chat_view: ChatView, count: int, wrap: bool = False) -> None:
     for index in range(count):
-        chat_view.add_user_message(f"message {index}")
+        text = f"message {index} " + "word " * 10 if wrap else f"message {index}"
+        chat_view.add_user_message(text)
         await pilot.pause()
+
+
+async def _settle(pilot: Pilot, chat_view: ChatView, max_pauses: int = 10) -> None:
+    """Pause until the scroll position stops changing (hydration fully drained)."""
+    previous = None
+    stable = 0
+    for _ in range(max_pauses):
+        await pilot.pause()
+        current = chat_view.scroll_offset.y
+        if current == previous and not chat_view._expand_pending:
+            stable += 1
+            if stable >= 2:
+                return
+        else:
+            stable = 0
+        previous = current
+    raise AssertionError("view did not settle")
+
+
+def _expected_anchor(chat_view: ChatView, top: float) -> tuple[Widget, float]:
+    """Widget the pass should anchor on at scroll ``top``, and its screen row.
+
+    Mirrors the app rule: the first widget below the hydration zone (collapsed
+    lines at or above the top edge) whose margin box extends below the top
+    row. Computed from scroll-independent virtual_region geometry while
+    settled, so it is valid before the scroll is applied (scroll_to does not
+    take effect synchronously).
+    """
+    zone = {
+        entry
+        for entry in chat_view._message_widgets
+        if isinstance(entry, CollapsedHistoryLine)
+        and not entry.is_expanded
+        and entry.source is not None
+        and entry.parent is not None
+        and entry.virtual_region.height
+        and entry.virtual_region.y <= top
+    }
+    for entry in chat_view._message_widgets:
+        if entry in zone or entry.parent is None:
+            continue
+        region = entry.virtual_region_with_margin
+        if region.height and region.y + region.height > top:
+            return entry, region.y - top
+    raise AssertionError("no visible widget to anchor on")
+
+
+def _anchor_screen_row(chat_view: ChatView, anchor: Widget) -> float:
+    """Current screen row of the anchor widget."""
+    return anchor.virtual_region_with_margin.y - chat_view.scroll_offset.y
 
 
 @pytest.mark.asyncio
@@ -170,8 +222,7 @@ async def test_scrolling_up_expands_collapsed_message() -> None:
         chat_view._user_scrolled_away = True
         chat_view._is_following = False
         chat_view.scroll_to(y=0, animate=False)
-        await pilot.pause()
-        await pilot.pause()
+        await _settle(pilot, chat_view)
 
         collapsed_after = len(list(chat_view.query(CollapsedHistoryLine)))
         full_messages_after = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
@@ -255,16 +306,13 @@ async def test_scrolling_back_to_bottom_recollapses_expanded_history() -> None:
         chat_view._user_scrolled_away = True
         chat_view._is_following = False
         chat_view.scroll_to(y=0, animate=False)
-        await pilot.pause()
-        await pilot.pause()
+        await _settle(pilot, chat_view)
         expanded_now = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
         assert expanded_now > KEEP_WINDOW, "scroll-up did not expand anything"
 
         # Scroll back to the bottom: re-collapse should reclaim the expansions.
         chat_view.scroll_to(y=chat_view.max_scroll_y, animate=False)
-        await pilot.pause()
-        await pilot.pause()
-        await pilot.pause()
+        await _settle(pilot, chat_view)
 
         collapsed_after = len(list(chat_view.query(CollapsedHistoryLine)))
         full_now = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
@@ -286,8 +334,7 @@ async def test_recollapse_does_not_fire_mid_history() -> None:
         chat_view._user_scrolled_away = True
         chat_view._is_following = False
         chat_view.scroll_to(y=0, animate=False)
-        await pilot.pause()
-        await pilot.pause()
+        await _settle(pilot, chat_view)
 
         # Scroll down only partway — nowhere near the bottom.
         chat_view.scroll_to(y=2, animate=False)
@@ -318,8 +365,7 @@ async def test_recollapse_pins_to_bottom_in_single_pass() -> None:
         chat_view._user_scrolled_away = True
         chat_view._is_following = False
         chat_view.scroll_to(y=0, animate=False)
-        await pilot.pause()
-        await pilot.pause()
+        await _settle(pilot, chat_view)
 
         chat_view.scroll_to(y=chat_view.max_scroll_y, animate=False)
         # A single settle: the pass (collapse + re-pin) must complete here.
@@ -332,20 +378,23 @@ async def test_recollapse_pins_to_bottom_in_single_pass() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hydration_anchors_viewport() -> None:
-    """Hydration compensates only for growth ABOVE the reader.
+@pytest.mark.parametrize("wrap", [False, True], ids=["short-summaries", "wrapping-summaries"])
+async def test_hydration_anchors_viewport(wrap: bool) -> None:
+    """Hydration keeps the viewport-top widget on the exact same screen row.
 
-    Expanding swaps 1-row summaries for multi-row messages. Growth above the
-    viewport top pushes the content being read downward, so the scroll offset
-    must follow it; growth at or below the top (the line being hydrated) must
-    NOT move the viewport — otherwise the reader gets shoved down into the
-    middle of the hydrated block instead of staying near its bottom edge.
+    Expanding swaps summary lines for multi-row messages; growth above the
+    reader pushes their content down, so the scroll offset must follow it.
+    The anchor is re-measured from the widget's real post-layout position
+    rather than a predicted height delta, so the position is preserved
+    exactly — delta-based anchoring drifted by each message's margins and
+    lost the reader's place.
     """
     chat_view = ChatView(max_scrollback=50)
     app = _ChatApp(chat_view)
     async with app.run_test(size=(60, 12)) as pilot:
         await pilot.pause()
-        await _add_messages(pilot, chat_view, 12)
+        await _add_messages(pilot, chat_view, 12, wrap=wrap)
+        await pilot.pause()
         await pilot.pause()
 
         chat_view._user_scrolled_away = True
@@ -353,21 +402,186 @@ async def test_hydration_anchors_viewport() -> None:
 
         height_before = chat_view.virtual_size.height
         target_y = 6
+        anchor, screen_row = _expected_anchor(chat_view, target_y)
         chat_view.scroll_to(y=target_y, animate=False)
-        await pilot.pause()
-        await pilot.pause()
-        await pilot.pause()
+
+        await _settle(pilot, chat_view)
 
         growth = chat_view.virtual_size.height - height_before
         assert growth > 0, "test setup: expected hydration to grow content"
-        # Only above-viewport growth is compensated, so the viewport moves at
-        # most partway down by the total growth — never the whole delta, which
-        # would dump the reader into the middle of the hydrated region.
-        assert chat_view.scroll_offset.y < target_y + growth, (
-            "hydration compensated the full growth: reader shoved into the hydrated block"
+        assert _anchor_screen_row(chat_view, anchor) == screen_row, (
+            f"anchor moved from screen row {screen_row} to "
+            f"{_anchor_screen_row(chat_view, anchor)}: hydration cost the reader their position"
         )
-        # And it must not stay frozen at the pre-expand position either when
-        # lines above grew (that shifts read content out from under them).
-        assert chat_view.scroll_offset.y >= target_y, (
-            "hydration left the viewport below its target: above-viewport growth uncompensated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", [False, True], ids=["short-summaries", "wrapping-summaries"])
+async def test_hydration_preserves_position_in_long_history(wrap: bool) -> None:
+    """Regression: in a long history, hydration must not cost the reader rows.
+
+    Delta-based anchoring under-compensated every hydrated line by its
+    margins, so with ~20 collapsed lines above the reader their view shifted
+    by ~20 rows — the anchored message left the viewport entirely. The anchor
+    must stay on the exact same screen row no matter how much hydrates above
+    it.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 30, wrap=wrap)
+        await pilot.pause()
+        await pilot.pause()
+
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+
+        # Mid-history: many collapsed lines above the viewport top hydrate
+        # around a full-message anchor.
+        target_y = chat_view.max_scroll_y - 5
+        anchor, screen_row = _expected_anchor(chat_view, target_y)
+        assert not isinstance(anchor, CollapsedHistoryLine), "test setup: anchor should be a full message"
+        chat_view.scroll_to(y=target_y, animate=False)
+
+        await _settle(pilot, chat_view)
+
+        assert _anchor_screen_row(chat_view, anchor) == screen_row, (
+            f"anchor drifted from screen row {screen_row} to {_anchor_screen_row(chat_view, anchor)} across hydration"
+        )
+
+
+@pytest.mark.asyncio
+async def test_hydration_into_prefix_keeps_content_below_zone_stable() -> None:
+    """Jumping into the collapsed prefix must not displace content below the zone.
+
+    Regression: anchoring on the topmost visible widget let a hydrating
+    summary at the top edge follow to its source, and the full message's
+    growth pushed the reader's target content down — the view jumped toward
+    older rows and the reader had to scroll back down. The anchor is now the
+    first widget BELOW the hydration zone, so all of the zone's growth is
+    compensated and content below it stays on the same screen rows.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 30, wrap=True)
+        await pilot.pause()
+        await pilot.pause()
+
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+
+        # Land directly inside the collapsed prefix, leaving summaries below
+        # the top edge that survive the pass.
+        target_y = 30
+        anchor, screen_row = _expected_anchor(chat_view, target_y)
+        assert isinstance(anchor, CollapsedHistoryLine), "test setup: anchor should be a surviving summary"
+        chat_view.scroll_to(y=target_y, animate=False)
+
+        await _settle(pilot, chat_view)
+
+        assert _anchor_screen_row(chat_view, anchor) == screen_row, (
+            f"content below the hydration zone moved from screen row {screen_row} to "
+            f"{_anchor_screen_row(chat_view, anchor)}: reader displaced"
+        )
+
+
+@pytest.mark.asyncio
+async def test_gradual_scroll_up_never_displaces_content() -> None:
+    """Wheel-style scroll-up: a fixed message's screen row moves only by the user's delta.
+
+    Each tick requests 3 rows up; after hydration settles, the reference
+    message must sit exactly 3 rows lower on screen than before the tick —
+    no extra displacement from hydration growth, in either direction.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 30)
+        await pilot.pause()
+        await pilot.pause()
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+
+        # A keep-window full message: never hydrates, always measurable.
+        ref = list(chat_view._message_widgets)[25]
+        assert not isinstance(ref, CollapsedHistoryLine)
+        previous_row = ref.virtual_region_with_margin.y - chat_view.scroll_offset.y
+
+        while chat_view.scroll_offset.y > 0:
+            scroll_before = chat_view.scroll_offset.y
+            requested = max(0, scroll_before - 3)
+            chat_view.scroll_to(y=requested, animate=False)
+            await _settle(pilot, chat_view)
+            row = ref.virtual_region_with_margin.y - chat_view.scroll_offset.y
+            expected = previous_row + (scroll_before - requested)
+            assert row == expected, (
+                f"tick to y={requested}: reference moved to screen row {row}, "
+                f"expected {expected} (user delta {scroll_before - requested})"
+            )
+            previous_row = row
+
+
+@pytest.mark.asyncio
+async def test_restore_composes_with_user_scroll_during_pass() -> None:
+    """A user scroll between the mutation and the restore must compose with
+    the compensation, not cancel it.
+
+    Regression: the restore used to skip when the scroll had moved since the
+    mutation, leaving that pass's growth uncompensated — the reader's content
+    displaced toward older rows by the full growth. The restore now adds the
+    user's scroll delta to the measured compensation, so hydration stays
+    invisible to the reader's scroll.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+        await pilot.pause()
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+
+        # Apply the scroll without letting the automatic pass run.
+        chat_view._expand_pending = True
+        target_y = 6
+        chat_view.scroll_to(y=target_y, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        chat_view._expand_pending = False
+        top = chat_view.scroll_offset.y
+        assert top == target_y
+
+        # Drive one pass manually: zone, anchor, mutation.
+        zone = chat_view._hydration_zone(top)
+        anchor = chat_view._find_viewport_anchor(top, set(zone))
+        assert zone
+        assert anchor is not None
+        widget, row_offset = anchor
+        vr_pre = widget.virtual_region_with_margin.y
+        for line in zone:
+            chat_view._expand_line(line)
+        await pilot.pause()
+        await pilot.pause()
+
+        # User scrolls up 4 rows before the restore runs.
+        chat_view._expand_pending = True
+        chat_view.scroll_to(y=top - 4, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        chat_view._expand_pending = False
+
+        # Counterfactual: where the anchor would sit if hydration never happened.
+        expected_row = vr_pre - chat_view.scroll_offset.y
+        chat_view._anchor_after_expand(widget, row_offset, top)
+        await pilot.pause()
+        await pilot.pause()
+        actual_row = _anchor_screen_row(chat_view, widget)
+        assert actual_row == expected_row, (
+            f"anchor off by {actual_row - expected_row} rows: user scroll during the pass "
+            f"was not composed with the hydration compensation"
         )
