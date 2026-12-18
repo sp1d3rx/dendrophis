@@ -265,7 +265,7 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         ("ui", "sidebar", "position"),
                         "Sidebar Position",
                         WidgetKind.SELECT,
-                        options=(("Left", "left"), ("Right", "right")),
+                        options=(("Left", "left"), ("Right", "right"), ("Disabled", "disabled")),
                     ),
                     FieldSpec(("ui", "sidebar", "width"), "Sidebar Width", WidgetKind.INPUT, parse=parse_int),
                 ],

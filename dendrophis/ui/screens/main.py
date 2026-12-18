@@ -95,7 +95,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
             with Vertical(id="chat-column"):
                 yield ChatView(max_scrollback=self._session.config.ui.scrollback_limit)
                 yield InputBar(language="markdown", soft_wrap=True)
-            if self._session.config.ui.sidebar.panels:
+            if Sidebar.should_render(self._session.config.ui.sidebar):
                 yield Sidebar(
                     session=self._session,
                     event_bus=self._event_bus,

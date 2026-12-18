@@ -41,6 +41,14 @@ class Sidebar(VerticalScroll):
         self._session = session
         self._event_bus = event_bus
 
+    @staticmethod
+    def should_render(sidebar_config) -> bool:
+        """True when the sidebar is configured to be shown at all.
+
+        Panels must exist and position must not be "disabled".
+        """
+        return bool(sidebar_config.panels) and sidebar_config.position != "disabled"
+
     def on_mount(self) -> None:
         """Apply layout and styling parameters from configuration."""
         sidebar_config = self._session.config.ui.sidebar

@@ -77,6 +77,7 @@ ui:
     neutral: "#9CA3AF"
   scrollback_limit: 100
   sidebar:
+    # left | right | disabled (hides the sidebar entirely)
     position: right
     width: 28
     panels:

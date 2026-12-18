@@ -208,7 +208,9 @@ class MemoryConfig(ConfigModel):
 class SidebarConfig(ConfigModel):
     """Sidebar layout and panel selection."""
 
-    position: Literal["left", "right"] = "right"
+    # "disabled" hides the sidebar entirely (panels are still configured but
+    # not shown); defaults to "right".
+    position: Literal["left", "right", "disabled"] = "right"
     width: int = 28
     panels: list[str] = field(default_factory=list)
 

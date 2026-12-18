@@ -522,8 +522,8 @@ class MainScreenEventHandler:
         # Remove old sidebar if present
         for old_sidebar in self.query(Sidebar):
             old_sidebar.remove()
-        # Mount a new one if any panels are configured
-        if self._session.config.ui.sidebar.panels:
+        # Mount a new one if panels are configured and the sidebar is enabled
+        if Sidebar.should_render(self._session.config.ui.sidebar):
             new_sidebar = Sidebar(
                 session=self._session,
                 event_bus=self._event_bus,
