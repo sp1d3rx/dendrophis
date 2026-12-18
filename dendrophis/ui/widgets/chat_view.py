@@ -374,11 +374,15 @@ class ChatView(VerticalScroll):
             return  # streaming resumed or user scrolled away while queued
         self._collapse_old_messages()
         # Collapsing shrinks the content above the viewport, so the scroll
-        # position gets clamped downward — which fires watch_scroll_y with a
-        # decreasing y and would immediately re-expand what we just collapsed.
-        # Re-arm follow-at-bottom: the user genuinely is at the bottom, and
-        # _is_following suppresses that clamp-induced expansion pass.
+        # position gets clamped — which fires watch_scroll_y with a decreasing
+        # y and would immediately re-expand what we just collapsed. Re-arm
+        # follow-at-bottom (the user genuinely is at the bottom; _is_following
+        # suppresses that clamp-induced expansion pass) AND pin synchronously
+        # in this same callback: rearming alone leaves the view parked at the
+        # clamped position until some later follow event scrolls back down —
+        # a visible jump-up-then-down two-stage mutation.
         self._rearm_follow_at_bottom()
+        self.scroll_end(animate=False)
 
     def _expand_collapsed_in_view(self) -> None:
         """Re-mount the source widget for collapsed lines the viewport has reached.

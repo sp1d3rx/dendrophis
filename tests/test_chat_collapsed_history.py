@@ -296,3 +296,36 @@ async def test_recollapse_does_not_fire_mid_history() -> None:
 
         full_mid_history = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
         assert full_mid_history > KEEP_WINDOW, "mid-history scroll-down wrongly re-collapsed"
+
+
+@pytest.mark.asyncio
+async def test_recollapse_pins_to_bottom_in_single_pass() -> None:
+    """Regression: the re-collapse pass must pin the view synchronously.
+
+    Collapsing shrinks content above the viewport and clamps the scroll
+    position; if the pass only re-arms follow without scrolling, the view
+    parks at the clamped position until a later follow event corrects it —
+    a visible jump-up-then-down. After one settle the viewport must already
+    sit at max_scroll_y.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+        chat_view.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        chat_view.scroll_to(y=chat_view.max_scroll_y, animate=False)
+        # A single settle: the pass (collapse + re-pin) must complete here.
+        await pilot.pause()
+
+        assert chat_view.scroll_offset.y == chat_view.max_scroll_y, (
+            f"view parked at {chat_view.scroll_offset.y} after re-collapse "
+            f"(max_scroll_y={chat_view.max_scroll_y}): two-stage jump"
+        )
