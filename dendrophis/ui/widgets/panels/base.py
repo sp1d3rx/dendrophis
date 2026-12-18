@@ -77,6 +77,15 @@ class TextPanel(Panel):
         # Initial update
         self.update_value()
 
+    def _on_refresh_tick(self) -> None:
+        """Default tick for TextPanels: re-render from render_value().
+
+        Without this, a REFRESH_INTERVAL timer fires into Panel's no-op tick
+        and the panel only ever renders once at mount — live counters silently
+        freeze until restart. Subclasses with bespoke tick behavior override.
+        """
+        self.update_value()
+
     def update_value(self, *args, **kwargs) -> None:
         """Force a full update of the content from render_value()."""
         try:
