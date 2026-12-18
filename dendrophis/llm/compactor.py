@@ -588,13 +588,18 @@ def prune(context: ContextManager) -> dict[str, Any]:
     Strips reasoning traces and collapses tool outputs older than the recent
     window (last PRUNE_RECENT_MESSAGES) to one-line stubs. Idempotent: messages
     already pruned are left alone, so repeated calls reclaim 0 tokens.
+
+    Token accounting is adjusted incrementally from the mutated messages only.
+    A full-context recount measured ~21us/KB and previously ran on every
+    turn-loop iteration above the prune threshold — even when the pass was a
+    no-op — costing ~9ms per tool-call iteration at a 128k context limit.
     """
     messages = context.messages
-    before = context.token_count
     start = _pinned_start(messages)
     boundary = max(start, len(messages) - PRUNE_RECENT_MESSAGES)
     reasoning_stripped = 0
     tool_results_stubbed = 0
+    tokens_reclaimed = 0
     pruned_read_paths: list[str] = []
 
     for message in messages[start:boundary]:
@@ -603,7 +608,9 @@ def prune(context: ContextManager) -> dict[str, Any]:
         role = message.get("role")
         if role == "assistant":
             if message.get("reasoning_content"):
+                before_tokens = count_messages_tokens([message])
                 message.pop("reasoning_content", None)
+                tokens_reclaimed += before_tokens - count_messages_tokens([message])
                 reasoning_stripped += 1
             continue
         if role == "tool":
@@ -612,16 +619,19 @@ def prune(context: ContextManager) -> dict[str, Any]:
                 continue
             stub, read_path = _prune_tool_stub(message, content)
             if stub != content:
+                before_tokens = count_messages_tokens([message])
                 message["content"] = stub
+                tokens_reclaimed += before_tokens - count_messages_tokens([message])
                 tool_results_stubbed += 1
                 if read_path:
                     pruned_read_paths.append(read_path)
 
     if pruned_read_paths:
         context.invalidate_pruned_reads(pruned_read_paths)
-    context.recalculate_tokens()
+    if tokens_reclaimed:
+        context.token_count = max(0, context.token_count - tokens_reclaimed)
     return {
         "reasoning_stripped": reasoning_stripped,
         "tool_results_stubbed": tool_results_stubbed,
-        "tokens_reclaimed": max(0, before - context.token_count),
+        "tokens_reclaimed": max(0, tokens_reclaimed),
     }

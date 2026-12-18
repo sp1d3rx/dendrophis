@@ -372,3 +372,69 @@ def test_prune_stubs_old_tool_outputs_and_strips_old_reasoning() -> None:
     assert stats2["tokens_reclaimed"] == 0
     assert stats2["tool_results_stubbed"] == 0
     assert stats2["reasoning_stripped"] == 0
+
+
+def test_prune_noop_does_not_recount_context() -> None:
+    """A no-op prune must not re-encode the whole context.
+
+    prune() runs at the top of every turn-loop iteration above the prune
+    threshold; a full recount there measured ~21us/KB (~9ms per tool-call
+    iteration at a 128k limit) even when nothing changed.
+    """
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        *[{"role": "user", "content": f"recent {i}"} for i in range(20)],
+    ]
+    context.recalculate_tokens()
+    before = context.token_count
+
+    recount_calls: list[int] = []
+    original_recount = context.recalculate_tokens
+
+    def spy() -> None:
+        recount_calls.append(1)
+        original_recount()
+
+    context.recalculate_tokens = spy  # type: ignore[method-assign]
+
+    stats = prune(context)
+
+    assert stats["tokens_reclaimed"] == 0
+    assert stats["reasoning_stripped"] == 0
+    assert stats["tool_results_stubbed"] == 0
+    assert context.token_count == before
+    assert recount_calls == []
+
+
+def test_prune_adjusts_token_count_incrementally() -> None:
+    """A changing prune adjusts token_count from the mutated messages only."""
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    big_read = json.dumps({"type": "file", "path": "big.txt", "content": "z" * 50_000, "total_lines": 2000})
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        {"role": "assistant", "content": "old", "reasoning_content": "hmm " * 500},
+        {"role": "tool", "name": "read", "tool_call_id": "c1", "content": big_read},
+        *[{"role": "user", "content": f"recent {i}"} for i in range(16)],
+    ]
+    context.recalculate_tokens()
+    before = context.token_count
+
+    recount_calls: list[int] = []
+    original_recount = context.recalculate_tokens
+
+    def spy() -> None:
+        recount_calls.append(1)
+        original_recount()
+
+    context.recalculate_tokens = spy  # type: ignore[method-assign]
+
+    stats = prune(context)
+
+    assert stats["tokens_reclaimed"] > 0
+    assert context.token_count == before - stats["tokens_reclaimed"]
+    assert recount_calls == []
