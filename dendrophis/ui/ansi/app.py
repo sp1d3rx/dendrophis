@@ -750,6 +750,32 @@ class AnsiApp(AnsiCommands):
             return False
         return answer in ("y", "yes")
 
+    async def _request_approval(
+        self,
+        *,
+        title: str,
+        subtitle: str = "",
+        body_text: str,
+        lexer_name: str,
+        prompt_label: str,
+        show_line_numbers: bool = True,
+        response_factory: Callable[[bool], Any],
+    ) -> None:
+        """Shared approval flow: serialized prompt, syntax-highlighted body, yes/no, response event.
+
+        Every interactive confirmation routes through here so the lock ordering,
+        transient-line handling, and response publishing can never drift between
+        tool/edit/write/append/exec proposals.
+        """
+        async with self._approval_lock:
+            self._close_active_stream_block()
+            self._clear_transient()
+            self._writeln(f"\n{YELLOW}{BOLD}{title}:{RESET} {CYAN}{subtitle}{RESET}")
+            render_syntax_block(body_text, lexer_name, self._out, line_numbers=show_line_numbers)
+            approved = await self._ask_yes_no(prompt_label)
+            self._render_in_flight_tools_transient()
+            self._event_bus.publish(response_factory(approved))
+
     @listen
     async def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
         async with self._approval_lock:
@@ -781,47 +807,47 @@ class AnsiApp(AnsiCommands):
 
     @listen
     async def _on_edit_proposal(self, event: EditProposalEvent) -> None:
-        async with self._approval_lock:
-            self._close_active_stream_block()
-            self._clear_transient()
-            self._writeln(f"\n{YELLOW}{BOLD}Edit Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
-            render_syntax_block(event.diff, "diff", self._out)
-            approved = await self._ask_yes_no(f"Apply edit to {event.file_path}? [y/N]: ")
-            self._render_in_flight_tools_transient()
-            self._event_bus.publish(EditApprovalEvent(request_id=event.request_id, approved=approved))
+        await self._request_approval(
+            title="Edit Proposal",
+            subtitle=event.file_path,
+            body_text=event.diff,
+            lexer_name="diff",
+            show_line_numbers=False,
+            prompt_label=f"Apply edit to {event.file_path}? [y/N]: ",
+            response_factory=lambda approved: EditApprovalEvent(request_id=event.request_id, approved=approved),
+        )
 
     @listen
     async def _on_write_proposal(self, event: WriteProposalEvent) -> None:
-        async with self._approval_lock:
-            self._close_active_stream_block()
-            self._clear_transient()
-            self._writeln(f"\n{YELLOW}{BOLD}Write Proposal (new file):{RESET} {CYAN}{event.file_path}{RESET}")
-            render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
-            approved = await self._ask_yes_no(f"Write {event.file_path}? [y/N]: ")
-            self._render_in_flight_tools_transient()
-            self._event_bus.publish(WriteApprovalEvent(request_id=event.request_id, approved=approved))
+        await self._request_approval(
+            title="Write Proposal (new file)",
+            subtitle=event.file_path,
+            body_text=event.content,
+            lexer_name=lexer_for_path(event.file_path),
+            prompt_label=f"Write {event.file_path}? [y/N]: ",
+            response_factory=lambda approved: WriteApprovalEvent(request_id=event.request_id, approved=approved),
+        )
 
     @listen
     async def _on_append_proposal(self, event: AppendProposalEvent) -> None:
-        async with self._approval_lock:
-            self._close_active_stream_block()
-            self._clear_transient()
-            self._writeln(f"\n{YELLOW}{BOLD}Append Proposal:{RESET} {CYAN}{event.file_path}{RESET}")
-            render_syntax_block(event.content, lexer_for_path(event.file_path), self._out, line_numbers=True)
-            approved = await self._ask_yes_no(f"Append to {event.file_path}? [y/N]: ")
-            self._render_in_flight_tools_transient()
-            self._event_bus.publish(AppendApprovalEvent(request_id=event.request_id, approved=approved))
+        await self._request_approval(
+            title="Append Proposal",
+            subtitle=event.file_path,
+            body_text=event.content,
+            lexer_name=lexer_for_path(event.file_path),
+            prompt_label=f"Append to {event.file_path}? [y/N]: ",
+            response_factory=lambda approved: AppendApprovalEvent(request_id=event.request_id, approved=approved),
+        )
 
     @listen
     async def _on_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
-        async with self._approval_lock:
-            self._close_active_stream_block()
-            self._clear_transient()
-            self._writeln(f"\n{YELLOW}{BOLD}Python Execution Proposal:{RESET}")
-            render_syntax_block(event.code, "python", self._out, line_numbers=True)
-            approved = await self._ask_yes_no("Execute Python snippet? [y/N]: ")
-            self._render_in_flight_tools_transient()
-            self._event_bus.publish(PythonExecApprovalEvent(request_id=event.request_id, approved=approved))
+        await self._request_approval(
+            title="Python Execution Proposal",
+            body_text=event.code,
+            lexer_name="python",
+            prompt_label="Execute Python snippet? [y/N]: ",
+            response_factory=lambda approved: PythonExecApprovalEvent(request_id=event.request_id, approved=approved),
+        )
 
     @listen
     async def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:

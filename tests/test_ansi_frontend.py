@@ -487,3 +487,67 @@ async def test_ansi_app_interactive_approvals_and_multiple_choice(tmp_path: Path
         assert choice_responses[0].selected_option == "ansi"
     finally:
         await ansi_app._shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ansi_app_write_append_python_exec_approvals(tmp_path: Path) -> None:
+    """The three proposal handlers not covered above still publish via the shared flow."""
+    loader = _make_config_loader(tmp_path)
+    answers = iter(["y", "n", "y"])
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: next(answers),
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    bus = ansi_app._event_bus
+    bus.set_event_loop(asyncio.get_running_loop())
+
+    write_responses: list[Any] = []
+    append_responses: list[Any] = []
+    exec_responses: list[Any] = []
+    from dendrophis.events import AppendApprovalEvent, PythonExecApprovalEvent, WriteApprovalEvent
+
+    bus.subscribe(WriteApprovalEvent, write_responses.append)
+    bus.subscribe(AppendApprovalEvent, append_responses.append)
+    bus.subscribe(PythonExecApprovalEvent, exec_responses.append)
+
+    from dendrophis.events import AppendProposalEvent, PythonExecProposalEvent, WriteProposalEvent
+
+    try:
+        await ansi_app._on_write_proposal(
+            WriteProposalEvent(request_id="req-write-1", file_path="new_file.py", content="x = 1\n")
+        )
+        await ansi_app._on_append_proposal(
+            AppendProposalEvent(request_id="req-append-1", file_path="new_file.py", content="y = 2\n")
+        )
+        await ansi_app._on_python_exec_proposal(PythonExecProposalEvent(request_id="req-exec-1", code="print('hi')\n"))
+        await asyncio.sleep(0)
+
+        assert [event.approved for event in write_responses] == [True]
+        assert [event.approved for event in append_responses] == [False]
+        assert [event.approved for event in exec_responses] == [True]
+        rendered = output_buffer.getvalue()
+        assert "new_file.py" in rendered
+        assert "print('hi')" in rendered
+    finally:
+        await ansi_app._shutdown()
+
+
+def test_ansi_proposal_handlers_share_one_approval_flow() -> None:
+    """Structural guard: the proposal handlers must not re-grow duplicated boilerplate."""
+    import inspect
+
+    from dendrophis.ui.ansi.app import AnsiApp
+
+    for handler_name in (
+        "_on_edit_proposal",
+        "_on_write_proposal",
+        "_on_append_proposal",
+        "_on_python_exec_proposal",
+    ):
+        handler_source = inspect.getsource(getattr(AnsiApp, handler_name))
+        assert "_request_approval" in handler_source, f"{handler_name} does not use the shared approval helper"
+        assert "_approval_lock" not in handler_source, f"{handler_name} still takes the lock directly"
+        assert "read_line" not in handler_source, f"{handler_name} still reads the answer directly"
