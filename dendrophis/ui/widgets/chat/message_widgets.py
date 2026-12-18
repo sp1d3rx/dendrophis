@@ -150,9 +150,15 @@ class ThoughtBubble(VerticalScroll):
         yield Static("", id="thought-text", markup=False)
 
     def on_mount(self) -> None:
-        if self._parts:
-            self._flush_thought()
-        self._update_display_state()
+        # is_mounted is still False while on_mount runs — Textual sets the
+        # flag only after the Mount event finishes dispatching — so the
+        # is_mounted-guarded flush and display update must be deferred until
+        # the mount completes. Without this, a bubble that received its text
+        # before mounting (session replay appends everything synchronously,
+        # and finalize() collapses the bubble before it mounts) stays blank
+        # forever: the body widget never receives the reasoning text.
+        self.call_after_refresh(self._flush_thought)
+        self.call_after_refresh(self._update_display_state)
 
     class ContentRevealed(Message):
         """Posted when the bubble becomes visible, so parents re-evaluate follow."""
