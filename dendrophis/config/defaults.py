@@ -93,6 +93,7 @@ ui:
       - sysinfo
       - reasoning
       - mcp_status
+      - memory_association
 
 tools:
   max_consecutive_failures: 3
