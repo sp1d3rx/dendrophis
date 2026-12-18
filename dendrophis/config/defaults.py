@@ -94,6 +94,7 @@ ui:
       - reasoning
       - mcp_status
       - memory_association
+      # - debug  # live threads/tasks/widgets/token counts; enable when diagnosing sluggishness
 
 tools:
   max_consecutive_failures: 3
