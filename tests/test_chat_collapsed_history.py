@@ -235,3 +235,64 @@ async def test_scrollbar_tracks_scroll_position() -> None:
         assert round(scrollbar.position) == round(chat_view.scroll_offset.y), (
             f"scrollbar at {scrollbar.position} but viewport at {chat_view.scroll_offset.y}"
         )
+
+
+@pytest.mark.asyncio
+async def test_scrolling_back_to_bottom_recollapses_expanded_history() -> None:
+    """Expanding is temporary: scrolling back to the bottom re-collapses the
+    messages revealed earlier, bounding the mounted-widget count."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        collapsed_before = len(list(chat_view.query(CollapsedHistoryLine)))
+        assert collapsed_before >= 1
+
+        # Scroll up: expansion reveals full messages.
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+        chat_view.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        expanded_now = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
+        assert expanded_now > KEEP_WINDOW, "scroll-up did not expand anything"
+
+        # Scroll back to the bottom: re-collapse should reclaim the expansions.
+        chat_view.scroll_to(y=chat_view.max_scroll_y, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+
+        collapsed_after = len(list(chat_view.query(CollapsedHistoryLine)))
+        full_now = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
+        assert collapsed_after >= collapsed_before, "history was not re-collapsed at the bottom"
+        assert full_now <= KEEP_WINDOW, f"{full_now} full messages left mounted at the bottom"
+
+
+@pytest.mark.asyncio
+async def test_recollapse_does_not_fire_mid_history() -> None:
+    """Scrolling down while still away from the bottom must not collapse
+    messages the user is reading (that would shrink content underfoot)."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+        chat_view.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        # Scroll down only partway — nowhere near the bottom.
+        chat_view.scroll_to(y=2, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        full_mid_history = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
+        assert full_mid_history > KEEP_WINDOW, "mid-history scroll-down wrongly re-collapsed"

@@ -96,6 +96,8 @@ class ChatView(VerticalScroll):
         # Guard against queueing multiple deferred expand passes while one is
         # already pending (rapid scroll events would otherwise stack callbacks).
         self._expand_pending = False
+        # Same de-dup latch for the scroll-down re-collapse pass.
+        self._recollapse_pending = False
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -322,11 +324,16 @@ class ChatView(VerticalScroll):
         without super() freezes the scrollbar in place.
         """
         super().watch_scroll_y(previous_y, current_y)
+        if current_y > previous_y:
+            # Scrolling down: once back at the bottom, re-collapse any history
+            # the user expanded earlier so widget count stays bounded.
+            self._schedule_recollapse_at_bottom()
+            return
+        if current_y == previous_y:
+            return
         if self._is_following or self._active_bubble is not None:
             # Pinned to the bottom or mid-stream: never expand underfoot.
             return
-        if current_y >= previous_y:
-            return  # scrolling down, nothing to reveal
         if self._expand_pending:
             return  # a deferred expansion is already queued
         self._expand_pending = True
@@ -337,6 +344,41 @@ class ChatView(VerticalScroll):
         if self._is_following or self._active_bubble is not None:
             return
         self._expand_collapsed_in_view()
+
+    def _schedule_recollapse_at_bottom(self) -> None:
+        """Queue a re-collapse pass once the viewport is back at the bottom.
+
+        Only fires when something beyond the keep window was actually expanded
+        (otherwise every downward scroll event would rebuild the tree for
+        nothing) and when not mid-stream. Re-collapsing mid-history would
+        shrink content above the viewport and clamp the scroll position into
+        a jump; at the bottom the follow logic keeps the view pinned, so the
+        shrink is invisible.
+        """
+        if self._active_bubble is not None or self._recollapse_pending:
+            return
+        if not self._at_bottom():
+            return
+        messages = list(self._message_widgets)
+        if len(messages) <= KEEP_WINDOW:
+            return
+        # Nothing to reclaim unless an expanded source sits beyond the window.
+        if all(isinstance(widget, CollapsedHistoryLine) for widget in messages[:-KEEP_WINDOW]):
+            return
+        self._recollapse_pending = True
+        self.call_after_refresh(self._run_deferred_recollapse)
+
+    def _run_deferred_recollapse(self) -> None:
+        self._recollapse_pending = False
+        if self._active_bubble is not None or not self._at_bottom():
+            return  # streaming resumed or user scrolled away while queued
+        self._collapse_old_messages()
+        # Collapsing shrinks the content above the viewport, so the scroll
+        # position gets clamped downward — which fires watch_scroll_y with a
+        # decreasing y and would immediately re-expand what we just collapsed.
+        # Re-arm follow-at-bottom: the user genuinely is at the bottom, and
+        # _is_following suppresses that clamp-induced expansion pass.
+        self._rearm_follow_at_bottom()
 
     def _expand_collapsed_in_view(self) -> None:
         """Re-mount the source widget for collapsed lines the viewport has reached.
