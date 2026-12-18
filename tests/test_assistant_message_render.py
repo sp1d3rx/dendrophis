@@ -6,10 +6,10 @@ from __future__ import annotations
 import pytest
 from textual.app import App
 from textual.widgets import Static
+from textual.widgets.markdown import MarkdownFence
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.message_widgets import CopyCodeButton, CustomMarkdown
-from textual.widgets.markdown import MarkdownFence
 
 
 class _BubbleApp(App):
