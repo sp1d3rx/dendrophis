@@ -30,8 +30,9 @@ from dendrophis.events import (
 )
 from dendrophis.tools.builtins.filesystem.glob import GlobTool
 from dendrophis.tools.builtins.filesystem.read import ReadTool
-from dendrophis.ui.ansi.app import SLASH_COMMAND_SPECS, AnsiApp, _StreamTagFilter
+from dendrophis.ui.ansi.app import SLASH_COMMAND_SPECS, AnsiApp
 from dendrophis.ui.ansi.input_reader import AnsiInputReader, resolve_at_file_references
+from dendrophis.ui.ansi.stream_filter import _StreamTagFilter
 from dendrophis.ui.ansi.styles import (
     BOLD,
     CYAN,
