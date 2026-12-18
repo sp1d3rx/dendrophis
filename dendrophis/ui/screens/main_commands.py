@@ -318,9 +318,9 @@ class MainScreenCommands:
                 and self._session._skill_manager
             )
             if skill_manager_available:
-                canonical_name = self._session._skill_manager._resolve_name(command_name)
-                if canonical_name in self._session._skill_manager._all_skills:
-                    skill_instance = self._session._skill_manager._all_skills[canonical_name]
+                skill_instance = self._session._skill_manager.get_skill(command_name)
+                if skill_instance is not None:
+                    canonical_name = skill_instance.name
                     argument_parts = command_parts[1].split() if len(command_parts) > 1 else []
                     self._session._skill_manager.activate(command_name, args=argument_parts)
                     skill_instructions = self._session._skill_manager.get_instructions()

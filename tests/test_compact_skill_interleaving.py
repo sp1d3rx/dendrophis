@@ -60,6 +60,12 @@ class FakeSkillManager:
     def _resolve_name(self, name: str) -> str:
         return name
 
+    def get_skill(self, name: str):
+        return self._all_skills.get(name)
+
+    def list_skills(self):
+        return sorted(self._all_skills.keys())
+
     def activate(self, name: str, args=None) -> bool:
         if name in self._all_skills:
             self.active_skills[name] = self._all_skills[name]
