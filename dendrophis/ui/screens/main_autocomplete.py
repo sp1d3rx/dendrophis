@@ -60,7 +60,10 @@ class MainScreenAutocomplete:
         commands.append(("/set", "Override the last assistant response"))
 
         if hasattr(self._session, "_skill_manager") and self._session._skill_manager:
-            for skill_name, skill_instance in self._session._skill_manager.list_skills().items():
+            for skill_name in self._session._skill_manager.list_skills():
+                skill_instance = self._session._skill_manager.get_skill(skill_name)
+                if skill_instance is None:
+                    continue
                 description_lines = skill_instance.description.splitlines()
                 first_line = description_lines[0] if description_lines else ""
                 short_description = " ".join(first_line.split())[:60]
