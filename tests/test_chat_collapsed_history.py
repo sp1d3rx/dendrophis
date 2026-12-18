@@ -329,3 +329,38 @@ async def test_recollapse_pins_to_bottom_in_single_pass() -> None:
             f"view parked at {chat_view.scroll_offset.y} after re-collapse "
             f"(max_scroll_y={chat_view.max_scroll_y}): two-stage jump"
         )
+
+
+@pytest.mark.asyncio
+async def test_hydration_anchors_viewport() -> None:
+    """Hydration must not shift the content the user is reading.
+
+    Expanding swaps 1-row summaries for multi-row messages; without scroll
+    anchoring the viewport lands above the intended content and the user has
+    to scroll back down. After the expand pass settles, scroll_y must have
+    moved down by (at least) the content growth so the same lines stay put.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+
+        height_before = chat_view.virtual_size.height
+        target_y = 6
+        chat_view.scroll_to(y=target_y, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+
+        growth = chat_view.virtual_size.height - height_before
+        assert growth > 0, "test setup: expected hydration to grow content"
+        # Anchored viewport keeps the same content on screen: scroll moved
+        # down by ~the growth (clamp aside), never stayed at the target.
+        assert chat_view.scroll_offset.y > target_y, (
+            "hydration left the viewport at the pre-expand position: content shifted out from under the reader"
+        )

@@ -98,6 +98,10 @@ class ChatView(VerticalScroll):
         self._expand_pending = False
         # Same de-dup latch for the scroll-down re-collapse pass.
         self._recollapse_pending = False
+        # Pre-hydration viewport snapshot for scroll anchoring across the
+        # expand pass (0 height = no anchor pending).
+        self._anchor_height_before = 0
+        self._anchor_scroll_before = 0.0
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -343,7 +347,33 @@ class ChatView(VerticalScroll):
         self._expand_pending = False
         if self._is_following or self._active_bubble is not None:
             return
+        # Anchor the viewport across the mutation: expanding swaps 1-row
+        # summaries for multi-row messages, growing virtual_size. Without
+        # compensation the content the user was reading shifts out from under
+        # them — they end up above their target and must scroll back down.
+        # virtual_size is layout-cached, so the growth is NOT visible inside
+        # this callback: capture the pre-expansion height and scroll position,
+        # mutate, then anchor on the next refresh once layout has settled.
+        self._anchor_height_before = self.virtual_size.height
+        self._anchor_scroll_before = self.scroll_offset.y
         self._expand_collapsed_in_view()
+        self.call_after_refresh(self._anchor_after_expand)
+
+    def _anchor_after_expand(self) -> None:
+        """Restore the pre-hydration viewport position after layout settles.
+
+        Runs one refresh after the expand pass so virtual_size reflects the
+        mounted messages. The whole content delta (lines above AND below the
+        viewport top grew) is added to the scroll offset, keeping the same
+        content under the viewport top.
+        """
+        height_before = self._anchor_height_before
+        scroll_before = self._anchor_scroll_before
+        self._anchor_height_before = 0
+        growth = self.virtual_size.height - height_before
+        if growth <= 0:
+            return
+        self.scroll_to(y=scroll_before + growth, animate=False)
 
     def _schedule_recollapse_at_bottom(self) -> None:
         """Queue a re-collapse pass once the viewport is back at the bottom.
