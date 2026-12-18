@@ -99,8 +99,9 @@ class ChatView(VerticalScroll):
         # Same de-dup latch for the scroll-down re-collapse pass.
         self._recollapse_pending = False
         # Pre-hydration viewport snapshot for scroll anchoring across the
-        # expand pass (0 height = no anchor pending).
-        self._anchor_height_before = 0
+        # expand pass: sources that grew above the reader are measured after
+        # layout settles and their delta added to the scroll offset.
+        self._anchor_widgets_above: list[Widget] = []
         self._anchor_scroll_before = 0.0
 
     def _throttled_scroll_end(self) -> None:
@@ -348,32 +349,37 @@ class ChatView(VerticalScroll):
         if self._is_following or self._active_bubble is not None:
             return
         # Anchor the viewport across the mutation: expanding swaps 1-row
-        # summaries for multi-row messages, growing virtual_size. Without
-        # compensation the content the user was reading shifts out from under
-        # them — they end up above their target and must scroll back down.
-        # virtual_size is layout-cached, so the growth is NOT visible inside
-        # this callback: capture the pre-expansion height and scroll position,
-        # mutate, then anchor on the next refresh once layout has settled.
-        self._anchor_height_before = self.virtual_size.height
+        # summaries for multi-row messages. Only growth ABOVE the viewport top
+        # shifts the content the user is reading; growth below the fold should
+        # leave their position untouched (they stay near the bottom of what
+        # has hydrated, with the newly revealed content waiting below). The
+        # expand pass records which lines grew above the reader; we measure
+        # their real height delta once layout settles and compensate by it.
         self._anchor_scroll_before = self.scroll_offset.y
-        self._expand_collapsed_in_view()
+        expanded_above = self._expand_collapsed_in_view()
+        if not expanded_above:
+            return
+        # virtual_size is layout-cached, so the growth is NOT visible inside
+        # this callback: anchor on the next refresh once layout has settled.
+        self._anchor_widgets_above = expanded_above
         self.call_after_refresh(self._anchor_after_expand)
 
     def _anchor_after_expand(self) -> None:
         """Restore the pre-hydration viewport position after layout settles.
 
-        Runs one refresh after the expand pass so virtual_size reflects the
-        mounted messages. The whole content delta (lines above AND below the
-        viewport top grew) is added to the scroll offset, keeping the same
-        content under the viewport top.
+        Runs one refresh after the expand pass. Adds only the growth that
+        occurred above the viewport top (content above the reader moved down;
+        the scroll offset must follow it). Growth below the viewport is left
+        uncompensated so the reader stays near the bottom of the hydrated
+        region instead of being shoved down into it.
         """
-        height_before = self._anchor_height_before
+        widgets_above = self._anchor_widgets_above
         scroll_before = self._anchor_scroll_before
-        self._anchor_height_before = 0
-        growth = self.virtual_size.height - height_before
-        if growth <= 0:
+        self._anchor_widgets_above = []
+        growth_above = sum(widget.size.height - 1 for widget in widgets_above if widget.is_mounted)
+        if growth_above <= 0:
             return
-        self.scroll_to(y=scroll_before + growth, animate=False)
+        self.scroll_to(y=scroll_before + growth_above, animate=False)
 
     def _schedule_recollapse_at_bottom(self) -> None:
         """Queue a re-collapse pass once the viewport is back at the bottom.
@@ -414,7 +420,7 @@ class ChatView(VerticalScroll):
         self._rearm_follow_at_bottom()
         self.scroll_end(animate=False)
 
-    def _expand_collapsed_in_view(self) -> None:
+    def _expand_collapsed_in_view(self) -> list[Widget]:
         """Re-mount the source widget for collapsed lines the viewport has reached.
 
         Walks the tracking deque (the authoritative message list) and computes
@@ -425,9 +431,18 @@ class ChatView(VerticalScroll):
         line is expanded once the viewport's top edge has scrolled past its
         position. Each line is expanded at most once (``is_expanded`` latch),
         so repeated scroll events are cheap no-ops after the first reveal.
+
+        Returns the source widgets that grew strictly ABOVE the viewport top —
+        the only growth that shifts what the reader is looking at and so must
+        be compensated in the scroll offset. Growth at or below the top (the
+        line being hydrated, and everything further down) is left alone: the
+        reader stays near the bottom of the hydrated region. Real heights are
+        not measurable until layout settles, so the caller measures them on
+        the next refresh.
         """
         visible_top = self.scroll_offset.y
         content_y = 0
+        expanded_above: list[Widget] = []
         for entry in list(self._message_widgets):
             if not isinstance(entry, CollapsedHistoryLine):
                 content_y += self._content_row_height(entry)
@@ -438,7 +453,14 @@ class ChatView(VerticalScroll):
             # way to the top still expands the oldest collapsed message.
             if not entry.is_expanded and entry.source is not None and content_y <= visible_top:
                 self._expand_line(entry)
+                # A line at content_y < visible_top sits above the reader; its
+                # growth pushes everything below it (including the viewport)
+                # down and must be compensated. A line at content_y >= visible_top
+                # is the one being hydrated: its growth lands below the reader.
+                if content_y < visible_top and entry.source is not None:
+                    expanded_above.append(entry.source)
             content_y += row_height
+        return expanded_above
 
     def _content_row_height(self, child: Widget) -> int:
         """Best-effort content-space height of a fully-mounted message widget.

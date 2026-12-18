@@ -333,12 +333,13 @@ async def test_recollapse_pins_to_bottom_in_single_pass() -> None:
 
 @pytest.mark.asyncio
 async def test_hydration_anchors_viewport() -> None:
-    """Hydration must not shift the content the user is reading.
+    """Hydration compensates only for growth ABOVE the reader.
 
-    Expanding swaps 1-row summaries for multi-row messages; without scroll
-    anchoring the viewport lands above the intended content and the user has
-    to scroll back down. After the expand pass settles, scroll_y must have
-    moved down by (at least) the content growth so the same lines stay put.
+    Expanding swaps 1-row summaries for multi-row messages. Growth above the
+    viewport top pushes the content being read downward, so the scroll offset
+    must follow it; growth at or below the top (the line being hydrated) must
+    NOT move the viewport — otherwise the reader gets shoved down into the
+    middle of the hydrated block instead of staying near its bottom edge.
     """
     chat_view = ChatView(max_scrollback=50)
     app = _ChatApp(chat_view)
@@ -359,8 +360,14 @@ async def test_hydration_anchors_viewport() -> None:
 
         growth = chat_view.virtual_size.height - height_before
         assert growth > 0, "test setup: expected hydration to grow content"
-        # Anchored viewport keeps the same content on screen: scroll moved
-        # down by ~the growth (clamp aside), never stayed at the target.
-        assert chat_view.scroll_offset.y > target_y, (
-            "hydration left the viewport at the pre-expand position: content shifted out from under the reader"
+        # Only above-viewport growth is compensated, so the viewport moves at
+        # most partway down by the total growth — never the whole delta, which
+        # would dump the reader into the middle of the hydrated region.
+        assert chat_view.scroll_offset.y < target_y + growth, (
+            "hydration compensated the full growth: reader shoved into the hydrated block"
+        )
+        # And it must not stay frozen at the pre-expand position either when
+        # lines above grew (that shifts read content out from under them).
+        assert chat_view.scroll_offset.y >= target_y, (
+            "hydration left the viewport below its target: above-viewport growth uncompensated"
         )
