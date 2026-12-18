@@ -73,7 +73,7 @@ def test_collapsed_line_renders_summary_text() -> None:
 
 
 def test_assistant_summary_uses_clean_parts() -> None:
-    """Assistant collapse must read the real accumulated text, not a phantom attribute."""
+    """Streaming (non-finalized) bubble: fall back to the transient _clean_parts buffer."""
     from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
     from dendrophis.ui.widgets.chat.collapsed_history import _summarize
 
@@ -83,3 +83,34 @@ def test_assistant_summary_uses_clean_parts() -> None:
 
     summary = _summarize(bubble)
     assert "I fixed the scroll latch" in summary, f"summary dropped real text: {summary}"
+
+
+def test_tool_summary_includes_argument_snippet() -> None:
+    """Collapsed tool rows should show args, not a bare tool name."""
+    from dendrophis.ui.widgets.chat.collapsed_history import _summarize
+    from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+
+    tool_widget = ToolResultMessage(tool_name="read", arguments='{"file_path": "README.md"}', content="ok")
+
+    summary = _summarize(tool_widget)
+    assert summary.startswith("🔧 read")
+    assert "README.md" in summary, f"tool summary dropped its argument snippet: {summary}"
+
+
+def test_assistant_summary_uses_clean_text_for_finalized_bubble() -> None:
+    """Regression: finalized bubbles keep text in _clean_text, not _clean_parts.
+
+    _clean_parts is cleared on every markdown flush, so a loaded/finalized
+    message would collapse to '(message)' if the summary read only _clean_parts.
+    """
+    from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
+    from dendrophis.ui.widgets.chat.collapsed_history import _summarize
+
+    bubble = AssistantMessage(model_id="anthropic/claude-test")
+    # Simulate the post-finalize state: durable text in _clean_text, parts cleared.
+    bubble._clean_text = "I fixed the scroll latch by resetting the follow flag."
+    bubble._clean_parts.clear()
+
+    summary = _summarize(bubble)
+    assert "I fixed the scroll latch" in summary, f"finalized bubble lost its text: {summary}"
+    assert "(message)" not in summary

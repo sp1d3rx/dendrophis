@@ -46,9 +46,10 @@ def _summarize_user_message(widget: UserMessage) -> str:
 
 
 def _summarize_assistant_message(widget: AssistantMessage) -> str:
-    # Accumulated raw text lives in _clean_parts (joined on render); fall back to
-    # a generic label when the bubble is empty (still streaming, nothing yet).
-    body_text = "".join(getattr(widget, "_clean_parts", []) or [])
+    # Finalized bubbles store durable text in _clean_text; _clean_parts is only a
+    # transient render buffer (cleared on each markdown flush), so prefer the
+    # finalized field and fall back to parts for a still-streaming bubble.
+    body_text = getattr(widget, "_clean_text", "") or "".join(getattr(widget, "_clean_parts", []) or [])
     if body_text.strip():
         return f"🤖 Assistant: {_clip(body_text)}"
     model_label = widget._model_id.split("/")[-1] if widget._model_id else "assistant"
@@ -60,7 +61,16 @@ def _summarize_system_message(widget: SystemMessage | ErrorMessage) -> str:
 
 
 def _summarize_tool_result(widget: ToolResultMessage) -> str:
+    # Mirror the full widget's label: tool name plus a compact argument snippet,
+    # so collapsed history reads "🔧 read README.md" rather than a bare "🔧 read".
+    from dendrophis.ui.widgets.chat.formatting import _format_tool_args
+
     tool_name = getattr(widget, "_tool_name", "") or "tool"
+    arguments = getattr(widget, "_arguments", "") or ""
+    result_content = getattr(widget, "_content", "") or ""
+    arg_snippet = _format_tool_args(tool_name, arguments, result_content).strip()
+    if arg_snippet:
+        return f"🔧 {tool_name}{arg_snippet}"
     return f"🔧 {tool_name}"
 
 
