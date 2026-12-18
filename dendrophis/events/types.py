@@ -319,6 +319,9 @@ class ToolExecutionStartedEvent(ToolExecutionEvent):
     description: str = ""
     arguments: str = ""
     tool_call_index: int = -1
+    # Provider-assigned call id; pairs start/result unambiguously when parallel
+    # calls share name and arguments. Empty for legacy emitters.
+    tool_call_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -130,6 +130,7 @@ async def test_execute_allowed_tool() -> None:
     # Check that ToolExecutionStartedEvent and ToolExecutionFinishedEvent were emitted
     assert len(events_list) == 2
     assert isinstance(events_list[0], ToolExecutionStartedEvent)
+    assert events_list[0].tool_call_id == "call_001"
     assert isinstance(events_list[1], ToolExecutionFinishedEvent)
 
 

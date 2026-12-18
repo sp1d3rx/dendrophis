@@ -145,7 +145,8 @@ class AnsiApp(AnsiCommands):
         self._deferred_midline_reasoning: list[str] = []
 
         # Active in-flight tools for transient 1-line status
-        self._in_flight_tools: list[tuple[str, str]] = []
+        # (tool_name, arg_summary, tool_call_id) — id may be empty for legacy emitters.
+        self._in_flight_tools: list[tuple[str, str, str]] = []
         self._should_exit = False
         self._sigint_pending = False
         self._pending_read_task: asyncio.Task[str] | None = None
@@ -363,8 +364,11 @@ class AnsiApp(AnsiCommands):
             self._writeln(f"{DIM}💡 {hint_text}{RESET}")
 
     async def _safe_fetch_models(self) -> None:
-        with contextlib.suppress(Exception):
+        try:
             await self._session.fetch_models()
+        except Exception as fetch_error:
+            # Offline fallback list is still usable; model refresh is non-fatal.
+            self._on_debug_log(f"model fetch failed: {fetch_error}")
 
     async def _prompt_api_key(self) -> None:
         async with self._approval_lock:
@@ -467,11 +471,11 @@ class AnsiApp(AnsiCommands):
         if not self._in_flight_tools or not self._is_tty():
             return
         if len(self._in_flight_tools) == 1:
-            tool_name, summary_str = self._in_flight_tools[0]
+            tool_name, summary_str, _ = self._in_flight_tools[0]
             summary_part = f" {CYAN}{summary_str}{RESET}" if summary_str else ""
             self._write_transient(f"  {DIM}⚙ {tool_name}{RESET}{summary_part}")
             return
-        unique_names = list(dict.fromkeys(name for name, _ in self._in_flight_tools))
+        unique_names = list(dict.fromkeys(name for name, _, _ in self._in_flight_tools))
         names_preview = ", ".join(unique_names[:3])
         self._write_transient(f"  {DIM}⚙ Running {len(self._in_flight_tools)} tools ({names_preview})…{RESET}")
 
@@ -625,7 +629,7 @@ class AnsiApp(AnsiCommands):
         self._close_active_stream_block()
         self._had_activity_before_text = True
         arg_summary = format_ansi_tool_summary(event.tool_name, event.arguments)
-        self._in_flight_tools.append((event.tool_name, arg_summary))
+        self._in_flight_tools.append((event.tool_name, arg_summary, event.tool_call_id))
         if self._is_tty():
             self._render_in_flight_tools_transient()
         else:
@@ -640,15 +644,17 @@ class AnsiApp(AnsiCommands):
         self._clear_transient()
 
         arg_summary = format_ansi_tool_summary(event.name, event.arguments)
-        for item_index, (running_name, running_summary) in enumerate(self._in_flight_tools):
-            if running_name == event.name and running_summary == arg_summary:
-                self._in_flight_tools.pop(item_index)
-                break
-        else:
-            for item_index, (running_name, _) in enumerate(self._in_flight_tools):
-                if running_name == event.name:
+        if event.tool_call_id:
+            # Unambiguous pairing: parallel identical calls share name+arguments,
+            # so string matching alone would pop the wrong entry.
+            for item_index, (_, _, running_call_id) in enumerate(self._in_flight_tools):
+                if running_call_id == event.tool_call_id:
                     self._in_flight_tools.pop(item_index)
                     break
+            else:
+                self._pop_newest_in_flight_tool(event.name, arg_summary)
+        else:
+            self._pop_newest_in_flight_tool(event.name, arg_summary)
 
         is_failure = event.consecutive_failures > 0
         bash_exit: int | None = None
@@ -678,6 +684,18 @@ class AnsiApp(AnsiCommands):
 
         if self._in_flight_tools:
             self._render_in_flight_tools_transient()
+
+    def _pop_newest_in_flight_tool(self, tool_name: str, arg_summary: str) -> None:
+        """Fallback pairing for legacy events without tool_call_id: newest exact match, then name."""
+        for item_index in range(len(self._in_flight_tools) - 1, -1, -1):
+            running_name, running_summary, _ = self._in_flight_tools[item_index]
+            if running_name == tool_name and running_summary == arg_summary:
+                self._in_flight_tools.pop(item_index)
+                return
+        for item_index in range(len(self._in_flight_tools) - 1, -1, -1):
+            if self._in_flight_tools[item_index][0] == tool_name:
+                self._in_flight_tools.pop(item_index)
+                return
 
     @listen
     def _on_subagent_started(self, event: SubagentTaskStartedEvent) -> None:

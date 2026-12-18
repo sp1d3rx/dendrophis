@@ -284,6 +284,7 @@ class DebugChatSession:
                     tool_name=tool_call.name,
                     arguments=tool_call.arguments,
                     tool_call_index=tool_call.index,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
                 )
             )
             succeeded = False

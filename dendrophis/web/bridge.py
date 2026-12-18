@@ -607,7 +607,9 @@ class EventBridge:
         else:
             self._tool_executions.append(
                 {
-                    "id": f"exec-{len(self._tool_executions) + 1}",
+                    # Use the provider call id when present so finish/result events
+                    # (which carry tool_call_id) pair exactly; fall back to a counter.
+                    "id": getattr(event, "tool_call_id", "") or f"exec-{len(self._tool_executions) + 1}",
                     "name": tool_name,
                     "kind": "tool",
                     "status": "running",

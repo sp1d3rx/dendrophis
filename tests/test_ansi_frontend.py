@@ -551,3 +551,63 @@ def test_ansi_proposal_handlers_share_one_approval_flow() -> None:
         assert "_request_approval" in handler_source, f"{handler_name} does not use the shared approval helper"
         assert "_approval_lock" not in handler_source, f"{handler_name} still takes the lock directly"
         assert "read_line" not in handler_source, f"{handler_name} still reads the answer directly"
+
+
+def test_ansi_identical_parallel_tool_calls_pair_on_call_id(tmp_path: Path) -> None:
+    """Two identical concurrent calls must not pop each other's in-flight entries.
+
+    Name+argument string matching is ambiguous under parallel identical calls;
+    tool_call_id pairing disambiguates them deterministically.
+    """
+    loader = _make_config_loader(tmp_path)
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    try:
+        ansi_app._on_tool_execution_started(
+            ToolExecutionStartedEvent(
+                tool_name="read",
+                arguments='{"file_path": "README.md"}',
+                tool_call_id="call_a",
+            )
+        )
+        ansi_app._on_tool_execution_started(
+            ToolExecutionStartedEvent(
+                tool_name="read",
+                arguments='{"file_path": "README.md"}',
+                tool_call_id="call_b",
+            )
+        )
+        ansi_app._on_tool_result(
+            ToolResultEvent(
+                tool_call_id="call_b",
+                name="read",
+                content="second result",
+                arguments='{"file_path": "README.md"}',
+            )
+        )
+        # Only call_a remains in flight after call_b's result lands.
+        # (arg summaries are the formatted form, e.g. "README.md", not raw JSON)
+        assert len(ansi_app._in_flight_tools) == 1
+        assert ansi_app._in_flight_tools[0][2] == "call_a"
+    finally:
+        pass  # no shutdown needed; handlers are synchronous here
+
+
+def test_ansi_tool_result_without_call_id_falls_back_to_string_match(tmp_path: Path) -> None:
+    """Legacy emitters without tool_call_id still pop the newest matching entry."""
+    loader = _make_config_loader(tmp_path)
+    output_buffer = io.StringIO()
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=output_buffer,
+        history_path=tmp_path / "ansi_history",
+    )
+    ansi_app._on_tool_execution_started(ToolExecutionStartedEvent(tool_name="bash", arguments='{"command": "ls"}'))
+    ansi_app._on_tool_result(ToolResultEvent(tool_call_id="", name="bash", content="ok", arguments='{"command": "ls"}'))
+    assert ansi_app._in_flight_tools == []

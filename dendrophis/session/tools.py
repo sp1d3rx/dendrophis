@@ -518,6 +518,7 @@ class SessionToolExecutor:
                 description=description,
                 arguments=tool_call.arguments,
                 tool_call_index=tool_call.index,
+                tool_call_id=getattr(tool_call, "id", "") or "",
             )
         )
 
