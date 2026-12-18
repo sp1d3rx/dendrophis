@@ -1,6 +1,18 @@
+---
+name: textual
+aliases: [tui, tcss, textual-css]
+description: >
+  Building high-fidelity, responsive Textual TUIs: proven widget patterns (scroll
+  containers, collapsibles, custom widgets), clickable/draggable slider controls,
+  plus TCSS styling rules — terminal grid physics differ from web CSS (integer
+  cells, no floats, no auto margins).
+---
+
 # Textual TUI Development Skill
 
-This skill provides best practices and proven code patterns for creating high-fidelity, responsive Terminal User Interfaces (TUIs) using the Textual framework.
+Best practices and proven patterns for building high-fidelity, responsive
+Terminal User Interfaces (TUIs) with the Textual framework, including its
+stylesheet language (TCSS).
 
 ## 1. Core Principles
 - **Prefer `VerticalScroll` for Scrolling**: A raw `Static` with `overflow-y: scroll` often fails to trigger scrollbars correctly when nested inside `height: auto` parents. Always use `VerticalScroll` for content areas that might grow.
@@ -62,7 +74,7 @@ def finalize(self) -> None:
             if isinstance(child, MarkdownFence) and child.code:
                 # Mount flush above the code block
                 await self._markdown.mount(CopyCodeButton(child.code), before=child)
-    
+
     self.run_worker(_inject())
 ```
 
@@ -112,16 +124,23 @@ Always configure the layout, dimensions, and visual properties of these widgets 
 2. Widget classes (e.g. CSS class matching `classes="..."`).
 3. Direct style mutations on mount (e.g. `self.styles.height = 10` inside `on_mount`).
 
-### Textual CSS Layout and Alignment Rules
-- **No `auto` Margins**: Textual CSS margins only accept integer values representing grid cells (e.g. `margin: 1;` or `margin: 1 2;`). Placing `margin: 0 auto;` in `DEFAULT_CSS` will crash stylesheet parsing on screen mount. To center a child widget horizontally, apply `align-horizontal: center;` to the **parent container**, and restrict the child's `max-width` or `width`.
-- **No `align-items` Flexbox Property**: Standard flexbox properties like `align-items: middle;` are not supported in Textual CSS. To align label/input elements side-by-side inside a Horizontal row, use the native Textual CSS `align` shorthand property (e.g. `align: left middle;` or `align: center middle;`).
-- **Simplify Layout Context Managers**: When nesting multiple Textual layout containers inside a screen's `compose()` method, avoid nesting multiple `with` statements if they can be written as a single `with` statement with multiple contexts. This satisfies Ruff `SIM117` style checks:
-  ```python
-  # Preferred:
-  with TabPane("Hooks", id="tab-hooks"), VerticalScroll(), Horizontal(classes="column-layout"):
-      yield ...
-  ```
+### Clickable / Drag-Slidable Custom Controls (Hard-Won Lessons)
+Building an interactive track widget (gradient bar with a draggable marker — see `HueTrack` in `dendrophis/ui/screens/settings/color_picker.py`) surfaced four traps:
 
+1. **Coordinate clicks with `event.get_content_offset(self)`, not raw event coords.** It returns the click offset relative to the widget's content area (border/padding excluded), or `None` when the click landed outside the content. Map it to a value by fraction of width: `fraction = clamp(offset.x, 0, width - 1) / (width - 1)`.
+2. **Default press behaviour starts a text selection.** A mouse-down on a control that is not selectable content begins a drag-selection; scrubbing then paints a selection rectangle instead of moving the marker. Cancel it in `on_mouse_down`: `self.app.screen.clear_selection()`.
+3. **Scrubbing requires explicit mouse capture.** `on_click` only fires on the initial click. For drag-to-scrub, in `on_mouse_down` call `self.capture_mouse()`, track a `self._scrubbing` flag, update on `on_mouse_move` **only while the flag is set** (hover must never change the value), and clear + `self.release_mouse()` in `on_mouse_up`.
+4. **Borders eat rows out of short widgets.** A widget with `border: tall` reserves one content row per side; `height: 2` with tall borders leaves *zero* content rows and renders an empty control. For a 1-row gradient track use `height: 3` (or thin borders).
+
+Also: `set_value()` for external sync must **not** re-post the change message (guard with a private setter vs. public setter split), or programmatic updates bounce back through the handler and fight user input.
+
+### Simplify Layout Context Managers
+When nesting multiple Textual layout containers inside a screen's `compose()` method, avoid nesting multiple `with` statements if they can be written as a single `with` statement with multiple contexts. This satisfies Ruff `SIM117` style checks:
+```python
+# Preferred:
+with TabPane("Hooks", id="tab-hooks"), VerticalScroll(), Horizontal(classes="column-layout"):
+    yield ...
+```
 
 ## 3. Custom Widget Creation
 
@@ -155,11 +174,11 @@ class StatusBadge(Widget):
 
 *Note: If you use both, `render()` defines the background/canvas and `compose()` layers children on top.*
 
-## 4. Architectural Improvement: "Render-Only" Panels
+## 4. "Render-Only" Panels
 
-Many of the sidebar panels in Dendrophis (e.g., `CostPanel`, `ModelPanel`) currently inherit from `Static` and use `self.update()` manually. A better, more "Textual" way to handle these is to use `render()`:
+Many simple displays can be a single `Widget` with `render()` instead of a
+`Static` container chain. The "Better Way" pattern:
 
-### The "Better Way" Pattern
 1.  **Inherit from `Widget`** (not `Static`).
 2.  **Use `render()`** to define the visual state.
 3.  **Use `self.refresh()`** in event handlers to trigger a re-render.
@@ -173,13 +192,40 @@ Many of the sidebar panels in Dendrophis (e.g., `CostPanel`, `ModelPanel`) curre
 class ImprovedPanel(Widget):
     def on_mount(self) -> None:
         self.border_title = "My Panel"
-        self._event_bus.subscribe(DataEvent, self.refresh) # Standard refresh triggers render()
 
     def render(self) -> RenderResult:
         data = self.get_data()
         return f"[bold green]{data.value}[/]"
 ```
 
-*This pattern significantly reduces the total widget count in the sidebar and simplifies data-to-display logic.*
+*This pattern significantly reduces the total widget count and simplifies data-to-display logic. For sidebar panels specifically, see the `panels` skill — dendrophis panels use the `TextPanel`/`EventPanel` bases, not raw `Widget`.*
 
+## 5. TCSS: Terminal vs. Web
 
+TCSS is **not** HTML CSS. The underlying physics are different.
+
+| Feature | Web CSS | TCSS |
+| :--- | :--- | :--- |
+| **Basic Unit** | Pixel (`px`) | Character Cell (one grid block) |
+| **Scaling** | Sub-pixel precision | Integer-based (discrete) |
+| **Flow** | Floats/Flex/Grid | Nested Containers/Grid |
+| **Precision** | High (0.5px exists) | Low (Must be whole cells) |
+
+### Units & Sizing
+- **Integer units (default)**: an integer is a number of character cells — `width: 20;` is 20 columns.
+- **Percentages**: relative to the parent container — `width: 100%;`.
+- **Fractional (`fr`)**: distribute remaining space in `Grid` layouts — `columns: 1fr 2fr;`.
+
+### Layout & Alignment Rules
+- **No floats**: `float` does not exist in TCSS. Layout comes from the widget hierarchy defined in `compose()` and managed via containers.
+- **No flexbox `align-items`**: use the native `align` shorthand instead — `align: left middle;`, `align: center center;`.
+- **No `auto` margins**: `margin: 0 auto;` crashes stylesheet parsing on mount; margins only accept integer cell counts (`margin: 1 2;` = 1 cell top/bottom, 2 left/right). To center a child: set `align-horizontal: center;` on the **parent** and give the child a `width`/`max-width`.
+
+### Selectors
+- **Widget type**: `Button { ... }` · **Class**: `.warning { ... }` · **ID**: `#main-view { ... }`
+- **Descendant**: `Vertical > Label { ... }` (direct children only).
+
+### Visual Styling Rules
+- **Colors**: theme variables (`$primary`, `$surface`, `$accent`, `$error`) over hardcoded hex.
+- **Borders**: `border: [style] [color];` (e.g., `border: solid $primary;`).
+- **Scrolling**: `scrollbar-gutter: stable;` prevents jitter when scrollbars appear/disappear.

@@ -43,6 +43,8 @@ class SkillManager:
                 self._all_skills[skill.name] = skill
                 for alias in skill.aliases:
                     self._aliases[alias] = skill.name
+            else:
+                logger.warning("Skill file %s has no frontmatter (needs name/description); skipping", md_file.name)
 
     def _parse_skill(self, content: str) -> Skill | None:
         """Extract name, description and aliases from Markdown frontmatter."""

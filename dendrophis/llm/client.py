@@ -247,7 +247,14 @@ class ModelInfo:
 
     @staticmethod
     def _per_token(pricing: dict[str, Any], *keys: str) -> float:
-        """Return the first positive numeric price among keys (USD per token)."""
+        """Return the first positive numeric price among keys (USD per token).
+
+        Invariant: all pricing values from /models endpoints are USD per token.
+        This is the API convention — note that OpenRouter's *website* displays
+        per-million prices while its API returns per-token. If a provider reports
+        different units, normalize at the source before values reach ModelInfo;
+        never guess units from value magnitude.
+        """
         for key in keys:
             raw = pricing.get(key)
             if raw is None:
