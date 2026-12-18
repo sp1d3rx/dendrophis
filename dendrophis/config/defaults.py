@@ -152,6 +152,10 @@ memory:
   model: "Qwen3-Embedding-0.6B-8bit"
   # Output vector dimension of the configured model (1024 for Qwen3-Embedding-0.6B)
   dimension: 1024
+  # "This reminds me of..." associations surface after a random number of turns
+  # drawn from this inclusive window (0 or an inverted pair falls back to 8..15)
+  association_min_interval: 8
+  association_max_interval: 15
 
 memory_db: "~/.config/dendrophis/memory.db"
 """

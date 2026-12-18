@@ -356,6 +356,18 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                     FieldSpec(("memory", "api_key"), "Embeddings API Key", WidgetKind.INPUT),
                     FieldSpec(("memory", "model"), "Embedding Model", WidgetKind.INPUT),
                     FieldSpec(("memory", "dimension"), "Embedding Dimension", WidgetKind.INPUT, parse=parse_int),
+                    FieldSpec(
+                        ("memory", "association_min_interval"),
+                        "Association Min Interval (turns)",
+                        WidgetKind.INPUT,
+                        parse=parse_int,
+                    ),
+                    FieldSpec(
+                        ("memory", "association_max_interval"),
+                        "Association Max Interval (turns)",
+                        WidgetKind.INPUT,
+                        parse=parse_int,
+                    ),
                 ],
             ),
             GroupSpec(

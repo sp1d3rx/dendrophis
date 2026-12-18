@@ -72,7 +72,11 @@ class SessionFactory:
         if memory_store is not None:
             from dendrophis.memory.association import MemoryAssociationGenerator
 
-            association_generator = MemoryAssociationGenerator(memory_store)
+            association_generator = MemoryAssociationGenerator(
+                memory_store,
+                association_min_interval=config.memory.association_min_interval,
+                association_max_interval=config.memory.association_max_interval,
+            )
 
         # 3. Skills
         skill_manager = SkillManager(Path(__file__).parent.parent.parent / "skills")

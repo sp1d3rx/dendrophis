@@ -16,6 +16,7 @@ from dendrophis.events import (
     ConfigChangeRequest,
     ContextUpdatedEvent,
     EventBus,
+    MemoryRecallRequestEvent,
     ModelSwitchRequest,
     PrimerInjectRequest,
     PrimerLoadRequest,
@@ -100,6 +101,11 @@ class SessionEventHandler:
     def _on_model_switch_request(self, event: ModelSwitchRequest) -> None:
         """Handle model switch request from UI."""
         self._session.switch_model(event.model_id)
+
+    @listen
+    def _on_memory_recall_request(self, event: MemoryRecallRequestEvent) -> None:
+        """Force a memory association right now (the /recall slash command)."""
+        self._session.recall_memory(event.trigger)
 
     @listen
     def _on_temperature_change_request(self, event: TemperatureChangeRequest) -> None:

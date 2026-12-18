@@ -147,7 +147,11 @@ class Session:
             if self._memory_store is not None:
                 from dendrophis.memory.association import MemoryAssociationGenerator
 
-                association_generator = MemoryAssociationGenerator(self._memory_store)
+                association_generator = MemoryAssociationGenerator(
+                    self._memory_store,
+                    association_min_interval=self.config.memory.association_min_interval,
+                    association_max_interval=self.config.memory.association_max_interval,
+                )
 
             self._chat = ChatOrchestrator(
                 context=self.context,
@@ -217,6 +221,11 @@ class Session:
             self._chat.cancel_flag.set()
         else:
             self._cancel_flag.set()
+
+    def recall_memory(self, trigger: str = "") -> None:
+        """Force a memory association right now instead of waiting for the turn interval."""
+        if self._chat:
+            self._chat._surface_association(trigger or "recall request")
 
     def get_understanding_stats(self) -> dict[str, Any]:
         """Return understanding phase detection statistics."""

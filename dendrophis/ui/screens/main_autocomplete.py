@@ -53,6 +53,7 @@ class MainScreenAutocomplete:
                 ("/origin", "Switch to the parent (origin) session of a fork"),
                 ("/export", "Export conversation to markdown file"),
                 ("/theme", "Pick a UI theme with live preview"),
+                ("/recall", "Surface a memory association right now (optionally /recall hint)"),
             ]
         )
 

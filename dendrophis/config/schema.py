@@ -200,6 +200,10 @@ class MemoryConfig(ConfigModel):
     # turn (trigger, memory id, score, confidence, injected flag) to a JSONL
     # file. Off by default - only useful when tuning association thresholds.
     surface_log_enabled: bool = False
+    # Association trigger window: memories surface after a random number of
+    # turns drawn from [association_min_interval, association_max_interval].
+    association_min_interval: int = 8
+    association_max_interval: int = 15
     # Path of the JSONL surface log ("" = default ~/.config/dendrophis/surface_log.jsonl)
     surface_log_path: str = ""
 

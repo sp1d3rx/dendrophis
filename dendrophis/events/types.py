@@ -801,6 +801,14 @@ class MemoryAssociationEvent(MemoryEvent):
     source: str  # "session", "project", "auto"
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryRecallRequestEvent(RequestEvent):
+    """Request an immediate memory association instead of waiting for the turn interval."""
+
+    trigger: str = ""  # text to associate against; empty means "use the last user message"
+    request_id: str | None = None
+
+
 # =============================================================================
 # Context Events
 # =============================================================================

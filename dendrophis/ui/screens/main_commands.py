@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -122,6 +123,7 @@ class MainScreenCommands:
                 ("  /origin      ", "Switch to the parent (origin) session of a fork"),
                 ("  /export      ", "Export conversation to markdown file"),
                 ("  /theme       ", "Pick a UI theme with live preview"),
+                ("  /recall      ", "Surface a memory association right now (/recall [hint])"),
             ]
         )
 
@@ -303,6 +305,7 @@ class MainScreenCommands:
             "origin": lambda _argument: self._go_to_origin(),
             "export": lambda _argument: self._export_session(),
             "theme": lambda _argument: self._open_theme_picker(),
+            "recall": self._recall_command,
         }
 
         if command_name in builtin_commands:
@@ -357,6 +360,20 @@ class MainScreenCommands:
 
         chat = self.query_one(ChatView)
         chat.add_system_message(feedback_message)
+
+    def _recall_command(self, argument_text: str) -> bool | None:
+        """/recall [hint] \u2014 surface a memory association immediately.
+
+        Runs the association generator off the UI thread; the resulting
+        MemoryAssociationEvent flows to the panel through the event bus.
+        Returns False (suppressing success feedback) when no generator exists.
+        """
+
+        def _worker() -> None:
+            self._session.recall_memory(argument_text)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
 
     def _fork_command(self, argument_text: str) -> bool | None:
         """/fork [name] — branch the session context into a new session.

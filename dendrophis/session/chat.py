@@ -160,6 +160,9 @@ class ChatOrchestrator:
     # Strong refs to in-flight post-turn verdict tasks (fire-and-forget; a done
     # callback discards each so the set never grows unbounded).
     _memory_verdict_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
+    # Memories surfaced via association so far this session: (memory_id, summary).
+    # Feeds post-turn memory verdicts.
+    surfaced_memories: list[tuple[str, str]] = field(default_factory=list)
 
     def _log(self, message: str) -> None:
         """Log a debug message to file."""
@@ -169,6 +172,36 @@ class ChatOrchestrator:
     def _emit(self, event: Any) -> None:
         """Publish an event to the event bus."""
         self.event_bus.publish(event)
+
+    def _surface_association(self, trigger: str) -> MemoryAssociationEvent | None:
+        """Force an association now and record it, bypassing the turn interval.
+
+        Used for /recall; mirrors the organic per-turn surfacing path (context
+        append, event emit, surface log) so verdicts and panels see it too.
+        Returns None when no generator exists or nothing could be surfaced.
+        """
+        if self.association_generator is None:
+            self._log("Memory recall requested but no association generator is configured")
+            return None
+        try:
+            association = self.association_generator._generate_association(trigger)
+        except Exception as association_error:
+            self._log(f"Memory recall failed: {association_error}")
+            return None
+        if association is None:
+            self._log("Memory recall found no memories to surface")
+            return None
+        self._record_surfaced_association(association)
+        return association
+
+    def _record_surfaced_association(self, association: MemoryAssociationEvent) -> None:
+        """Single recording path for surfaced memories: context, event, log, session list."""
+        summary = association.memory_summary or ""
+        memory_id = association.memory_id[:8]
+        self.context.append_system(f"[Memory surfaced (ID: {memory_id}): {summary}]")
+        self._emit(association)
+        self._record_surface(association)
+        self.surfaced_memories.append((association.memory_id, summary))
 
     def is_streaming(self) -> bool:
         """Check if currently streaming."""
@@ -347,7 +380,9 @@ class ChatOrchestrator:
             return
         if not self._surface_log_enabled():
             return
-        verdict_task = asyncio.create_task(self._evaluate_memory_verdicts(user_text, surfaced_memories))
+        # Snapshot: the caller's list keeps growing across turns, and this task
+        # must grade only the memories surfaced by *this* turn.
+        verdict_task = asyncio.create_task(self._evaluate_memory_verdicts(user_text, list(surfaced_memories)))
         self._memory_verdict_tasks.add(verdict_task)
         verdict_task.add_done_callback(self._memory_verdict_tasks.discard)
 
@@ -460,17 +495,11 @@ class ChatOrchestrator:
             self._emit(StreamingStartedEvent(user_message=text))
 
             # Generate memory association off the main loop so SQLite/embeddings do not stall UI
-            surfaced_memories: list[tuple[str, str]] = []
             if self.association_generator is not None:
                 try:
                     association = await asyncio.to_thread(self.association_generator.on_turn, text)
                     if association is not None:
-                        summary = association.memory_summary or ""
-                        memory_id = association.memory_id[:8]
-                        self.context.append_system(f"[Memory surfaced (ID: {memory_id}): {summary}]")
-                        self._emit(association)
-                        self._record_surface(association)
-                        surfaced_memories.append((association.memory_id, summary))
+                        self._record_surfaced_association(association)
                 except Exception as association_error:
                     self._log(f"Memory association failed: {association_error}")
 
@@ -489,7 +518,7 @@ class ChatOrchestrator:
 
             # Post-turn usefulness verdicts for surfaced memories: fire-and-forget so
             # turn finalisation and UI teardown are never blocked (gated by config).
-            self._schedule_memory_verdicts(text, surfaced_memories)
+            self._schedule_memory_verdicts(text, self.surfaced_memories)
 
             try:
                 if self.is_caching_enabled() and self.config.caching.tier2_file_blocks:

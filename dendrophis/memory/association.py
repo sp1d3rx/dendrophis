@@ -35,15 +35,40 @@ class MemoryAssociationGenerator:
     SEMANTIC_STRONG_THRESHOLD = 0.5
     SEMANTIC_WEAK_THRESHOLD = 0.35
 
-    def __init__(self, store: MemoryStore) -> None:
+    # Historic defaults; overridable via memory.association_min_interval/max_interval.
+    DEFAULT_MIN_INTERVAL = 8
+    DEFAULT_MAX_INTERVAL = 15
+
+    def __init__(
+        self,
+        store: MemoryStore,
+        association_min_interval: int = DEFAULT_MIN_INTERVAL,
+        association_max_interval: int = DEFAULT_MAX_INTERVAL,
+    ) -> None:
         self._store = store
         self._searcher = MemorySearcher(store)
+        self._association_min_interval, self._association_max_interval = self._normalize_interval(
+            association_min_interval, association_max_interval
+        )
         self._turns_since_last = 0
         self._next_trigger = self._random_trigger_interval()
 
+    def _normalize_interval(self, min_interval: int, max_interval: int) -> tuple[int, int]:
+        """Clamp configured bounds; fall back to defaults when inverted or non-positive."""
+        if min_interval <= 0 or max_interval < min_interval:
+            logger.warning(
+                "Invalid association interval bounds (min=%s, max=%s); using defaults %s..%s",
+                min_interval,
+                max_interval,
+                self.DEFAULT_MIN_INTERVAL,
+                self.DEFAULT_MAX_INTERVAL,
+            )
+            return self.DEFAULT_MIN_INTERVAL, self.DEFAULT_MAX_INTERVAL
+        return min_interval, max_interval
+
     def _random_trigger_interval(self) -> int:
         """Random interval between associations - feels organic."""
-        return random.randint(8, 15)
+        return random.randint(self._association_min_interval, self._association_max_interval)
 
     def on_turn(self, user_message: str) -> MemoryAssociationEvent | None:
         """Called each turn. May return an association, may not."""
