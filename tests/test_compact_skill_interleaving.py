@@ -27,7 +27,14 @@ from dendrophis.ui.widgets.panels.skills_panel import SkillsPanel
 
 class FakeConfig:
     def __init__(self) -> None:
-        self.ui = type("UI", (), {"scrollback_limit": 100, "sidebar": type("Sidebar", (), {"panels": []})()})()
+        self.ui = type(
+            "UI",
+            (),
+            {
+                "scrollback_limit": 100,
+                "sidebar": type("Sidebar", (), {"position": "right", "width": 28, "panels": []})(),
+            },
+        )()
         self.caching = type("Caching", (), {"pr_enabled": False, "enabled": False})()
 
 

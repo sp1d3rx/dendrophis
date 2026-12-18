@@ -82,6 +82,13 @@ class MainScreenEventHandler:
     def _setup_event_handlers(self) -> None:
         """Subscribe this screen to relevant events."""
         self._events = self._event_bus.bind(self)
+        # Baseline the sidebar layout against the config the screen was
+        # composed from. session.config is mutated *before* ConfigReloadedEvent
+        # fires, so a lazily-adopted baseline would swallow the first live
+        # change after startup (e.g. toggling position on the first save).
+        self._sidebar_layout_snapshot_value = MainScreenEventHandler._sidebar_layout_snapshot(
+            self._session.config.ui.sidebar
+        )
 
     def on_unmount(self) -> None:
         """Unsubscribe all event handlers to prevent memory leaks."""
@@ -504,13 +511,7 @@ class MainScreenEventHandler:
         edited; theme-only or stats-only changes should be no-ops here.
         """
         current_snapshot = MainScreenEventHandler._sidebar_layout_snapshot(self._session.config.ui.sidebar)
-        if not hasattr(self, "_sidebar_layout_snapshot_value"):
-            # First reload since startup: adopt the current config as the
-            # baseline. The sidebar on screen was composed from this same
-            # config object, so there is nothing to remount.
-            self._sidebar_layout_snapshot_value = current_snapshot
-            return
-        previous_snapshot = getattr(self, "_sidebar_layout_snapshot_value", None)
+        previous_snapshot = getattr(self, "_sidebar_layout_snapshot_value", current_snapshot)
         if previous_snapshot == current_snapshot:
             return
         self._sidebar_layout_snapshot_value = current_snapshot
