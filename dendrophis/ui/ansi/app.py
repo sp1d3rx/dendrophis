@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import getpass
 import json
 import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -78,6 +80,65 @@ from dendrophis.ui.ansi.styles import (
 from dendrophis.ui.common import lexer_for_path
 
 
+def tool_confirmation_preview(tool_name: str, arguments: str) -> tuple[str, str]:
+    """Pick the confirmation preview body and lexer for a tool call.
+
+    Surfaces the executable payload raw (bash command, python code) so the
+    human reviews what actually runs; everything else is pretty-printed JSON.
+    Malformed arguments fall back to the raw string under the json lexer.
+    """
+    try:
+        loaded = json.loads(arguments)
+    except json.JSONDecodeError:
+        return arguments, "json"
+    if isinstance(loaded, dict):
+        if tool_name == "bash" and loaded.get("command"):
+            return str(loaded["command"]), "bash"
+        if tool_name == "execute_code" and loaded.get("code"):
+            return str(loaded["code"]), "python"
+    return json.dumps(loaded, indent=2), "json"
+
+
+class _StreamMode(enum.Enum):
+    IDLE = "idle"
+    REASONING = "reasoning"
+    TEXT = "text"
+
+
+@dataclass
+class _StreamState:
+    """All mutable per-turn streaming render state, owned in one place.
+
+    Replaces loose flags on AnsiApp so mode transitions and their resets
+    cannot drift apart; output writing stays in the app.
+    """
+
+    mode: _StreamMode = _StreamMode.IDLE
+    had_activity_before_text: bool = False
+    thought_started_at: float = 0.0
+    thought_preview_chars: str = ""
+    last_thought_update_at: float = 0.0
+    pending_reasoning_newlines: int = 0
+    deferred_midline_reasoning: list[str] = field(default_factory=list)
+
+    def begin_turn(self) -> None:
+        self.mode = _StreamMode.IDLE
+        self.had_activity_before_text = False
+
+    def enter_reasoning(self) -> None:
+        self.mode = _StreamMode.REASONING
+        self.thought_started_at = time.monotonic()
+        self.thought_preview_chars = ""
+        self.last_thought_update_at = 0.0
+        self.pending_reasoning_newlines = 0
+
+    def enter_text(self) -> None:
+        self.mode = _StreamMode.TEXT
+
+    def mark_activity(self) -> None:
+        self.had_activity_before_text = True
+
+
 class AnsiApp(AnsiCommands):
     """Scrollback-native ANSI REPL frontend connected to ``Session`` over ``EventBus``."""
 
@@ -130,19 +191,11 @@ class AnsiApp(AnsiCommands):
         self._tag_filter = _StreamTagFilter()
         self._md_streamer = AnsiMarkdownStreamer(enabled=True)
 
-        # Stream formatting state
+        # Stream formatting state (per-turn render state lives in _stream_state)
         self._streaming = False
-        self._stream_mode: str = "idle"  # "idle" | "reasoning" | "text"
         self._at_line_start: bool = True
         self._transient_active: bool = False
-        self._had_activity_before_text: bool = False
-
-        # Reasoning burst state
-        self._thought_started_at: float = 0.0
-        self._thought_preview_chars: str = ""
-        self._last_thought_update_at: float = 0.0
-        self._pending_reasoning_newlines: int = 0
-        self._deferred_midline_reasoning: list[str] = []
+        self._stream_state = _StreamState()
 
         # Active in-flight tools for transient 1-line status
         # (tool_name, arg_summary, tool_call_id) — id may be empty for legacy emitters.
@@ -418,10 +471,8 @@ class AnsiApp(AnsiCommands):
         # Let startup info (config path + hint) finish before the first prompt:
         # writing to stdout mid-readline stomps the prompt line.
         if self._startup_info_task is not None:
-            startup_info_task = self._startup_info_task
-            self._startup_info_task = None
             with contextlib.suppress(BaseException):
-                await startup_info_task
+                await self._startup_info_task
 
         while not self._should_exit:
             read_task = asyncio.create_task(self._reader.read_prompt(self._build_prompt_label()))
@@ -480,31 +531,32 @@ class AnsiApp(AnsiCommands):
         self._write_transient(f"  {DIM}⚙ Running {len(self._in_flight_tools)} tools ({names_preview})…{RESET}")
 
     def _close_active_stream_block(self) -> None:
-        if self._stream_mode == "reasoning":
+        stream_state = self._stream_state
+        if stream_state.mode is _StreamMode.REASONING:
             if self._show_thoughts:
                 self._write(RESET)
                 self._ensure_newline()
             else:
-                elapsed = max(0.0, time.monotonic() - self._thought_started_at)
+                elapsed = max(0.0, time.monotonic() - stream_state.thought_started_at)
                 self._clear_transient()
-                if self._thought_preview_chars.strip():
+                if stream_state.thought_preview_chars.strip():
                     self._writeln(f"  {DIM}💭 Thought ({elapsed:.1f}s){RESET}")
-            self._pending_reasoning_newlines = 0
-            self._thought_preview_chars = ""
-            self._stream_mode = "idle"
-            self._had_activity_before_text = True
-        elif self._stream_mode == "text":
+            stream_state.pending_reasoning_newlines = 0
+            stream_state.thought_preview_chars = ""
+            stream_state.mode = _StreamMode.IDLE
+            stream_state.mark_activity()
+        elif stream_state.mode is _StreamMode.TEXT:
             flushed_md = self._md_streamer.flush()
             if flushed_md:
                 self._write(flushed_md)
             self._md_streamer.reset()
             self._write(RESET)
             self._ensure_newline()
-            self._stream_mode = "idle"
-            self._had_activity_before_text = True
-            if self._deferred_midline_reasoning:
-                deferred_chunks = list(self._deferred_midline_reasoning)
-                self._deferred_midline_reasoning.clear()
+            stream_state.mode = _StreamMode.IDLE
+            stream_state.mark_activity()
+            if stream_state.deferred_midline_reasoning:
+                deferred_chunks = list(stream_state.deferred_midline_reasoning)
+                stream_state.deferred_midline_reasoning.clear()
                 if self._show_thoughts:
                     for deferred_chunk in deferred_chunks:
                         self._emit_reasoning_chunk(deferred_chunk)
@@ -512,50 +564,50 @@ class AnsiApp(AnsiCommands):
     def _emit_reasoning_chunk(self, chunk: str) -> None:
         if not chunk:
             return
+        stream_state = self._stream_state
         # Protect active mid-line prose against out-of-order late reasoning_content flushes (e.g. oMLX)
-        if self._stream_mode == "text" and (self._md_streamer.has_pending_line or not self._at_line_start):
+        if stream_state.mode is _StreamMode.TEXT and (self._md_streamer.has_pending_line or not self._at_line_start):
             if self._show_thoughts:
-                self._deferred_midline_reasoning.append(chunk)
+                stream_state.deferred_midline_reasoning.append(chunk)
             return
-        if self._stream_mode != "reasoning":
+        if stream_state.mode is not _StreamMode.REASONING:
             stripped_leading = chunk.lstrip("\r\n ")
             if not stripped_leading:
                 return
             self._close_active_stream_block()
-            self._stream_mode = "reasoning"
-            self._thought_started_at = time.monotonic()
-            self._thought_preview_chars = ""
-            self._last_thought_update_at = 0.0
-            self._pending_reasoning_newlines = 0
+            stream_state.enter_reasoning()
             chunk = stripped_leading
             if self._show_thoughts:
                 self._ensure_newline()
                 self._write(f"{DIM}{ITALIC}💭 ")
 
         if not self._show_thoughts:
-            self._thought_preview_chars = (self._thought_preview_chars + " " + " ".join(chunk.split())).strip()
-            if len(self._thought_preview_chars) > 160:
-                self._thought_preview_chars = self._thought_preview_chars[-160:]
+            stream_state.thought_preview_chars = (
+                stream_state.thought_preview_chars + " " + " ".join(chunk.split())
+            ).strip()
+            if len(stream_state.thought_preview_chars) > 160:
+                stream_state.thought_preview_chars = stream_state.thought_preview_chars[-160:]
             now = time.monotonic()
-            if now - self._last_thought_update_at >= 0.06:
-                self._last_thought_update_at = now
-                elapsed = now - self._thought_started_at
-                tail_snippet = self._thought_preview_chars[-64:]
+            if now - stream_state.last_thought_update_at >= 0.06:
+                stream_state.last_thought_update_at = now
+                elapsed = now - stream_state.thought_started_at
+                tail_snippet = stream_state.thought_preview_chars[-64:]
                 self._write_transient(f"  {DIM}{ITALIC}💭 Thinking ({elapsed:.1f}s) — {tail_snippet}{RESET}")
             return
 
         # Full thoughts mode: buffer trailing newlines so closing </think> never leaves 5 blank lines
+        stream_state = self._stream_state
         output_pieces: list[str] = []
         for character in chunk:
             if character == "\r":
                 continue
             if character == "\n":
-                self._pending_reasoning_newlines += 1
+                stream_state.pending_reasoning_newlines += 1
             else:
-                if self._pending_reasoning_newlines > 0:
-                    newline_count = min(self._pending_reasoning_newlines, 2)
+                if stream_state.pending_reasoning_newlines > 0:
+                    newline_count = min(stream_state.pending_reasoning_newlines, 2)
                     output_pieces.append("\n" * newline_count)
-                    self._pending_reasoning_newlines = 0
+                    stream_state.pending_reasoning_newlines = 0
                 output_pieces.append(character)
 
         if output_pieces:
@@ -564,15 +616,16 @@ class AnsiApp(AnsiCommands):
     def _emit_text_chunk(self, chunk: str) -> None:
         if not chunk:
             return
-        if self._stream_mode == "reasoning":
+        stream_state = self._stream_state
+        if stream_state.mode is _StreamMode.REASONING:
             self._close_active_stream_block()
-        if self._stream_mode != "text":
+        if stream_state.mode is not _StreamMode.TEXT:
             stripped_start = chunk.lstrip("\r\n")
             if not stripped_start:
                 return
-            if self._had_activity_before_text:
+            if stream_state.had_activity_before_text:
                 self._writeln()
-            self._stream_mode = "text"
+            stream_state.enter_text()
             self._md_streamer.reset()
             chunk = stripped_start
 
@@ -583,8 +636,7 @@ class AnsiApp(AnsiCommands):
     @listen
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
         self._streaming = True
-        self._stream_mode = "idle"
-        self._had_activity_before_text = False
+        self._stream_state.begin_turn()
         self._in_flight_tools.clear()
         self._tag_filter.reset()
         self._md_streamer.reset()
@@ -627,7 +679,7 @@ class AnsiApp(AnsiCommands):
     @listen
     def _on_tool_execution_started(self, event: ToolExecutionStartedEvent) -> None:
         self._close_active_stream_block()
-        self._had_activity_before_text = True
+        self._stream_state.mark_activity()
         arg_summary = format_ansi_tool_summary(event.tool_name, event.arguments)
         self._in_flight_tools.append((event.tool_name, arg_summary, event.tool_call_id))
         if self._is_tty():
@@ -640,7 +692,7 @@ class AnsiApp(AnsiCommands):
     @listen
     def _on_tool_result(self, event: ToolResultEvent) -> None:
         self._close_active_stream_block()
-        self._had_activity_before_text = True
+        self._stream_state.mark_activity()
         self._clear_transient()
 
         arg_summary = format_ansi_tool_summary(event.name, event.arguments)
@@ -700,7 +752,7 @@ class AnsiApp(AnsiCommands):
     @listen
     def _on_subagent_started(self, event: SubagentTaskStartedEvent) -> None:
         self._close_active_stream_block()
-        self._had_activity_before_text = True
+        self._stream_state.mark_activity()
         task_desc = ""
         if isinstance(event.payload, dict):
             task_desc = str(
@@ -712,7 +764,7 @@ class AnsiApp(AnsiCommands):
     @listen
     def _on_subagent_finished(self, event: SubagentTaskFinishedEvent) -> None:
         self._close_active_stream_block()
-        self._had_activity_before_text = True
+        self._stream_state.mark_activity()
         icon = f"{GREEN}✓{RESET}" if event.success else f"{RED}✗{RESET}"
         self._writeln(f"  {icon} {MAGENTA}subagent:{event.agent_name}{RESET}")
 
@@ -804,19 +856,7 @@ class AnsiApp(AnsiCommands):
             if reason:
                 self._writeln(f"{DIM}Why: {reason}{RESET}")
 
-            lexer_name = "json"
-            preview_body = event.arguments
-            with contextlib.suppress(Exception):
-                loaded = json.loads(event.arguments)
-                if event.tool_name == "bash" and isinstance(loaded, dict) and loaded.get("command"):
-                    preview_body = str(loaded["command"])
-                    lexer_name = "bash"
-                elif event.tool_name == "execute_code" and isinstance(loaded, dict) and loaded.get("code"):
-                    # Show the formatted Python source, not the raw argument JSON.
-                    preview_body = str(loaded["code"])
-                    lexer_name = "python"
-                else:
-                    preview_body = json.dumps(loaded, indent=2)
+            preview_body, lexer_name = tool_confirmation_preview(event.tool_name, event.arguments)
 
             render_syntax_block(preview_body[:4000], lexer_name, self._out, line_numbers=True)
             approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")

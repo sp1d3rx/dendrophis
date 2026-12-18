@@ -598,6 +598,45 @@ def test_ansi_identical_parallel_tool_calls_pair_on_call_id(tmp_path: Path) -> N
         pass  # no shutdown needed; handlers are synchronous here
 
 
+def test_tool_confirmation_preview_extracts_bash_and_python_bodies() -> None:
+    """Preview extraction is a pure function: bash command / python code surface raw, others pretty JSON."""
+    from dendrophis.ui.ansi.app import tool_confirmation_preview
+
+    body, lexer = tool_confirmation_preview("bash", '{"command": "ls -la"}')
+    assert body == "ls -la"
+    assert lexer == "bash"
+
+    body, lexer = tool_confirmation_preview("execute_code", '{"code": "print(1)"}')
+    assert body == "print(1)"
+    assert lexer == "python"
+
+    body, lexer = tool_confirmation_preview("read", '{"file_path": "x.py"}')
+    assert lexer == "json"
+    assert '"file_path"' in body  # pretty-printed, not raw
+
+    body, lexer = tool_confirmation_preview("read", "not json at all")
+    assert body == "not json at all"  # malformed JSON falls back to the raw arguments
+    assert lexer == "json"
+
+
+def test_ansi_stream_state_owns_stream_flags(tmp_path: Path) -> None:
+    """Streaming render state lives in one _StreamState object, not loose app flags."""
+    from dendrophis.ui.ansi.app import AnsiApp, _StreamMode, _StreamState
+
+    loader = _make_config_loader(tmp_path)
+    ansi_app = AnsiApp(
+        config_loader=loader,
+        input_fn=lambda _prompt: "/quit",
+        output_stream=io.StringIO(),
+        history_path=tmp_path / "ansi_history",
+    )
+    assert isinstance(ansi_app._stream_state, _StreamState)
+    assert ansi_app._stream_state.mode is _StreamMode.IDLE
+    # The old loose flags must be gone, not duplicated alongside the state object.
+    for retired_flag in ("_stream_mode", "_had_activity_before_text", "_pending_reasoning_newlines"):
+        assert not hasattr(ansi_app, retired_flag), f"{retired_flag} still lives on the app"
+
+
 def test_ansi_tool_result_without_call_id_falls_back_to_string_match(tmp_path: Path) -> None:
     """Legacy emitters without tool_call_id still pop the newest matching entry."""
     loader = _make_config_loader(tmp_path)
