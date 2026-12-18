@@ -14,6 +14,9 @@ class ReadTool(BaseTool):
     """Read a file or directory."""
 
     order = 30
+    reads_files = True
+
+    _declared_name = "read"
 
     @property
     def name(self) -> str:

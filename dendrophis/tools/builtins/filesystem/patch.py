@@ -42,6 +42,8 @@ class PatchTool(BaseTool):
     silent_in_interactive = True
     file_path_params = ("file_path", "edits[].file_path")
 
+    _declared_name = "patch"
+
     @property
     def name(self) -> str:
         return "patch"

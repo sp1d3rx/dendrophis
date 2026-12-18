@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import logging
 import os
+import pkgutil
 from pathlib import Path
 from typing import Any
 
@@ -23,17 +26,71 @@ _MESSAGE_OVERHEAD_TOKENS = 4
 # Token-count estimate for the visual-system-prompt rendering path.
 _VISUAL_SYSTEM_PROMPT_TOKENS = 310
 
-# Tool-name policy for context bookkeeping — the single source of truth.
-# Includes alias names ("read_file", "write_file", "replace_function") that models
-# sometimes emit; aliases have no registry entry, so these sets cannot be fully
-# derived from BaseTool metadata alone.
-_READ_TOOL_NAMES = frozenset({"read", "read_file", "glob", "list_dir"})
-_PATH_MUTATING_TOOL_NAMES = frozenset(
-    {"edit", "patch", "write", "write_file", "append", "edit_function", "replace_function"}
-)
-# Tools that can touch arbitrary paths (shell, exec, subagents): the mutated set is
-# unknown, so every dedup hash must be cleared.
-_BLANKET_INVALIDATING_TOOL_NAMES = frozenset({"bash", "execute_code", "invoke_subagent"})
+logger = logging.getLogger(__name__)
+
+# Context-bookkeeping tool policy is derived from BaseTool class metadata
+# (reads_files / mutates_files / blanket_invalidates_files), populated dynamically
+# from the built-in tool modules via _populate_tool_policy(). This module must
+# NOT import dendrophis.tools (its factory pulls session components -> cycle);
+# instead it walks the built-ins package with pkgutil and reads class attributes.
+_READ_TOOL_NAMES: set[str] = set()
+_PATH_MUTATING_TOOL_NAMES: set[str] = set()
+_BLANKET_INVALIDATING_TOOL_NAMES: set[str] = set()
+
+
+def _populate_tool_policy() -> None:
+    """Fill the dedup-policy name sets from BaseTool class metadata.
+
+    Idempotent and import-time-safe: walks dendrophis.tools.builtins, imports
+    each module, and collects concrete BaseTool subclasses by their declared
+    flags. Tools that add or drop a flag need no change here — adding a tool
+    is a one-file job, same as the rest of the declarative tool metadata.
+    """
+    if _READ_TOOL_NAMES or _PATH_MUTATING_TOOL_NAMES or _BLANKET_INVALIDATING_TOOL_NAMES:
+        return
+
+    from dendrophis.tools.base import BaseTool
+
+    builtins_package = importlib.import_module("dendrophis.tools.builtins")
+    for module_info in pkgutil.walk_packages(builtins_package.__path__, f"{builtins_package.__name__}."):
+        try:
+            tool_module = importlib.import_module(module_info.name)
+        except ImportError as import_error:  # pragma: no cover - broken optional dep
+            logger.warning("Skipping tool module %s for policy scan: %s", module_info.name, import_error)
+            continue
+        for attribute_name in dir(tool_module):
+            candidate = getattr(tool_module, attribute_name)
+            if not isinstance(candidate, type) or not issubclass(candidate, BaseTool):
+                continue
+            if candidate.__module__ != tool_module.__name__ or getattr(candidate, "__abstractmethods__", None):
+                continue
+            canonical_name = _canonical_tool_name(candidate)
+            if candidate.reads_files:
+                _READ_TOOL_NAMES.add(canonical_name)
+            elif candidate.mutates_files:
+                _PATH_MUTATING_TOOL_NAMES.add(canonical_name)
+            elif candidate.blanket_invalidates_files:
+                _BLANKET_INVALIDATING_TOOL_NAMES.add(canonical_name)
+
+
+def _canonical_tool_name(tool_class: type) -> str:
+    """Canonical tool name for policy bookkeeping.
+
+    ``name`` is usually an instance property, so read the class-level
+    annotation default when one exists and fall back to instantiating
+    stateless tools (their ``__init__`` defaults cover dependency-injected
+    fields). Unresolvable names are skipped.
+    """
+    declared_name = getattr(tool_class, "_declared_name", None)
+    if isinstance(declared_name, str) and declared_name:
+        return declared_name
+    try:
+        return tool_class().name
+    except Exception:  # pragma: no cover - exotic DI requirements
+        return ""
+
+
+_populate_tool_policy()
 
 # Cap on the read-dedup hash caches to prevent unbounded growth.
 _READ_HASH_CACHE_LIMIT = 500

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 
-from sse_starlette import ServerSentEvent
+from httpx_sse import ServerSentEvent
 
 from dendrophis.events import ReasoningDeltaEvent, TextDeltaEvent, ToolCallDoneEvent
 from dendrophis.llm.stream import parse_sse_event

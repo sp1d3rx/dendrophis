@@ -20,6 +20,7 @@ class BashTool(BaseTool):
     """Execute a bash command."""
 
     order = 100
+    blanket_invalidates_files = True
 
     def __init__(self) -> None:
         self._precomputed_simulations: dict[str, Any] = {}
@@ -29,6 +30,8 @@ class BashTool(BaseTool):
         if len(self._precomputed_simulations) >= 64:
             self._precomputed_simulations.clear()
         self._precomputed_simulations[command] = simulation
+
+    _declared_name = "bash"
 
     @property
     def name(self) -> str:

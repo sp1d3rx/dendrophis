@@ -58,6 +58,9 @@ class GlobTool(BaseTool):
 
     # Read/search tools sort first.
     order = 10
+    reads_files = True
+
+    _declared_name = "glob"
 
     @property
     def name(self) -> str:

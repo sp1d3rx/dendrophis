@@ -16,7 +16,8 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events import TextDeltaEvent
 from dendrophis.llm.client import LLMClient
 from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
-from dendrophis.tools.builtins.filesystem import BashTool, ReadTool
+from dendrophis.tools.builtins.filesystem.bash import BashTool
+from dendrophis.tools.builtins.filesystem.read import ReadTool
 
 logger = logging.getLogger(__name__)
 

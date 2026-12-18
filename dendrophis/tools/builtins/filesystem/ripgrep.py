@@ -16,6 +16,7 @@ class RipgrepTool(BaseTool):
     """Search file contents using ripgrep."""
 
     order = 20
+    reads_files = True
 
     @property
     def name(self) -> str:

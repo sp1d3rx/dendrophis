@@ -29,6 +29,8 @@ class EditFunctionTool(BaseTool):
     order = 70
     mutates_files = True
 
+    _declared_name = "edit_function"
+
     @property
     def name(self) -> str:
         return "edit_function"

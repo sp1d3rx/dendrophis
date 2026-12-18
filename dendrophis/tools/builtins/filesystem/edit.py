@@ -25,6 +25,8 @@ class EditTool(BaseTool):
     mutates_files = True
     silent_in_interactive = True
 
+    _declared_name = "edit"
+
     @property
     def name(self) -> str:
         return "edit"

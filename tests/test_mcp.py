@@ -62,32 +62,21 @@ async def test_mcp_manager_init_and_registration() -> None:
     registry = ToolRegistry()
     manager = MCPManager(config, registry)
 
-    # Mock stdio_client context manager
-    mock_read = MagicMock()
-    mock_write = MagicMock()
+    # Mock MiniMCPClient: plain-dict tool declarations and content blocks.
+    mock_client = AsyncMock()
+    mock_client.list_tools.return_value = [
+        {
+            "name": "mcp_echo",
+            "description": "Echoes input",
+            "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}},
+        }
+    ]
+    mock_client.call_tool.return_value = [{"type": "text", "text": "hello world"}]
 
-    mock_stdio_ctx = AsyncMock()
-    mock_stdio_ctx.__aenter__.return_value = (mock_read, mock_write)
+    async def _fake_connect(**kwargs):
+        return mock_client
 
-    # Mock ClientSession
-    mock_session = AsyncMock()
-    mock_session.initialize = AsyncMock()
-
-    # Mock list_tools output
-    mock_mcp_tool = MagicMock()
-    mock_mcp_tool.name = "mcp_echo"
-    mock_mcp_tool.description = "Echoes input"
-    mock_mcp_tool.inputSchema = {"type": "object", "properties": {"msg": {"type": "string"}}}
-
-    mock_tools_result = MagicMock()
-    mock_tools_result.tools = [mock_mcp_tool]
-
-    mock_session.list_tools.return_value = mock_tools_result
-
-    with (
-        patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx),
-        patch("dendrophis.tools.mcp.ClientSession", return_value=mock_session),
-    ):
+    with patch("dendrophis.tools.mcp.connect_server", _fake_connect):
         await manager.initialize_servers()
 
         # Wait for background tasks to complete
@@ -101,20 +90,13 @@ async def test_mcp_manager_init_and_registration() -> None:
         assert tool.parameters == {"type": "object", "properties": {"msg": {"type": "string"}}}
 
         # Test execution
-        mock_content = MagicMock()
-        mock_content.text = "hello world"
-        mock_call_result = MagicMock()
-        mock_call_result.content = [mock_content]
-        mock_session.call_tool.return_value = mock_call_result
-
         result = await tool.execute(msg="hello")
         assert result == "hello world"
-        mock_session.call_tool.assert_called_once_with("mcp_echo", arguments={"msg": "hello"})
+        mock_client.call_tool.assert_called_once_with("mcp_echo", {"msg": "hello"})
 
         # Test aclose
         await manager.aclose()
-        mock_session.__aexit__.assert_called_once()
-        mock_stdio_ctx.__aexit__.assert_called_once()
+        mock_client._connection.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -134,13 +116,13 @@ async def test_mcp_manager_disabled_server() -> None:
     registry = ToolRegistry()
     manager = MCPManager(config, registry)
 
-    mock_stdio_client = MagicMock()
-    with patch("dendrophis.tools.mcp.stdio_client", mock_stdio_client):
+    mock_connect = AsyncMock()
+    with patch("dendrophis.tools.mcp.connect_server", mock_connect):
         await manager.initialize_servers()
         await asyncio.gather(*manager._tasks)
 
         assert not registry.names()
-        mock_stdio_client.assert_not_called()
+        mock_connect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -164,42 +146,20 @@ async def test_mcp_manager_sync_servers() -> None:
     registry = ToolRegistry()
     manager = MCPManager(config, registry)
 
-    # Mock stdio_client context managers
-    mock_read = MagicMock()
-    mock_write = MagicMock()
+    # Mock MiniMCPClient per server: plain-dict tool declarations.
+    mock_client_a = AsyncMock()
+    mock_client_a.list_tools.return_value = [{"name": "tool_a", "inputSchema": {}}]
+    mock_client_b = AsyncMock()
+    mock_client_b.list_tools.return_value = [{"name": "tool_b", "inputSchema": {}}]
 
-    mock_stdio_ctx_a = AsyncMock()
-    mock_stdio_ctx_a.__aenter__.return_value = (mock_read, mock_write)
-    mock_stdio_ctx_b = AsyncMock()
-    mock_stdio_ctx_b.__aenter__.return_value = (mock_read, mock_write)
+    # Distinguish by call order: first connect is server-a, second is server-b.
+    clients_in_order = [mock_client_a, mock_client_b]
 
-    # Mock ClientSessions
-    mock_session_a = AsyncMock()
-    mock_session_b = AsyncMock()
+    async def _ordered_connect(**kwargs):
+        return clients_in_order.pop(0)
 
-    mock_tool_a = MagicMock()
-    mock_tool_a.name = "tool_a"
-    mock_tool_a.inputSchema = {}
-    mock_tools_result_a = MagicMock()
-    mock_tools_result_a.tools = [mock_tool_a]
-    mock_session_a.list_tools.return_value = mock_tools_result_a
-
-    mock_tool_b = MagicMock()
-    mock_tool_b.name = "tool_b"
-    mock_tool_b.inputSchema = {}
-    mock_tools_result_b = MagicMock()
-    mock_tools_result_b.tools = [mock_tool_b]
-    mock_session_b.list_tools.return_value = mock_tools_result_b
-
-    # Patch stdio_client and ClientSession
-    with (
-        patch("dendrophis.tools.mcp.stdio_client") as mock_stdio_client,
-        patch("dendrophis.tools.mcp.ClientSession") as mock_session_cls,
-    ):
-        mock_stdio_client.side_effect = [mock_stdio_ctx_a, mock_stdio_ctx_b]
-        mock_session_cls.side_effect = [mock_session_a, mock_session_b]
-
-        # 1. Initial connection
+    with patch("dendrophis.tools.mcp.connect_server", _ordered_connect):
+        # 1. Initial connection (server-a enabled, server-b disabled)
         await manager.initialize_servers()
         await asyncio.gather(*manager._tasks)
 
@@ -222,8 +182,7 @@ async def test_mcp_manager_sync_servers() -> None:
         assert "tool_b" in registry.names()
 
         # Verify server-a was cleaned up
-        mock_session_a.__aexit__.assert_called_once()
-        mock_stdio_ctx_a.__aexit__.assert_called_once()
+        mock_client_a._connection.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -458,21 +417,17 @@ class FakeBus:
         self.published.append(event)
 
 
-def _make_connected_session_mock(tool_name: str = "mcp_echo") -> tuple[AsyncMock, AsyncMock]:
-    """Build (stdio_ctx, client_session) mock pair for a healthy MCP server."""
-    mock_stdio_ctx = AsyncMock()
-    mock_stdio_ctx.__aenter__.return_value = (MagicMock(), MagicMock())
-
-    mock_session = AsyncMock()
-    mock_session.initialize = AsyncMock()
-    mock_tool = MagicMock()
-    mock_tool.name = tool_name
-    mock_tool.description = "Test tool"
-    mock_tool.inputSchema = {"type": "object", "properties": {}}
-    mock_tools_result = MagicMock()
-    mock_tools_result.tools = [mock_tool]
-    mock_session.list_tools.return_value = mock_tools_result
-    return mock_stdio_ctx, mock_session
+def _make_connected_client_mock(tool_name: str = "mcp_echo") -> AsyncMock:
+    """Build a MiniMCPClient mock for a healthy MCP server (plain-dict protocol)."""
+    mock_client = AsyncMock()
+    mock_client.list_tools.return_value = [
+        {
+            "name": tool_name,
+            "description": "Test tool",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+    return mock_client
 
 
 @pytest.mark.asyncio
@@ -486,11 +441,12 @@ async def test_initialize_servers_publishes_success_event() -> None:
     bus = FakeBus()
     manager = MCPManager(config, registry, event_bus=bus)
 
-    mock_stdio_ctx, mock_session = _make_connected_session_mock()
-    with (
-        patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx),
-        patch("dendrophis.tools.mcp.ClientSession", return_value=mock_session),
-    ):
+    mock_client = _make_connected_client_mock()
+
+    async def _fake_connect(**kwargs):
+        return mock_client
+
+    with patch("dendrophis.tools.mcp.connect_server", _fake_connect):
         await manager.initialize_servers()
         # initialize_servers returned without awaiting the connects; let the
         # detached reporter task settle.
@@ -519,12 +475,10 @@ async def test_initialize_servers_publishes_failure_event_on_connect_error() -> 
     bus = FakeBus()
     manager = MCPManager(config, registry, event_bus=bus)
 
-    mock_stdio_ctx = AsyncMock()
-    # AsyncMock.__aenter__ is always the side_effect (return_value is ignored
-    # when a side_effect is set), so the spawn failure surfaces at context entry.
-    mock_stdio_ctx = AsyncMock()
-    mock_stdio_ctx.__aenter__.side_effect = OSError("spawn failed")
-    with patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx):
+    async def _failing_connect(**kwargs):
+        raise OSError("spawn failed")
+
+    with patch("dendrophis.tools.mcp.connect_server", _failing_connect):
         await manager.initialize_servers()  # must not raise
         for _ in range(20):
             if any(isinstance(event, McpSyncCompletedEvent) for event in bus.published):
@@ -545,11 +499,12 @@ async def test_manager_without_bus_publishes_nothing() -> None:
     registry = ToolRegistry()
     manager = MCPManager(config, registry)
 
-    mock_stdio_ctx, mock_session = _make_connected_session_mock()
-    with (
-        patch("dendrophis.tools.mcp.stdio_client", return_value=mock_stdio_ctx),
-        patch("dendrophis.tools.mcp.ClientSession", return_value=mock_session),
-    ):
+    mock_client = _make_connected_client_mock()
+
+    async def _fake_connect(**kwargs):
+        return mock_client
+
+    with patch("dendrophis.tools.mcp.connect_server", _fake_connect):
         await manager.initialize_servers()
 
     assert manager._sync_reporter_task is None
@@ -570,19 +525,12 @@ async def test_wedged_connect_does_not_block_initialize_servers() -> None:
     bus = FakeBus()
     manager = MCPManager(config, ToolRegistry(), debug_logger=lambda msg: None, event_bus=bus)
 
-    class _HangingCtx:
-        def __init__(self, url, verify_ssl):
-            self.http_client = None
-            self.stream_ctx = None
+    async def _hanging_connect(**kwargs):
+        hanging_client = AsyncMock()
+        hanging_client.list_tools.side_effect = lambda: asyncio.Event().wait()
+        return hanging_client
 
-        async def __aenter__(self):
-            await asyncio.Event().wait()
-            return (object(), object())
-
-        async def __aexit__(self, *args):
-            pass
-
-    with patch("dendrophis.tools.mcp.HTTPClientContextManager", _HangingCtx):
+    with patch("dendrophis.tools.mcp.connect_server", _hanging_connect):
         await asyncio.wait_for(manager.initialize_servers(), timeout=2.0)  # must not hang
 
     # No event yet: the connect never settled.

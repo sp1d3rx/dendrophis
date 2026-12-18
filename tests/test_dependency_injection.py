@@ -8,7 +8,7 @@ import pytest
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.session.factory import SessionFactory
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.builtins.filesystem import BashTool
+from dendrophis.tools.builtins.filesystem.bash import BashTool
 from dendrophis.tools.registry import ToolRegistry
 
 

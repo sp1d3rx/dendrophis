@@ -16,6 +16,11 @@ class BaseTool(ABC):
     # Registry sort priority (lower sorts earlier).
     order: int = 1000
 
+    # Canonical tool name as a class-level default. Declaring it here lets
+    # metadata consumers (policy scans, approval checks) read the name without
+    # instantiating; the ``name`` property may still override per instance.
+    _declared_name: str | None = None
+
     # True for tools that modify files on disk. Drives the primer auto-save
     # on first mutation in SessionToolExecutor.
     mutates_files: bool = False
@@ -24,6 +29,15 @@ class BaseTool(ABC):
     # top-level fields; "field[].subkey" addresses items of a list field
     # (e.g. patch's edits[].file_path).
     file_path_params: tuple[str, ...] = ("file_path",)
+
+    # True for tools whose results are file contents eligible for read dedup.
+    # ContextManager stubs unchanged re-reads of these tools' results.
+    reads_files: bool = False
+
+    # True for tools that can touch arbitrary paths (shell, exec, subagents):
+    # the mutated set is unknowable, so ContextManager clears every dedup
+    # hash after their results arrive.
+    blanket_invalidates_files: bool = False
 
     # Default confirmation requirement. Config permission lists still override.
     requires_confirmation: bool = False

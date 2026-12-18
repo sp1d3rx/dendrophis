@@ -6,7 +6,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from dendrophis.events.types import AppendApprovalEvent, AppendProposalEvent
-from dendrophis.tools.builtins.filesystem import AppendTool
+from dendrophis.tools.builtins.filesystem.append import AppendTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
 from dendrophis.tools.interactive.base import InteractiveBaseTool
 

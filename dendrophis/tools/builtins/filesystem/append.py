@@ -22,6 +22,8 @@ class AppendTool(BaseTool):
     order = 90
     mutates_files = True
 
+    _declared_name = "append"
+
     @property
     def name(self) -> str:
         return "append"

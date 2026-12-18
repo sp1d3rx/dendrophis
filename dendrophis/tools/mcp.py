@@ -1,4 +1,8 @@
-"""Model Context Protocol (MCP) tool integration and connection management."""
+"""Model Context Protocol (MCP) tool integration and connection management.
+
+Speaks the protocol directly via dendrophis.tools.mini_mcp (plain JSON-RPC,
+no pydantic, no official SDK).
+"""
 
 from __future__ import annotations
 
@@ -7,21 +11,39 @@ import contextlib
 import logging
 import os
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
-
-import httpx
-import mcp.client.streamable_http as streamable_http_module
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events.protocol import IEventBus
 from dendrophis.events.types import McpSyncCompletedEvent
 from dendrophis.tools.base import BaseTool
+from dendrophis.tools.mini_mcp import MiniMCPClient, connect_server
 from dendrophis.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_content_text(content_items: Any) -> str:
+    """Join MCP tool-result content into model-facing text, dropping unusable parts.
+
+    Non-text content (images, audio) is summarized rather than str()'d: pydantic
+    models print as their full field dump, which would flood the context.
+    """
+    text_parts: list[str] = []
+    for content in content_items or []:
+        text = getattr(content, "text", None)
+        if not isinstance(text, str):
+            nested = getattr(content, "resource", None)
+            if nested is not None:
+                text = getattr(nested, "text", None)  # EmbeddedResource -> TextResourceContents
+        if isinstance(text, str):
+            text_parts.append(text)
+        elif isinstance(content, dict) and isinstance(content.get("text"), str):
+            text_parts.append(content["text"])
+        else:
+            kind = getattr(content, "type", None) or (content.get("type") if isinstance(content, dict) else None)
+            text_parts.append(f"[{kind or 'non-text'} content omitted]")
+    return "\n".join(text_parts)
 
 
 class MCPTool(BaseTool):
@@ -57,47 +79,6 @@ class MCPTool(BaseTool):
         return await self._manager.execute_tool(self._server_name, self._name, kwargs)
 
 
-class HTTPClientContextManager:
-    """Async context manager to wrap httpx.AsyncClient and streamable_http_client."""
-
-    def __init__(self, url: str, verify_ssl: bool) -> None:
-        self.url = url
-        self.verify_ssl = verify_ssl
-        self.http_client: Any = None
-        self.stream_ctx: Any = None
-
-    async def __aenter__(self) -> tuple[Any, Any]:
-        self.http_client = httpx.AsyncClient(verify=self.verify_ssl)
-        await self.http_client.__aenter__()
-        self.stream_ctx = streamable_http_module.streamable_http_client(url=self.url, http_client=self.http_client)
-        try:
-            read_stream, write_stream, _get_session_id = await self.stream_ctx.__aenter__()
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await self.http_client.__aexit__(None, None, None)
-            self.http_client = None
-            self.stream_ctx = None
-            raise
-        return read_stream, write_stream
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        errors: list[BaseException] = []
-        if self.stream_ctx:
-            try:
-                await self.stream_ctx.__aexit__(exc_type, exc_val, exc_tb)
-            except BaseException as error:
-                errors.append(error)
-        if self.http_client:
-            try:
-                await self.http_client.__aexit__(exc_type, exc_val, exc_tb)
-            except BaseException as error:
-                errors.append(error)
-        if errors:
-            if len(errors) == 1:
-                raise errors[0]
-            raise ExceptionGroup("MCP HTTP context teardown failed", errors)
-
-
 class MCPManager:
     """Manages connections to multiple MCP servers and registers their tools."""
 
@@ -115,8 +96,7 @@ class MCPManager:
         # initialization pass finishes. Wiring keeps the manager bus-free in
         # tests; session UI consumers get the event via SessionFactory.
         self._event_bus = event_bus
-        self._sessions: dict[str, ClientSession] = {}
-        self._contexts: dict[str, Any] = {}
+        self._sessions: dict[str, MiniMCPClient] = {}
         self._tasks: list[asyncio.Task[None]] = []
         # Per-server connect failures from the current sync pass, so
         # initialize_servers can report an aggregate outcome without changing
@@ -202,119 +182,84 @@ class MCPManager:
 
         self._sync_reporter_task = asyncio.create_task(_report())
 
-    @staticmethod
-    def _open_debug_log(debug_log_path: str):
-        log_path = Path(debug_log_path).expanduser()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        return open(log_path, "a", encoding="utf-8")
-
     async def _connect_server(self, name: str, cfg: Any) -> None:
-        env = os.environ.copy()
-        if cfg.env:
-            env.update(cfg.env)
-
         if cfg.url:
             self.log(f"Connecting to MCP server '{name}' via HTTP: {cfg.url}")
-            verify_ssl = env.get("NODE_TLS_REJECT_UNAUTHORIZED") != "0"
-            ctx: Any = HTTPClientContextManager(cfg.url, verify_ssl)
-            server_params = None
         else:
             self.log(f"Connecting to MCP server '{name}' via command: {cfg.command} {' '.join(cfg.args)}")
-            ctx = None
-            server_params = StdioServerParameters(
-                command=cfg.command,
-                args=cfg.args,
-                env=env,
-            )
 
-        log_file = None
-        if not cfg.url and self.config.debug_log:
-            try:
-                log_file = await asyncio.to_thread(self._open_debug_log, self.config.debug_log)
-            except Exception as exc:
-                self.log(f"Failed to open debug log for MCP redirection: {exc}")
-
+        # The server's own env block may carry the TLS override (as the old SDK
+        # path did via env.update); check it before falling back to process env.
+        effective_env = {**os.environ, **(cfg.env or {})}
+        verify_ssl = effective_env.get("NODE_TLS_REJECT_UNAUTHORIZED") != "0"
         try:
-            if cfg.url:
-                self._contexts[name] = ctx
-                read, write = await ctx.__aenter__()
-            else:
-                assert server_params is not None
-                try:
-                    ctx = stdio_client(server_params, errlog=log_file)
-                    self._contexts[name] = ctx
-                    read, write = await ctx.__aenter__()
-                finally:
-                    if log_file:
-                        await asyncio.to_thread(log_file.close)
-
-            session = ClientSession(read, write)
-            await session.__aenter__()
-            self._sessions[name] = session
-
-            await session.initialize()
-            self.log(f"Initialized MCP session with '{name}'")
-
-            env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
-            self._launch_configs[name] = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
-
-            tools_result = await session.list_tools()
-            self.log(f"Discovered tools from '{name}': {[tool_item.name for tool_item in tools_result.tools]}")
-
-            for mcp_tool in tools_result.tools:
-                schema = mcp_tool.inputSchema
-                if hasattr(schema, "model_dump"):
-                    schema = schema.model_dump()
-                elif hasattr(schema, "dict"):
-                    schema = schema.dict()
-
-                tool = MCPTool(
-                    name=mcp_tool.name,
-                    description=mcp_tool.description or "",
-                    parameters=schema,
-                    server_name=name,
-                    manager=self,
-                )
-                self.tool_registry.add(tool)
-                self.log(f"Registered MCP tool '{mcp_tool.name}' from '{name}'")
-
+            client = await connect_server(
+                command=cfg.command,
+                args=list(cfg.args),
+                env=dict(cfg.env) if cfg.env else None,
+                url=cfg.url,
+                verify_ssl=verify_ssl,
+            )
         except Exception as error:
             self.log(f"Failed to connect to MCP server '{name}': {error}")
             self._connect_errors[name] = str(error)
+            return
+
+        self._sessions[name] = client
+        env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
+        self._launch_configs[name] = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+
+        try:
+            tools = await client.list_tools()
+        except Exception as error:
+            self.log(f"Failed to list tools from MCP server '{name}': {error}")
+            self._connect_errors[name] = str(error)
             await self._cleanup_server(name)
+            return
+
+        self.log(f"Discovered tools from '{name}': {[tool['name'] for tool in tools]}")
+        for mcp_tool in tools:
+            tool = MCPTool(
+                name=mcp_tool["name"],
+                description=mcp_tool.get("description") or "",
+                parameters=mcp_tool.get("inputSchema") or {"type": "object", "properties": {}},
+                server_name=name,
+                manager=self,
+            )
+            self.tool_registry.add(tool)
+            self.log(f"Registered MCP tool '{mcp_tool['name']}' from '{name}'")
+
+    # Upper bound on a single MCP tool call; servers can hang without failing.
+    _EXECUTE_TIMEOUT_SECONDS = 60.0
 
     async def execute_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any:
-        session = self._sessions.get(server_name)
-        if not session:
+        client = self._sessions.get(server_name)
+        if not client:
             raise ValueError(f"MCP server '{server_name}' is not connected.")
 
         self.log(f"Calling tool '{tool_name}' on server '{server_name}' with args: {arguments}")
-        result = await session.call_tool(tool_name, arguments=arguments)
+        try:
+            content = await asyncio.wait_for(
+                client.call_tool(tool_name, arguments),
+                timeout=self._EXECUTE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            raise TimeoutError(
+                f"MCP tool '{tool_name}' on server '{server_name}' "
+                f"did not respond within {self._EXECUTE_TIMEOUT_SECONDS:.0f}s."
+            ) from None
+        except Exception as error:
+            raise RuntimeError(f"MCP tool '{tool_name}' on server '{server_name}' failed: {error}") from error
 
-        text_parts = []
-        for content in result.content:
-            if hasattr(content, "text"):
-                text_parts.append(content.text)
-            elif isinstance(content, dict) and "text" in content:
-                text_parts.append(content["text"])
-            else:
-                text_parts.append(str(content))
-        return "\n".join(text_parts)
+        return _extract_content_text(content)
 
     async def _cleanup_server(self, name: str) -> None:
-        session = self._sessions.pop(name, None)
-        if session:
+        client = self._sessions.pop(name, None)
+        if client is not None:
             try:
-                await session.__aexit__(None, None, None)
+                await client._connection.close()
             except BaseException as error:
-                self.log(f"Error closing session for '{name}': {error}")
-
-        ctx = self._contexts.pop(name, None)
-        if ctx:
-            try:
-                await ctx.__aexit__(None, None, None)
-            except BaseException as error:
-                self.log(f"Error exiting context for '{name}': {error}")
+                self.log(f"Error closing connection for '{name}': {error}")
 
         self._launch_configs.pop(name, None)
 
@@ -368,7 +313,6 @@ class MCPManager:
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-        servers = list(self._sessions.keys()) + list(self._contexts.keys())
-        for name in set(servers):
+        for name in list(self._sessions.keys()):
             await self._cleanup_server(name)
         self.log("All MCP servers closed.")

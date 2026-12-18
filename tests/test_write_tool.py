@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from dendrophis.events.bus import EventBus
-from dendrophis.tools.builtins.filesystem import WriteTool
+from dendrophis.tools.builtins.filesystem.write import WriteTool
 from dendrophis.tools.interactive.write import InteractiveWriteTool
 
 

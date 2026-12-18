@@ -225,3 +225,25 @@ def test_merge_last_turns_noop_without_nudge() -> None:
     # No user message sandwiched between assistant turns -> no-op
     context.merge_last_turns()
     assert len(context.messages) == before
+
+
+def test_tool_policy_sets_populated_from_base_tool_metadata() -> None:
+    """Dedup-policy name sets derive from BaseTool class metadata, not hardcoded tuples."""
+    from dendrophis.context import manager as context_manager
+
+    # Canonical names of the flagged built-ins must be discovered dynamically.
+    assert {"read", "glob", "list_dir"} <= context_manager._READ_TOOL_NAMES
+    assert {"edit", "patch", "write", "append", "edit_function"} <= context_manager._PATH_MUTATING_TOOL_NAMES
+    assert {"bash", "execute_code", "invoke_subagent"} <= context_manager._BLANKET_INVALIDATING_TOOL_NAMES
+
+    # The three policy categories are mutually exclusive per tool.
+    all_policy_names = (
+        context_manager._READ_TOOL_NAMES
+        | context_manager._PATH_MUTATING_TOOL_NAMES
+        | context_manager._BLANKET_INVALIDATING_TOOL_NAMES
+    )
+    assert len(all_policy_names) == (
+        len(context_manager._READ_TOOL_NAMES)
+        + len(context_manager._PATH_MUTATING_TOOL_NAMES)
+        + len(context_manager._BLANKET_INVALIDATING_TOOL_NAMES)
+    )

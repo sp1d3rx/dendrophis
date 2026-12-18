@@ -6,8 +6,8 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from dendrophis.events.types import WriteApprovalEvent, WriteProposalEvent
-from dendrophis.tools.builtins.filesystem import WriteTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
+from dendrophis.tools.builtins.filesystem.write import WriteTool
 from dendrophis.tools.interactive.base import InteractiveBaseTool
 
 if TYPE_CHECKING:

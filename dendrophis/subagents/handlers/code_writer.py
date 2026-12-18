@@ -13,7 +13,10 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig, LLMConfig
 from dendrophis.context.manager import ContextManager
 from dendrophis.llm.client import LLMClient, TurnResult
-from dendrophis.tools.builtins.filesystem import BashTool, GlobTool, RipgrepTool, get_agent_tools
+from dendrophis.tools.builtins.filesystem.bash import BashTool
+from dendrophis.tools.builtins.filesystem.glob import GlobTool
+from dendrophis.tools.builtins.filesystem.ripgrep import RipgrepTool
+from dendrophis.tools.builtins.filesystem.subagent_toolset import get_agent_tools
 from dendrophis.tools.builtins.subagents import ClarifyTool
 from dendrophis.tools.executor import ToolExecutor, ToolResult, is_tool_error, tool_call_to_payload
 from dendrophis.tools.registry import ToolRegistry
@@ -392,7 +395,14 @@ class CodeWriterHandler:
         tool_name = getattr(result, "name", "")
         file_path = content.get("file", "")
 
-        if tool_name == "write":
+        # Change classification comes from the tool's own mutates_files
+        # metadata, never a hardcoded name list: any mutating tool in the
+        # registry produces an entry, and custom/subclass tools work too.
+        mutating_tool = self.tool_registry.get(tool_name)
+        if mutating_tool is None or not getattr(mutating_tool, "mutates_files", False):
+            return None
+
+        if tool_name == "write":  # write is the only tool reporting "created"
             return {
                 "action": "created" if content.get("created", False) else "written",
                 "file": file_path,
@@ -407,14 +417,11 @@ class CodeWriterHandler:
                 "description": f"Edited {file_path}",
             }
 
-        if tool_name in ("patch", "append"):
-            return {
-                "action": "patched" if tool_name == "patch" else "appended",
-                "file": file_path,
-                "description": f"{tool_name.capitalize()} applied to {file_path}",
-            }
-
-        return None
+        return {
+            "action": "modified",
+            "file": file_path,
+            "description": f"{tool_name} applied to {file_path}",
+        }
 
     @staticmethod
     def _is_tool_error(result: Any) -> bool:

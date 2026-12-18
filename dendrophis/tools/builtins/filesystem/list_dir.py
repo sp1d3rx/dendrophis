@@ -14,6 +14,9 @@ class ListDirTool(BaseTool):
     """List the contents of a directory."""
 
     order = 40
+    reads_files = True
+
+    _declared_name = "list_dir"
 
     @property
     def name(self) -> str:

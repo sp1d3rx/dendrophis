@@ -13,7 +13,9 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events import TextDeltaEvent
 from dendrophis.llm.client import LLMClient
 from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
-from dendrophis.tools.builtins.filesystem import GlobTool, ReadTool, RipgrepTool
+from dendrophis.tools.builtins.filesystem.glob import GlobTool
+from dendrophis.tools.builtins.filesystem.read import ReadTool
+from dendrophis.tools.builtins.filesystem.ripgrep import RipgrepTool
 from dendrophis.tools.builtins.memory import RecallMemoryTool, SearchMemoryTool
 
 if TYPE_CHECKING:

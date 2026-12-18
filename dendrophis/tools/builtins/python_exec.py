@@ -26,6 +26,9 @@ def _cap_text(text: str, max_chars: int = OUTPUT_MAX_CHARS) -> str:
 class PythonExecTool(BaseTool):
     """Tool that executes arbitrary Python code and returns output and local variables."""
 
+    blanket_invalidates_files = True
+    _declared_name = "execute_code"
+
     @property
     def name(self) -> str:
         """The unique name of the tool."""

@@ -12,7 +12,7 @@ from dendrophis.events.types import (
     EditApprovalEvent,
     EditProposalEvent,
 )
-from dendrophis.tools.builtins.filesystem import EditTool
+from dendrophis.tools.builtins.filesystem.edit import EditTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path, try_unescape
 from dendrophis.tools.interactive.base import InteractiveBaseTool
 

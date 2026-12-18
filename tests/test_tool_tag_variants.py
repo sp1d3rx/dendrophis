@@ -20,7 +20,7 @@ from dendrophis.llm.tag_parser import parse_text_tool_calls
 
 
 def make_sse(payload: str, event_id: str):
-    from sse_starlette import ServerSentEvent
+    from httpx_sse import ServerSentEvent
 
     return ServerSentEvent(event="message", data=payload, id=event_id)
 

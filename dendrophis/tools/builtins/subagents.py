@@ -12,6 +12,8 @@ class InvokeSubagentTool(BaseTool):
     """Invoke a subagent to perform a task."""
 
     SUBAGENT_TIMEOUT_SECONDS = 300.0
+    blanket_invalidates_files = True
+    _declared_name = "invoke_subagent"
 
     def execution_timeout(self, arguments: dict[str, Any]) -> float | None:
         return self.SUBAGENT_TIMEOUT_SECONDS
@@ -125,6 +127,7 @@ class ClarifyTool(BaseTool):
     """Tool for the code-writer to ask the orchestrator for clarification."""
 
     excluded_from_main_session = True
+    _declared_name = "clarify"
 
     @property
     def name(self) -> str:

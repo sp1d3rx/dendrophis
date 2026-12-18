@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from dendrophis.tools.builtins.filesystem import GlobTool, RipgrepTool
+from dendrophis.tools.builtins.filesystem.glob import GlobTool
+from dendrophis.tools.builtins.filesystem.ripgrep import RipgrepTool
 
 
 @pytest.fixture
