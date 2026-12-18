@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import threading
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -364,16 +364,26 @@ class MainScreenCommands:
     def _recall_command(self, argument_text: str) -> bool | None:
         """/recall [hint] \u2014 surface a memory association immediately.
 
-        Runs the association generator off the UI thread; the resulting
-        MemoryAssociationEvent flows to the panel through the event bus.
-        Returns False (suppressing success feedback) when no generator exists.
+        Runs the association generator off the UI thread, then echoes the
+        result into the chat view so the command is visible even without the
+        memory_association sidebar panel mounted. Returns False (suppressing
+        the dispatcher's success feedback) because it reports its own outcome.
         """
+        chat = self.query_one(ChatView)
+        if self._session.association_generator is None:
+            chat.add_system_message("Memory associations unavailable \u2014 no memory store configured.")
+            return False
 
-        def _worker() -> None:
-            self._session.recall_memory(argument_text)
+        async def _recall_worker() -> None:
+            surfaced_association = await asyncio.to_thread(self._session.recall_memory, argument_text)
+            if surfaced_association is None:
+                chat.add_system_message("No memories to surface right now.")
+            else:
+                summary_text = surfaced_association.memory_summary or surfaced_association.memory_content[:80]
+                chat.add_system_message(f"\U0001f4ad this reminds me of \u2014 {summary_text}")
 
-        threading.Thread(target=_worker, daemon=True).start()
-        return True
+        self.run_worker(_recall_worker, exit_on_error=False)
+        return False
 
     def _fork_command(self, argument_text: str) -> bool | None:
         """/fork [name] — branch the session context into a new session.
