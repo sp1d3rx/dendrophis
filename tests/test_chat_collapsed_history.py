@@ -127,3 +127,84 @@ def test_assistant_summary_uses_clean_text_for_finalized_bubble() -> None:
     summary = _summarize(bubble)
     assert "I fixed the scroll latch" in summary, f"finalized bubble lost its text: {summary}"
     assert "(message)" not in summary
+
+
+@pytest.mark.asyncio
+async def test_collapsed_line_retains_source_widget() -> None:
+    """Collapsed summary lines keep a detached reference to the message they replaced.
+
+    Retaining the source (never mounted while collapsed) is what lets scrolling
+    up re-expand the full message later, at zero layout cost in the meantime.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        collapsed_lines = list(chat_view.query(CollapsedHistoryLine))
+        assert collapsed_lines, "expected at least one collapsed line"
+        for line in collapsed_lines:
+            assert line.source is not None, "collapsed line lost its source widget"
+            # The source must be detached while collapsed (that's the whole
+            # point). Textual leaves is_mounted stale-True after remove(), so
+            # parent-is-None is the reliable detachment signal.
+            assert line.source.parent is None, "collapsed source should stay detached"
+
+
+@pytest.mark.asyncio
+async def test_scrolling_up_expands_collapsed_message() -> None:
+    """Scrolling up past a collapsed line re-mounts its full source widget in place."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        collapsed_before = len(list(chat_view.query(CollapsedHistoryLine)))
+        assert collapsed_before >= 1
+
+        # Simulate the user scrolling away from the bottom, then up to the top.
+        chat_view._user_scrolled_away = True
+        chat_view._is_following = False
+        chat_view.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        collapsed_after = len(list(chat_view.query(CollapsedHistoryLine)))
+        full_messages_after = sum(1 for widget in chat_view._message_widgets if isinstance(widget, UserMessage))
+        assert collapsed_after < collapsed_before, "scrolling up did not expand any collapsed line"
+        assert full_messages_after > KEEP_WINDOW, "expanded message was not re-mounted"
+
+
+@pytest.mark.asyncio
+async def test_expansion_does_not_fire_while_following_bottom() -> None:
+    """While pinned to the bottom (streaming), scroll events must not expand history."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 12)
+        await pilot.pause()
+
+        collapsed_before = len(list(chat_view.query(CollapsedHistoryLine)))
+        # Still following the bottom: a scroll-up watcher call must be a no-op.
+        chat_view.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        collapsed_after = len(list(chat_view.query(CollapsedHistoryLine)))
+        assert collapsed_after == collapsed_before, "expanded history while following the bottom"
+
+
+def test_collapse_message_retains_source() -> None:
+    """collapse_message builds a summary line that keeps the source widget."""
+    from dendrophis.ui.widgets.chat.collapsed_history import collapse_message
+
+    message = UserMessage("hello world")
+    line = collapse_message(message)
+    assert isinstance(line, CollapsedHistoryLine)
+    assert line.source is message
+    assert line.is_expanded is False

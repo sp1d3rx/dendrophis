@@ -18,7 +18,7 @@ from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.collapsed_history import (
     KEEP_WINDOW,
     CollapsedHistoryLine,
-    _summarize,
+    collapse_message,
 )
 from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 from dendrophis.ui.widgets.chat.message_widgets import (
@@ -93,6 +93,9 @@ class ChatView(VerticalScroll):
         # forced jump) clears it. The banner is therefore reserved for real
         # scroll-away, never for in-flight layout churn.
         self._is_following = True
+        # Guard against queueing multiple deferred expand passes while one is
+        # already pending (rapid scroll events would otherwise stack callbacks).
+        self._expand_pending = False
 
     def _throttled_scroll_end(self) -> None:
         """Throttled scroll_end to prevent UI lag during high-speed streaming."""
@@ -289,8 +292,8 @@ class ChatView(VerticalScroll):
             if isinstance(widget, CollapsedHistoryLine):
                 collapsed_prefix.append(widget)
                 continue
-            summary_text = _summarize(widget)
-            collapsed_line = CollapsedHistoryLine(summary_text)
+            # Retain the source widget (detached) so scrolling up can re-expand.
+            collapsed_line = collapse_message(widget)
             # Mount the summary line immediately before the old widget, then
             # remove the old one — preserves scroll order (no Widget.replace in
             # Textual 8.x).
@@ -302,6 +305,85 @@ class ChatView(VerticalScroll):
             [*collapsed_prefix, *messages[collapse_count:]],
             maxlen=self._max_scrollback,
         )
+
+    def watch_scroll_y(self, previous_y: float, current_y: float) -> None:
+        """Expand collapsed messages as the user scrolls up into them.
+
+        Textual calls this whenever the scroll position changes. When the
+        viewport moves upward past a collapsed summary line, re-mount that
+        message's retained source widget in place of the line so the user can
+        read it in full. Guarded against streaming and re-entrancy: expansion
+        mutates the widget tree, which fires layout/refresh that would
+        otherwise recurse. Deferred via call_after_refresh so geometry (and the
+        removal of any mounted source) has settled before we measure.
+        """
+        if self._is_following or self._active_bubble is not None:
+            # Pinned to the bottom or mid-stream: never expand underfoot.
+            return
+        if current_y >= previous_y:
+            return  # scrolling down, nothing to reveal
+        if self._expand_pending:
+            return  # a deferred expansion is already queued
+        self._expand_pending = True
+        self.call_after_refresh(self._run_deferred_expand)
+
+    def _run_deferred_expand(self) -> None:
+        self._expand_pending = False
+        if self._is_following or self._active_bubble is not None:
+            return
+        self._expand_collapsed_in_view()
+
+    def _expand_collapsed_in_view(self) -> None:
+        """Re-mount the source widget for collapsed lines the viewport has reached.
+
+        Walks the tracking deque (the authoritative message list) and computes
+        each entry's content-space position from measured heights rather than
+        on-screen ``region``: per-child geometry is stale immediately after a
+        scroll (and frozen under headless test), while the container's
+        ``scroll_offset`` and each widget's ``size`` are stable. A collapsed
+        line is expanded once the viewport's top edge has scrolled past its
+        position. Each line is expanded at most once (``is_expanded`` latch),
+        so repeated scroll events are cheap no-ops after the first reveal.
+        """
+        visible_top = self.scroll_offset.y
+        content_y = 0
+        for entry in list(self._message_widgets):
+            if not isinstance(entry, CollapsedHistoryLine):
+                content_y += self._content_row_height(entry)
+                continue
+            row_height = 1  # collapsed summary lines are always one row
+            # Reveal the line once the viewport's top edge has reached or
+            # scrolled past it (content_y <= visible_top), so scrolling all the
+            # way to the top still expands the oldest collapsed message.
+            if not entry.is_expanded and entry.source is not None and content_y <= visible_top:
+                self._expand_line(entry)
+            content_y += row_height
+
+    def _content_row_height(self, child: Widget) -> int:
+        """Best-effort content-space height of a fully-mounted message widget.
+
+        Uses the widget's measured size when layout has produced one; falls
+        back to a single row for unmeasured widgets so the running offset never
+        under-counts and expands the wrong line.
+        """
+        measured = child.size.height if child.is_mounted else 0
+        return measured if measured > 0 else 1
+
+    def _expand_line(self, line: CollapsedHistoryLine) -> None:
+        """Swap a collapsed summary line back for its retained source widget."""
+        source = line.source
+        if source is None:
+            return
+        line._expanded = True
+        # Mount the retained source immediately before the summary line, then
+        # drop the line — preserves scroll order (no Widget.replace in Textual 8.x).
+        self.mount(source, before=line)
+        line.remove()
+        # Keep the tracking deque in sync: replace the line with its source.
+        for index, tracked in enumerate(self._message_widgets):
+            if tracked is line:
+                self._message_widgets[index] = source
+                break
 
     def _evict_if_needed(self) -> None:
         """Collapse old messages, then hard-drop the oldest past the scrollback cap."""

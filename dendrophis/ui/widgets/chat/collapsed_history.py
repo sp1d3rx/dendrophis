@@ -17,6 +17,9 @@ from dendrophis.ui.widgets.chat.message_widgets import UserMessage
 from dendrophis.ui.widgets.chat.system_widgets import ErrorMessage, SystemMessage
 from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
 
+# A message widget that can be collapsed and later re-expanded.
+SourceWidget = UserMessage | AssistantMessage | SystemMessage | ErrorMessage | ToolResultMessage
+
 # Messages within this many of the newest are kept fully rendered.
 KEEP_WINDOW = 8
 
@@ -25,7 +28,13 @@ SUMMARY_MAX_CHARS = 80
 
 
 class CollapsedHistoryLine(Static):
-    """One-line dim summary standing in for a collapsed message."""
+    """One-line dim summary standing in for a collapsed message.
+
+    Retains a detached reference to the source widget it replaced so the
+    message can be re-expanded in place when the user scrolls up to it. The
+    source is never mounted while collapsed, so it costs nothing in layout or
+    MessagePump tasks — only the one-line summary is live.
+    """
 
     DEFAULT_CSS = """
     CollapsedHistoryLine {
@@ -37,8 +46,23 @@ class CollapsedHistoryLine(Static):
     }
     """
 
-    def __init__(self, summary_text: str) -> None:
+    # Set in __init__ before any access; declared here for clarity.
+    source: SourceWidget | None
+    _expanded: bool = False
+
+    def __init__(self, summary_text: str, source: SourceWidget | None = None) -> None:
         super().__init__(summary_text, markup=False)
+        self.source = source
+
+    @property
+    def is_expanded(self) -> bool:
+        """True once the source widget has been re-mounted in this line's place."""
+        return self._expanded
+
+
+def collapse_message(widget: SourceWidget) -> CollapsedHistoryLine:
+    """Build a collapsed summary line for a message widget, retaining its source."""
+    return CollapsedHistoryLine(_summarize(widget), source=widget)
 
 
 def _summarize_user_message(widget: UserMessage) -> str:
