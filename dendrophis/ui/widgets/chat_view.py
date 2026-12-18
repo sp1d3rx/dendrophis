@@ -316,7 +316,12 @@ class ChatView(VerticalScroll):
         mutates the widget tree, which fires layout/refresh that would
         otherwise recurse. Deferred via call_after_refresh so geometry (and the
         removal of any mounted source) has settled before we measure.
+
+        MUST delegate to the base watcher first: Widget.watch_scroll_y moves
+        the vertical scrollbar and triggers _refresh_scroll — overriding it
+        without super() freezes the scrollbar in place.
         """
+        super().watch_scroll_y(previous_y, current_y)
         if self._is_following or self._active_bubble is not None:
             # Pinned to the bottom or mid-stream: never expand underfoot.
             return

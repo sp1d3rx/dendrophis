@@ -208,3 +208,30 @@ def test_collapse_message_retains_source() -> None:
     assert isinstance(line, CollapsedHistoryLine)
     assert line.source is message
     assert line.is_expanded is False
+
+
+@pytest.mark.asyncio
+async def test_scrollbar_tracks_scroll_position() -> None:
+    """Regression: ChatView.watch_scroll_y must delegate to the base watcher.
+
+    Widget.watch_scroll_y moves the vertical scrollbar and refreshes scroll
+    rendering; overriding it without super() freezes the scrollbar while the
+    content scrolls underneath.
+    """
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(60, 12)) as pilot:
+        await pilot.pause()
+        await _add_messages(pilot, chat_view, 20)
+        await pilot.pause()
+
+        # Scroll to a middle position and let layout settle.
+        chat_view.scroll_to(y=10, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+
+        scrollbar = chat_view.vertical_scrollbar
+        assert scrollbar is not None, "no vertical scrollbar on ChatView"
+        assert round(scrollbar.position) == round(chat_view.scroll_offset.y), (
+            f"scrollbar at {scrollbar.position} but viewport at {chat_view.scroll_offset.y}"
+        )
