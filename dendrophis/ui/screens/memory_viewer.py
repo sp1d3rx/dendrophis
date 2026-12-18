@@ -688,8 +688,3 @@ class MemoryViewerScreen(ModalScreen[None]):
             self._cancel_edit()
             return
         self.dismiss()
-        edit_panel = self.query_one("#detail-edit-panel", Vertical)
-        if not edit_panel.has_class("hidden"):
-            self._cancel_edit()
-            return
-        self.dismiss()
