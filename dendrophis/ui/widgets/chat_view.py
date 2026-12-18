@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from textual.containers import VerticalScroll
+from textual.geometry import Size
 from textual.message import Message
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
@@ -98,10 +99,8 @@ class ChatView(VerticalScroll):
         self._expand_pending = False
         # Same de-dup latch for the scroll-down re-collapse pass.
         self._recollapse_pending = False
-        # Pre-hydration viewport snapshot for scroll anchoring across the
-        # expand pass: sources that grew above the reader are measured after
-        # layout settles and their delta added to the scroll offset.
-        self._anchor_widgets_above: list[Widget] = []
+        # Pre-hydration scroll position; the expand pass measures above-viewport
+        # growth synchronously and compensates in the same callback.
         self._anchor_scroll_before = 0.0
 
     def _throttled_scroll_end(self) -> None:
@@ -352,34 +351,42 @@ class ChatView(VerticalScroll):
         # summaries for multi-row messages. Only growth ABOVE the viewport top
         # shifts the content the user is reading; growth below the fold should
         # leave their position untouched (they stay near the bottom of what
-        # has hydrated, with the newly revealed content waiting below). The
-        # expand pass records which lines grew above the reader; we measure
-        # their real height delta once layout settles and compensate by it.
+        # has hydrated, with the newly revealed content waiting below).
+        # The expand pass measures each expanded widget's real height
+        # synchronously (get_content_height — no layout pass needed) and the
+        # scroll correction is applied IN THIS SAME CALLBACK, so there is no
+        # intermediate frame showing the uncorrected position (the old
+        # measure-after-layout approach produced a visible half-second hitch).
         self._anchor_scroll_before = self.scroll_offset.y
-        expanded_above = self._expand_collapsed_in_view()
-        if not expanded_above:
-            return
-        # virtual_size is layout-cached, so the growth is NOT visible inside
-        # this callback: anchor on the next refresh once layout has settled.
-        self._anchor_widgets_above = expanded_above
-        self.call_after_refresh(self._anchor_after_expand)
-
-    def _anchor_after_expand(self) -> None:
-        """Restore the pre-hydration viewport position after layout settles.
-
-        Runs one refresh after the expand pass. Adds only the growth that
-        occurred above the viewport top (content above the reader moved down;
-        the scroll offset must follow it). Growth below the viewport is left
-        uncompensated so the reader stays near the bottom of the hydrated
-        region instead of being shoved down into it.
-        """
-        widgets_above = self._anchor_widgets_above
-        scroll_before = self._anchor_scroll_before
-        self._anchor_widgets_above = []
-        growth_above = sum(widget.size.height - 1 for widget in widgets_above if widget.is_mounted)
+        growth_above = self._expand_collapsed_in_view()
         if growth_above <= 0:
             return
-        self.scroll_to(y=scroll_before + growth_above, animate=False)
+        self.scroll_to(y=self._anchor_scroll_before + growth_above, animate=False)
+
+    def _measure_widget_height(self, widget: Widget) -> int:
+        """Synchronous content height of a freshly mounted widget.
+
+        widget.size is layout-cached and reads 0 until the next layout pass,
+        which is too late for scroll anchoring. get_content_height renders the
+        widget and computes its height directly; margins are added because the
+        container layout spaces children by margin-box height.
+        """
+        try:
+            # Mirror Textual's own auto-height layout call (widget.py: _arrange):
+            # container is the viewport minus the widget's margins, width is the
+            # content width. get_content_height already returns the margin-box
+            # height (verified: settled region.height matches it exactly), so do
+            # NOT add margins again — that double-counts and corrupts the
+            # deque walk's above/below-viewport classification.
+            margins = widget.styles.margin
+            horizontal_margin = margins.left + margins.right
+            return widget.get_content_height(
+                container=Size(self.size.width - horizontal_margin, self.size.height),
+                viewport=self.size,
+                width=self.size.width - horizontal_margin,
+            )
+        except Exception:
+            return 0
 
     def _schedule_recollapse_at_bottom(self) -> None:
         """Queue a re-collapse pass once the viewport is back at the bottom.
@@ -436,13 +443,14 @@ class ChatView(VerticalScroll):
         the only growth that shifts what the reader is looking at and so must
         be compensated in the scroll offset. Growth at or below the top (the
         line being hydrated, and everything further down) is left alone: the
-        reader stays near the bottom of the hydrated region. Real heights are
-        not measurable until layout settles, so the caller measures them on
-        the next refresh.
+        reader stays near the bottom of the hydrated region. Heights are
+        measured synchronously per expansion (get_content_height) so the
+        caller can correct the scroll position in the same callback — no
+        intermediate frame at the uncorrected position.
         """
         visible_top = self.scroll_offset.y
         content_y = 0
-        expanded_above: list[Widget] = []
+        growth_above = 0
         for entry in list(self._message_widgets):
             if not isinstance(entry, CollapsedHistoryLine):
                 content_y += self._content_row_height(entry)
@@ -452,24 +460,30 @@ class ChatView(VerticalScroll):
             # scrolled past it (content_y <= visible_top), so scrolling all the
             # way to the top still expands the oldest collapsed message.
             if not entry.is_expanded and entry.source is not None and content_y <= visible_top:
+                source = entry.source
                 self._expand_line(entry)
                 # A line at content_y < visible_top sits above the reader; its
                 # growth pushes everything below it (including the viewport)
                 # down and must be compensated. A line at content_y >= visible_top
                 # is the one being hydrated: its growth lands below the reader.
-                if content_y < visible_top and entry.source is not None:
-                    expanded_above.append(entry.source)
+                if content_y < visible_top and source is not None:
+                    growth_above += max(0, self._measure_widget_height(source) - row_height)
             content_y += row_height
-        return expanded_above
+        return growth_above
 
     def _content_row_height(self, child: Widget) -> int:
-        """Best-effort content-space height of a fully-mounted message widget.
+        """Content-space height of a fully-mounted message widget.
 
-        Uses the widget's measured size when layout has produced one; falls
-        back to a single row for unmeasured widgets so the running offset never
-        under-counts and expands the wrong line.
+        Must match the margin-box height layout actually reserves (content +
+        vertical margins), not widget.size.height — Textual reports size as the
+        content box only, so using it under-counts every message by its margins
+        and corrupts the deque walk's above/below-viewport classification.
+        Falls back to a single row for unmeasured widgets so the running offset
+        never under-counts and expands the wrong line.
         """
-        measured = child.size.height if child.is_mounted else 0
+        if not child.is_mounted:
+            return 1
+        measured = self._measure_widget_height(child)
         return measured if measured > 0 else 1
 
     def _expand_line(self, line: CollapsedHistoryLine) -> None:
