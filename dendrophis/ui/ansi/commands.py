@@ -344,7 +344,8 @@ class AnsiCommands:
             self._error("Memory associations are not available (no memory store).")
             return
         # Association runs SQLite + embedding queries; keep the UI thread free.
-        surfaced_association = await asyncio.to_thread(self._session.recall_memory, hint_text or "recall request")
+        # Empty hint passes through raw; the orchestrator resolves it to the last user message.
+        surfaced_association = await asyncio.to_thread(self._session.recall_memory, hint_text)
         if surfaced_association is None:
             self._info("No memories to surface right now.")
             return

@@ -229,9 +229,13 @@ class Session:
             self._cancel_flag.set()
 
     def recall_memory(self, trigger: str = "") -> MemoryAssociationEvent | None:
-        """Force a memory association right now; returns the surfaced event or None."""
+        """Force a memory association right now; returns the surfaced event or None.
+
+        Empty triggers are resolved by the orchestrator (last user message), not
+        replaced with a meta string here.
+        """
         if self._chat:
-            return self._chat._surface_association(trigger or "recall request")
+            return self._chat._surface_association(trigger)
         return None
 
     def get_understanding_stats(self) -> dict[str, Any]:

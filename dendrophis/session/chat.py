@@ -178,13 +178,18 @@ class ChatOrchestrator:
 
         Used for /recall; mirrors the organic per-turn surfacing path (context
         append, event emit, surface log) so verdicts and panels see it too.
+        An empty trigger resolves to the last user message — a meta trigger like
+        "recall request" would deterministically match memories *about* memory
+        behavior. With no user turns yet, an empty trigger flows through to the
+        generator's random-association path.
         Returns None when no generator exists or nothing could be surfaced.
         """
         if self.association_generator is None:
             self._log("Memory recall requested but no association generator is configured")
             return None
+        effective_trigger = trigger.strip() or self._last_user_message_text()
         try:
-            association = self.association_generator._generate_association(trigger)
+            association = self.association_generator._generate_association(effective_trigger)
         except Exception as association_error:
             self._log(f"Memory recall failed: {association_error}")
             return None
@@ -193,6 +198,16 @@ class ChatOrchestrator:
             return None
         self._record_surfaced_association(association)
         return association
+
+    def _last_user_message_text(self) -> str:
+        """Most recent user message content, for empty /recall triggers."""
+        for message in reversed(getattr(self.context, "messages", []) or []):
+            if message.get("role") != "user":
+                continue
+            content = message.get("content", "")
+            if isinstance(content, str) and content.strip():
+                return content
+        return ""
 
     def _record_surfaced_association(self, association: MemoryAssociationEvent) -> None:
         """Single recording path for surfaced memories: context, event, log, session list."""

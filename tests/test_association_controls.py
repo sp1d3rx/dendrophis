@@ -126,6 +126,54 @@ def test_force_recall_surfaces_association_and_appends_context():
     assert isinstance(bus.events[0], MemoryAssociationEvent)
 
 
+def test_empty_recall_trigger_uses_last_user_message():
+    """Empty /recall must associate against the last user message, not a meta trigger.
+
+    Regression: handlers substituted the literal string 'recall request', which
+    deterministically matched memories about recall/memory behavior instead of
+    whatever the session was actually about.
+    """
+    seen_triggers: list[str] = []
+
+    class _TriggerCapturingGenerator:
+        def _generate_association(self, trigger: str):
+            seen_triggers.append(trigger)
+            return
+
+    context = _ContextSpy()
+    context.messages = [
+        {"role": "system", "content": "you are dex"},
+        {"role": "user", "content": "[2026-12-17 23:00] fix the scroll latch"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "[2026-12-17 23:10] now the tool pairing bug"},
+    ]
+    orchestrator = _orchestrator(
+        association_generator=_TriggerCapturingGenerator(), event_bus=_BusSpy(), context=context
+    )
+
+    orchestrator._surface_association("")
+
+    assert seen_triggers == ["[2026-12-17 23:10] now the tool pairing bug"]
+
+
+def test_empty_recall_trigger_without_user_messages_stays_empty():
+    """Fresh session with no user turns: pass empty trigger through (random association path)."""
+    seen_triggers: list[str] = []
+
+    class _TriggerCapturingGenerator:
+        def _generate_association(self, trigger: str):
+            seen_triggers.append(trigger)
+            return
+
+    orchestrator = _orchestrator(
+        association_generator=_TriggerCapturingGenerator(), event_bus=_BusSpy(), context=_ContextSpy()
+    )
+
+    orchestrator._surface_association("   ")
+
+    assert seen_triggers == [""]
+
+
 def test_force_recall_without_generator_is_noop():
     orchestrator = _orchestrator(association_generator=None)
 
@@ -151,6 +199,7 @@ def test_recall_request_event_routes_to_orchestrator():
 class _ContextSpy:
     def __init__(self) -> None:
         self.appended_system: list[str] = []
+        self.messages: list[dict] = []
 
     def append_system(self, text: str) -> None:
         self.appended_system.append(text)

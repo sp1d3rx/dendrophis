@@ -632,8 +632,8 @@ async def test_ansi_recall_command_registered_and_forces_association(tmp_path: P
         assert recall_calls == ["some hint"]
         assert "sticky latch regression" in output_buffer.getvalue()
         await ansi_app._handle_slash_command("/recall")
-        # Empty hint falls back to the generic trigger, matching the orchestrator default.
-        assert recall_calls == ["some hint", "recall request"]
+        # Empty hint passes through raw; the orchestrator resolves it to the last user message.
+        assert recall_calls == ["some hint", ""]
     finally:
         ansi_app._events.unsubscribe_all()
         ansi_app._event_bus.shutdown(wait=False)
