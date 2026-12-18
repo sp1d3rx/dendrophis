@@ -97,6 +97,19 @@ def test_tool_summary_includes_argument_snippet() -> None:
     assert "README.md" in summary, f"tool summary dropped its argument snippet: {summary}"
 
 
+def test_tool_summary_strips_rich_markup() -> None:
+    """_format_tool_args returns Rich markup; the plain-text collapsed line must not leak tags."""
+    from dendrophis.ui.widgets.chat.collapsed_history import _summarize
+    from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+
+    tool_widget = ToolResultMessage(tool_name="bash", arguments='{"command": "rg -n foo"}', content="ok")
+
+    summary = _summarize(tool_widget)
+    assert "[cyan]" not in summary, f"markup leaked: {summary!r}"
+    assert "[/cyan]" not in summary, f"markup leaked: {summary!r}"
+    assert "rg -n foo" in summary
+
+
 def test_assistant_summary_uses_clean_text_for_finalized_bubble() -> None:
     """Regression: finalized bubbles keep text in _clean_text, not _clean_parts.
 

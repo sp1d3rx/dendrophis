@@ -60,15 +60,24 @@ def _summarize_system_message(widget: SystemMessage | ErrorMessage) -> str:
     return f"⚙ {_clip(str(widget.render()))}"
 
 
+def _strip_markup(markup_text: str) -> str:
+    """Render Rich markup to plain text (CollapsedHistoryLine is markup=False)."""
+    from rich.markup import render
+
+    return render(markup_text).plain
+
+
 def _summarize_tool_result(widget: ToolResultMessage) -> str:
     # Mirror the full widget's label: tool name plus a compact argument snippet,
     # so collapsed history reads "🔧 read README.md" rather than a bare "🔧 read".
+    # _format_tool_args returns Rich markup; strip it because the collapsed line
+    # renders as plain text (otherwise [cyan] tags leak literally).
     from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 
     tool_name = getattr(widget, "_tool_name", "") or "tool"
     arguments = getattr(widget, "_arguments", "") or ""
     result_content = getattr(widget, "_content", "") or ""
-    arg_snippet = _format_tool_args(tool_name, arguments, result_content).strip()
+    arg_snippet = _strip_markup(_format_tool_args(tool_name, arguments, result_content)).strip()
     if arg_snippet:
         return f"🔧 {tool_name}{arg_snippet}"
     return f"🔧 {tool_name}"
