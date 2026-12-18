@@ -6,12 +6,15 @@ and renders markdown segments with inline tool status lines.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 
+from rich.markdown import Markdown as RichMarkdown
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
+from textual.widgets import Static
 from textual.widgets.markdown import MarkdownFence
 
 from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
@@ -73,13 +76,20 @@ class AssistantMessage(Vertical):
 
     def __init__(self, model_id: str = "", loading: bool = True) -> None:
         super().__init__()
-        self._markdown = CustomMarkdown("")
+        # Segments render through a plain Static holding a Rich Markdown
+        # renderable while streaming (cheap sync updates; the Rich render cost
+        # lands on one paint per flush instead of a full widget-tree rebuild).
+        # finalize() swaps each segment for a full CustomMarkdown tree so the
+        # finished message keeps copy buttons and link handling.
+        self._markdown: Static | CustomMarkdown = Static("")
         # All markdown segments (one per text chunk between tool calls)
-        self._markdown_segments: list[CustomMarkdown] = [self._markdown]
+        self._markdown_segments: list[Static | CustomMarkdown] = [self._markdown]
         # Text across ALL segments (used for copy-all)
         self._all_parts: list[str] = []
         # Text for the CURRENT segment only
         self._clean_parts: list[str] = []
+        # Character count of the current segment, for the adaptive render throttle
+        self._clean_char_count = 0
         self._clean_text = ""
         self._model_id = model_id
         self._has_reasoning = False
@@ -148,26 +158,30 @@ class AssistantMessage(Vertical):
     # ── Text rendering ────────────────────────────────────────────────────────
 
     def _render_clean(self) -> None:
-        """Render accumulated text for the current segment to markdown."""
-        current_text = _clean_latex_shorthand("".join(self._clean_parts))
-        if current_text:
-            self.run_worker(self._render_and_announce(current_text), group="md_render", exclusive=True)
+        """Render accumulated text for the current segment to markdown.
 
-    async def _render_and_announce(self, rendered_text: str) -> None:
-        """Update the markdown segment, then notify the chat to re-check follow.
-
-        Markdown rendering is asynchronous: the bubble grows only when the
-        worker finishes, which can be after any synchronous follow check.
-        Announcing completion lets ChatView follow the new height.
+        Synchronous: Static.update just swaps the renderable, so there is no
+        in-flight worker for the next flush to cancel (the old exclusive
+        worker group let 50ms flushes cancel each other mid-render on long
+        responses, freezing the display until the stream paused). The Rich
+        render cost lands on the single paint that follows the update.
         """
-        await self._markdown.update(rendered_text)
-        self.post_message(self.ContentRevealed())
+        current_text = _clean_latex_shorthand("".join(self._clean_parts))
+        if current_text and isinstance(self._markdown, Static):
+            self._markdown.update(RichMarkdown(current_text))
+            self.post_message(self.ContentRevealed())
 
     def _schedule_render(self) -> None:
-        """Schedule a markdown render, throttled to every 50 ms."""
+        """Schedule a render, throttled adaptively to the segment size.
+
+        A Rich render costs roughly 30-120ms depending on segment size, so
+        the interval grows with the accumulated text: a fixed 50ms throttle
+        saturates the frame budget once a segment grows past a few KB.
+        """
         if not self._render_pending:
             self._render_pending = True
-            self.set_timer(0.05, self._do_throttled_render)
+            interval = min(0.05 + 0.02 * (self._clean_char_count / 1024), 1.5)
+            self.set_timer(interval, self._do_throttled_render)
 
     def _do_throttled_render(self) -> None:
         """Perform the actual render, but skip if finalize() already ran."""
@@ -384,6 +398,7 @@ class AssistantMessage(Vertical):
         self._text_since_last_thought = True
         self._clean_parts.append(text)
         self._all_parts.append(text)
+        self._clean_char_count += len(text)
         self._token_count += 1
         self._schedule_render()
 
@@ -402,7 +417,7 @@ class AssistantMessage(Vertical):
             # Freeze current markdown and create new segment for post-thought text
             self._freeze_current_segment()
             new_bubble = ThoughtBubble()
-            new_md = CustomMarkdown("")
+            new_md = Static("")
             self._markdown_segments.append(new_md)
             self._markdown = new_md
             # Mount thought bubble then new markdown, both after current content
@@ -421,14 +436,9 @@ class AssistantMessage(Vertical):
 
     def _freeze_current_segment(self) -> None:
         """Flush pending text into the active markdown and reset the part buffer."""
-        current_text = "".join(self._clean_parts).strip()
-        if current_text:
-            self.run_worker(
-                self._render_and_announce(_clean_latex_shorthand(current_text)),
-                group="md_render",
-                exclusive=True,
-            )
+        self._render_clean()
         self._clean_parts = []
+        self._clean_char_count = 0
 
     def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
         """Mount a placeholder status line for a tool call that is still streaming arguments."""
@@ -445,7 +455,7 @@ class AssistantMessage(Vertical):
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status
 
-        new_md = CustomMarkdown("")
+        new_md = Static("")
         self._markdown_segments.append(new_md)
         self._markdown = new_md
 
@@ -519,7 +529,7 @@ class AssistantMessage(Vertical):
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status
 
-        new_md = CustomMarkdown("")
+        new_md = Static("")
         self._markdown_segments.append(new_md)
         self._markdown = new_md
 
@@ -559,7 +569,45 @@ class AssistantMessage(Vertical):
         remaining_text = _clean_latex_shorthand("".join(self._clean_parts)).strip()
 
         async def _update_and_inject() -> None:
-            if remaining_text:
+            # Wait for pending segment mounts to settle so the swap anchors
+            # exist (replay and streaming call start/deltas/finish
+            # synchronously, so segment mounts can still be in flight here).
+            for _ in range(50):
+                if not any(
+                    isinstance(segment, Static) and segment.parent is None for segment in self._markdown_segments
+                ):
+                    break
+                if not self.is_attached:
+                    return  # bubble detached mid-finalize (e.g. flattened); nothing to swap
+                await asyncio.sleep(0.01)
+
+            # Swap streaming segment Statics for full Markdown widgets so the
+            # finished message keeps copy buttons and link handling. Streaming
+            # renders through cheap Rich renderables; the widget tree is built
+            # once here, at turn end.
+            swapped_current = False
+            for index, segment in enumerate(self._markdown_segments):
+                if not isinstance(segment, Static) or segment.parent is None:
+                    continue
+                if segment is self._markdown:
+                    source = remaining_text
+                    swapped_current = True
+                else:
+                    content = segment.content
+                    if isinstance(content, RichMarkdown):
+                        source = content.markup
+                    elif isinstance(content, str):
+                        source = content
+                    else:
+                        source = ""
+                markdown_widget = CustomMarkdown("")
+                await self.mount(markdown_widget, before=segment)
+                await segment.remove()
+                await markdown_widget.update(source)
+                self._markdown_segments[index] = markdown_widget
+                if segment is self._markdown:
+                    self._markdown = markdown_widget
+            if remaining_text and not swapped_current and isinstance(self._markdown, CustomMarkdown):
                 await self._markdown.update(remaining_text)
             # Inject copy buttons into every markdown segment
             for markdown_widget in self._markdown_segments:
