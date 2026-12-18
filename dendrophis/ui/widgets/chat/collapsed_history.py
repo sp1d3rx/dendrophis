@@ -1,0 +1,84 @@
+"""Collapsed-history rendering for ChatView.
+
+Long conversations mount hundreds of child widgets (each with its own Textual
+MessagePump task), and every layout pass reconciles all of them — the source
+of sluggishness in very long sessions. Rather than evicting old messages
+outright, ChatView collapses them beyond a keep-window into a single dim
+summary line per message. Scrolling up past the newest messages re-expands
+the most recently collapsed entry so the user can read it in full.
+"""
+
+from __future__ import annotations
+
+from textual.widgets import Static
+
+from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
+from dendrophis.ui.widgets.chat.message_widgets import UserMessage
+from dendrophis.ui.widgets.chat.system_widgets import ErrorMessage, SystemMessage
+from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+
+# Messages within this many of the newest are kept fully rendered.
+KEEP_WINDOW = 8
+
+# How many leading characters of a collapsed summary before truncation.
+SUMMARY_MAX_CHARS = 80
+
+
+class CollapsedHistoryLine(Static):
+    """One-line dim summary standing in for a collapsed message."""
+
+    DEFAULT_CSS = """
+    CollapsedHistoryLine {
+        height: auto;
+        margin: 0;
+        padding: 0 1;
+        color: $text-muted;
+        text-style: dim;
+    }
+    """
+
+    def __init__(self, summary_text: str) -> None:
+        super().__init__(summary_text, markup=False)
+
+
+def _summarize_user_message(widget: UserMessage) -> str:
+    return f"👤 You: {_clip(widget._text)}"
+
+
+def _summarize_assistant_message(widget: AssistantMessage) -> str:
+    # Accumulated raw text lives in _clean_parts (joined on render); fall back to
+    # a generic label when the bubble is empty (still streaming, nothing yet).
+    body_text = "".join(getattr(widget, "_clean_parts", []) or [])
+    if body_text.strip():
+        return f"🤖 Assistant: {_clip(body_text)}"
+    model_label = widget._model_id.split("/")[-1] if widget._model_id else "assistant"
+    return f"🤖 {model_label}: (message)"
+
+
+def _summarize_system_message(widget: SystemMessage | ErrorMessage) -> str:
+    return f"⚙ {_clip(str(widget.render()))}"
+
+
+def _summarize_tool_result(widget: ToolResultMessage) -> str:
+    tool_name = getattr(widget, "_tool_name", "") or "tool"
+    return f"🔧 {tool_name}"
+
+
+def _summarize(widget) -> str:
+    """Build a one-line summary for any mounted message widget."""
+    if isinstance(widget, UserMessage):
+        return _summarize_user_message(widget)
+    if isinstance(widget, AssistantMessage):
+        return _summarize_assistant_message(widget)
+    if isinstance(widget, (SystemMessage, ErrorMessage)):
+        return _summarize_system_message(widget)
+    if isinstance(widget, ToolResultMessage):
+        return _summarize_tool_result(widget)
+    return "(message)"
+
+
+def _clip(text: str) -> str:
+    single_line = " ".join(text.split())
+    if len(single_line) <= SUMMARY_MAX_CHARS:
+        return single_line
+    return single_line[:SUMMARY_MAX_CHARS].rstrip() + "…"

@@ -15,6 +15,11 @@ from textual.containers import VerticalScroll
 from textual.message import Message
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
+from dendrophis.ui.widgets.chat.collapsed_history import (
+    KEEP_WINDOW,
+    CollapsedHistoryLine,
+    _summarize,
+)
 from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 from dendrophis.ui.widgets.chat.message_widgets import (
     AssistantLabel,
@@ -264,17 +269,54 @@ class ChatView(VerticalScroll):
             self._follow_prompt = None
             prompt_to_hide.remove()
 
+    def _collapse_old_messages(self) -> None:
+        """Collapse messages beyond the keep-window into single summary lines.
+
+        Keeps the newest KEEP_WINDOW messages fully rendered; older ones are
+        replaced in place by a CollapsedHistoryLine so the mounted widget count
+        stays bounded regardless of session length (the source of long-session
+        lag: every mounted child gets its own layout pass and MessagePump task).
+        The tracking deque is rebuilt so it references the live collapsed lines,
+        not the removed full widgets.
+        """
+        messages = list(self._message_widgets)
+        if len(messages) <= KEEP_WINDOW:
+            return
+
+        collapse_count = len(messages) - KEEP_WINDOW
+        collapsed_prefix: list[Widget] = []
+        for widget in messages[:collapse_count]:
+            if isinstance(widget, CollapsedHistoryLine):
+                collapsed_prefix.append(widget)
+                continue
+            summary_text = _summarize(widget)
+            collapsed_line = CollapsedHistoryLine(summary_text)
+            # Mount the summary line immediately before the old widget, then
+            # remove the old one — preserves scroll order (no Widget.replace in
+            # Textual 8.x).
+            self.mount(collapsed_line, before=widget)
+            widget.remove()
+            collapsed_prefix.append(collapsed_line)
+
+        self._message_widgets = deque(
+            [*collapsed_prefix, *messages[collapse_count:]],
+            maxlen=self._max_scrollback,
+        )
+
     def _evict_if_needed(self) -> None:
-        """Remove oldest messages if we've exceeded the scrollback limit."""
+        """Collapse old messages, then hard-drop the oldest past the scrollback cap."""
+        self._collapse_old_messages()
         while len(self._message_widgets) >= self._max_scrollback:
             oldest = self._message_widgets.popleft()
             oldest.remove()
 
     def _mount_message(self, widget: Widget, *, force: bool) -> None:
-        """Evict if needed, mount, track in the deque, and follow the bottom."""
+        """Collapse/evict if needed, mount, track in the deque, and follow the bottom."""
         self._evict_if_needed()
         self.mount(widget)
         self._message_widgets.append(widget)
+        # Collapse after appending so the keep-window counts the incoming message.
+        self._collapse_old_messages()
         self._follow_scroll_end(force=force)
 
     def add_user_message(self, text: str) -> None:
