@@ -284,7 +284,7 @@ class CachingConfig(ConfigModel):
     # ──────────────────────────────────────────────────────────────────────
     # Primer (project memory) feature controls
     # ──────────────────────────────────────────────────────────────────────
-    pr_enabled: bool = True  # Enable/disable primer saving/loading entirely
+    pr_enabled: bool = False  # Enable/disable primer saving/loading entirely (off by default)
     # User-configured fnmatch filters for files kept out of the primer, layered
     # on top of the built-in noise patterns in dendrophis.memory.project.
     # Patterns match the full project-relative path or just the basename.
