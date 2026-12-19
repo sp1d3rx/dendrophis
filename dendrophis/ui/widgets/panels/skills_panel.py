@@ -108,7 +108,7 @@ class SkillsPanel(TextPanel):
 
         all_skill_names = manager.list_skills()
         if not all_skill_names:
-            return "[dim]No skills found[/dim]"
+            return f"[dim]No skills found in {escape(str(manager.skills_dir))}[/dim]"
 
         active_skill_names = [name for name in all_skill_names if manager.is_active(name)]
         active_name_set = set(active_skill_names)
@@ -131,4 +131,6 @@ class SkillsPanel(TextPanel):
             else:
                 display_lines.append(f"[#6c7086]○[/] {escape(skill_name)}")
             self._line_skills.append(skill_name)
+        display_lines.append(f"[dim]{escape(str(manager.skills_dir))}[/dim]")
+        self._line_skills.append(None)
         return "\n".join(display_lines)

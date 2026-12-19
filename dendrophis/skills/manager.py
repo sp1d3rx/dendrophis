@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ruamel.yaml import YAML
 
 logger = logging.getLogger(__name__)
+
+USER_SKILLS_DIR = Path.home() / ".config" / "dendrophis" / "skills"
+"""Per-user skills directory; survives any install method (repo, pip, uv tool)."""
+
+BUNDLED_SKILLS_DIR = Path(__file__).resolve().parent
+"""Skills shipped inside the package; used to seed USER_SKILLS_DIR on first run."""
+
+BUNDLED_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+"""Helper scripts referenced by skills via the {{scripts_dir}} placeholder."""
 
 
 @dataclass(frozen=True)
@@ -20,6 +30,26 @@ class Skill:
     description: str
     raw_content: str
     aliases: tuple[str, ...] = ()
+
+
+def ensure_user_skills_dir(target: Path | None = None) -> Path:
+    """Return the per-user skills directory, seeding bundled skills on first run.
+
+    An existing directory is left untouched so users can edit or delete skills
+    freely. If seeding fails (e.g. read-only home), fall back to the bundled
+    package directory so skills still load read-only.
+    """
+    dest = target if target is not None else USER_SKILLS_DIR
+    if dest.is_dir():
+        return dest
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for md_file in sorted(BUNDLED_SKILLS_DIR.glob("*.md")):
+            shutil.copy2(md_file, dest / md_file.name)
+    except OSError:
+        logger.warning("Cannot seed user skills dir %s; falling back to bundled skills", dest)
+        return BUNDLED_SKILLS_DIR
+    return dest
 
 
 @dataclass
@@ -139,7 +169,7 @@ class SkillManager:
             return ""
 
         instructions = ["\n# Active Skills Instructions\n"]
-        scripts_dir = str(self.skills_dir.parent / "scripts")
+        scripts_dir = str(BUNDLED_SCRIPTS_DIR)
         for skill in self.active_skills.values():
             parts = skill.raw_content.split("---", 2)
             if len(parts) >= 3:

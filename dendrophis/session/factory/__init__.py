@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from pathlib import Path
 
 from dendrophis.caching.understanding import UnderstandingPhaseDetector
 from dendrophis.config.loader import ConfigLoader
@@ -24,7 +23,7 @@ from dendrophis.session.primer import PrimerManager
 from dendrophis.session.session import Session
 from dendrophis.session.subagents import SubagentBootstrapper
 from dendrophis.session.tools import SessionToolExecutor
-from dendrophis.skills.manager import SkillManager
+from dendrophis.skills.manager import SkillManager, ensure_user_skills_dir
 from dendrophis.tools import ToolExecutor, create_builtin_registry
 
 
@@ -79,7 +78,7 @@ class SessionFactory:
             )
 
         # 3. Skills
-        skill_manager = SkillManager(Path(__file__).parent.parent.parent / "skills")
+        skill_manager = SkillManager(ensure_user_skills_dir())
         skill_manager.load_skills()
 
         # 4. Tools

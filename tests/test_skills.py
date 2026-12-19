@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from dendrophis.skills.manager import SkillManager
+from dendrophis.skills.manager import (
+    BUNDLED_SCRIPTS_DIR,
+    BUNDLED_SKILLS_DIR,
+    SkillManager,
+    ensure_user_skills_dir,
+)
 
 
 @pytest.fixture
@@ -106,5 +111,26 @@ def test_scripts_dir_placeholder_expanded(skills_dir: Path) -> None:
     manager = SkillManager(skills_dir)
     manager.load_skills()
     assert manager.activate("seo-audit")
-    expected = str(skills_dir.parent / "scripts")
+    expected = str(BUNDLED_SCRIPTS_DIR)
     assert f"python3 {expected}/seo/onpage_review.py" in manager.get_instructions()
+
+
+def test_ensure_user_skills_dir_seeds_bundled_skills(tmp_path: Path) -> None:
+    dest = tmp_path / "skills"
+    result = ensure_user_skills_dir(dest)
+
+    assert result == dest
+    bundled_names = {p.name for p in BUNDLED_SKILLS_DIR.glob("*.md")}
+    assert bundled_names
+    assert {p.name for p in dest.glob("*.md")} == bundled_names
+
+
+def test_ensure_user_skills_dir_leaves_existing_dir_untouched(tmp_path: Path) -> None:
+    dest = tmp_path / "skills"
+    dest.mkdir()
+    _write_skill(dest, "my-skill.md", "---\nname: mine\ndescription: x\n---\n\nBody\n")
+
+    result = ensure_user_skills_dir(dest)
+
+    assert result == dest
+    assert [p.name for p in dest.glob("*.md")] == ["my-skill.md"]

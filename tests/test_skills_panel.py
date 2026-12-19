@@ -32,7 +32,7 @@ def test_skills_panel_no_manager() -> None:
 def test_skills_panel_no_skills(tmp_path: Path) -> None:
     session = MagicMock()
     session.skill_manager = _build_manager(tmp_path)
-    assert _build_panel(session).render_value() == "[dim]No skills found[/dim]"
+    assert _build_panel(session).render_value() == f"[dim]No skills found in {tmp_path}[/dim]"
 
 
 def test_skills_panel_none_active(tmp_path: Path) -> None:
