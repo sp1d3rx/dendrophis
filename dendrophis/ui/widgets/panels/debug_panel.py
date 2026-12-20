@@ -6,6 +6,7 @@ import asyncio
 import threading
 
 from dendrophis.events import EventBus
+from dendrophis.events.diagnostics import start_loop_backlog_probe
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 
@@ -39,7 +40,49 @@ class DebugPanel(TextPanel):
         if prompt_tokens is not None:
             lines.append(f"prompt:   {prompt_tokens:,}")
             lines.append(f"compl:    {completion_tokens:,}")
+        lines.extend(self._backlog_lines())
+        slow_line = self._slowest_handler_line()
+        if slow_line is not None:
+            lines.append(slow_line)
         return "\n".join(lines)
+
+    def _slowest_handler_line(self) -> str | None:
+        """Worst handler by max duration — attributes loop lag to a handler."""
+        handler_stats = getattr(self._event_bus, "handler_stats", None)
+        if handler_stats is None:
+            return None
+        try:
+            rows = handler_stats()
+        except Exception:
+            return None
+        if not rows:
+            return None
+        worst = rows[0]
+        return f"slow:    {worst['handler']} {worst['max_ms']:.1f}ms (x{worst['count']})"
+
+    def _backlog_lines(self) -> list[str]:
+        """Event-loop dispatch pressure: ready-deque depth and callback lag.
+
+        Lazily starts the (idempotent) backlog probe on first render; values
+        accumulate for the process lifetime, so late-opened panels still see
+        the worst backlog observed since startup.
+        """
+        try:
+            probe = start_loop_backlog_probe(self._event_bus)
+            snapshot = probe.snapshot()
+        except Exception:
+            return []
+        ready_latest = snapshot["ready_latest"]
+        ready_max = snapshot["ready_max"]
+        lag_max_ms = snapshot["lag_max_ms"]
+        if isinstance(ready_latest, int) and ready_latest >= 0:
+            ready_text = f"{ready_latest} (max {ready_max})"
+        else:
+            ready_text = "n/a"
+        return [
+            f"loop q:   {ready_text}",
+            f"lag max:  {lag_max_ms:.1f}ms",
+        ]
 
     def _count_loop_tasks(self) -> int:
         """Task count on the event bus loop, when one is attached."""
