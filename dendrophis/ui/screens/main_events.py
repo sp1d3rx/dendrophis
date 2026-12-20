@@ -314,7 +314,7 @@ class MainScreenEventHandler:
 
         def _push_if_active() -> None:
             if request_id is not None:
-                cancelled = self._cancelled_request_ids()
+                cancelled = MainScreenEventHandler._cancelled_request_ids(self)
                 if request_id in cancelled:
                     cancelled.remove(request_id)
                     return
@@ -356,7 +356,7 @@ class MainScreenEventHandler:
         if isinstance(screen, confirmation_screen_types) and screen.request_id == event.request_id:
             self.app.pop_screen()
             return
-        cancelled = self._cancelled_request_ids()
+        cancelled = MainScreenEventHandler._cancelled_request_ids(self)
         if event.request_id not in cancelled:
             cancelled.append(event.request_id)
 
