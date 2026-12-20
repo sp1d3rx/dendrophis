@@ -438,3 +438,57 @@ def test_prune_adjusts_token_count_incrementally() -> None:
     assert stats["tokens_reclaimed"] > 0
     assert context.token_count == before - stats["tokens_reclaimed"]
     assert recount_calls == []
+
+
+@pytest.mark.anyio
+async def test_compact_clears_read_hashes_even_if_later_round_fails() -> None:
+    """If round 1 compacts context.messages and round 2 fails, read hashes must not remain stale."""
+    from dendrophis.events import ErrorEvent
+
+    call_count = 0
+
+    class FailOnSecondRoundLLM:
+        async def stream_chat(self, messages, tools=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                yield TextDeltaEvent(delta="round 1 summary")
+            else:
+                yield ErrorEvent(message="upstream failure on round 2")
+
+    config = DendrophisConfig(llm=LLMConfig(context_limit=200, compaction_threshold=0.5))
+    context = ContextManager(config)
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        *[{"role": role, "content": "x" * 400} for _turn_index in range(12) for role in ("user", "assistant")],
+    ]
+    context._read_file_hashes["/tmp/compacted.py"] = "stale_hash"
+    context.recalculate_tokens()
+
+    with pytest.raises(RuntimeError, match="upstream failure on round 2"):
+        await compact(context, FailOnSecondRoundLLM())
+
+    assert call_count == 2
+    assert context._read_file_hashes == {}
+
+
+def test_prune_invalidates_raw_read_hashes_for_non_file_read_tools() -> None:
+    """Pruning a glob/list_dir tool result must clear _raw_read_hashes so re-running returns fresh output."""
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    glob_output = json.dumps({"files": [f"file_{file_index}.py" for file_index in range(40)], "count": 40})
+    context.append_user("objective")
+    context.append_assistant("searching")
+    context.append_tool_result("call_glob_1", "glob", glob_output)
+    for turn_index in range(16):
+        context.append_user(f"recent {turn_index}")
+
+    assert context._raw_read_hashes
+
+    stats = prune(context)
+    assert stats["tool_results_stubbed"] == 1
+    assert context._raw_read_hashes == {}
+
+    context.append_tool_result("call_glob_2", "glob", glob_output)
+    assert "unchanged_since_last_read" not in context.messages[-1]["content"]

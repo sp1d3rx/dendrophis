@@ -50,10 +50,19 @@ def _coerce_value(value: Any, target: Any) -> Any:
         if not isinstance(value, dict):
             return {}
         _, value_hint = get_args(target)
-        return {key: _coerce_value(entry_value, value_hint) for key, entry_value in value.items()}
+        coerced_mapping: dict[Any, Any] = {}
+        for key, entry_value in value.items():
+            if entry_value is None and not _allows_none(value_hint):
+                raise ValueError(f"Null value not allowed for mapping entry {key!r}")
+            coerced_mapping[key] = _coerce_value(entry_value, value_hint)
+        return coerced_mapping
 
-    if dataclasses.is_dataclass(target) and isinstance(target, type) and isinstance(value, dict):
-        return from_dict(target, value)
+    if dataclasses.is_dataclass(target) and isinstance(target, type):
+        if isinstance(value, dict):
+            return from_dict(target, value)
+        if isinstance(value, target):
+            return value
+        raise ValueError(f"Expected mapping for {target.__name__}, got {type(value).__name__}")
 
     return value
 

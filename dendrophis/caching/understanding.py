@@ -106,5 +106,7 @@ def should_cache_understanding_block(messages: list[dict[str, Any]], checkpoint_
     Returns:
         True if block should be cached (enough turns have passed since checkpoint)
     """
+    if checkpoint_turn < 0:
+        return False
     # (we want to keep recent context mutable)
     return message_count >= checkpoint_turn + 3

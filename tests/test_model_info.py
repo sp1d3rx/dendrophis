@@ -105,3 +105,24 @@ async def test_fetch_models_fallback_copies_extra_dicts() -> None:
     assert result[0].extra is not WELL_KNOWN_MODELS[0].extra
     result[0].extra["injected"] = True
     assert "injected" not in WELL_KNOWN_MODELS[0].extra
+
+
+def test_model_info_from_api_handles_null_fields_safely() -> None:
+    """Null metadata fields (max_tokens, tags, supported_features, supported_parameters) must not crash."""
+    model_info = ModelInfo.from_api(
+        {
+            "id": "custom/unknown-model",
+            "context_length": "unknown",
+            "supported_parameters": None,
+            "metadata": {
+                "max_tokens": None,
+                "tags": None,
+                "supported_features": None,
+            },
+        }
+    )
+    assert model_info.context_window == 0
+    assert model_info.max_completion_tokens == 0
+    assert model_info.is_text_generation is False
+    assert model_info.supports_tools is False
+    assert model_info.supports_caching is False

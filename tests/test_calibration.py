@@ -307,3 +307,66 @@ async def test_calibrate_model_cache_control_success_marks_caching_supported():
         )
         assert caps.supports_caching is True  # cache_control probe got a 200
         assert caps.rejected_params == []
+
+
+def test_extract_capabilities_handles_null_numeric_fields() -> None:
+    """Null context_length/max_tokens at top level must not crash and should fall back to nested metadata."""
+    caps = extract_capabilities_from_metadata(
+        {
+            "id": "null-fields-model",
+            "context_length": None,
+            "max_tokens": None,
+            "metadata": {
+                "context_length": 65536,
+                "max_tokens": 8192,
+            },
+        }
+    )
+    assert caps.context_window == 65536
+    assert caps.max_tokens == 8192
+
+
+def test_override_store_handles_null_entries_and_collections() -> None:
+    """Null YAML collections or corrupt single entries must not crash load() or is_param_rejected()."""
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        override_file_path = Path(temporary_directory) / "model_overrides.yaml"
+        override_file_path.write_text(
+            "models:\n"
+            "  broken-model: null\n"
+            "  valid-model:\n"
+            "    model_id: valid-model\n"
+            "    rejected_params: null\n"
+            "    test_errors: null\n",
+            encoding="utf-8",
+        )
+        override_store = ModelOverrideStore(path=override_file_path)
+        loaded_valid = override_store.get("valid-model")
+        assert loaded_valid is not None
+        assert loaded_valid.rejected_params == []
+        assert loaded_valid.test_errors == {}
+        assert override_store.get("broken-model") is None
+        assert is_param_rejected("valid-model", "reasoning_effort", store=override_store) is False
+
+
+@respx.mock
+@pytest.mark.anyio
+async def test_calibrate_model_preserves_status_code_on_plain_text_400() -> None:
+    """A non-JSON HTTP 400 error body must still be recorded as a 400 rejection, not inconclusive."""
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        override_store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("https://api.openai.com/v1/models").respond(
+            status_code=200, json={"data": [{"id": "plain-err-model"}]}
+        )
+        respx.post("https://api.openai.com/v1/chat/completions").respond(
+            status_code=400,
+            content=b"Bad Request: unsupported parameter",
+        )
+        caps = await calibrate_model(
+            model_id="plain-err-model",
+            base_url="https://api.openai.com/v1",
+            api_key="test-key",
+            force=True,
+            store=override_store,
+        )
+        assert "reasoning_effort" in caps.rejected_params
+        assert "Bad Request: unsupported parameter" in caps.test_errors["reasoning_effort"]

@@ -332,6 +332,10 @@ class ContextManager:
         for file_block in self._file_tracker.all_file_blocks():
             if file_block.message_index < 0:
                 continue
+            if file_block.message_index in removed_indices:
+                file_block.message_index = -1
+                file_block.cached = False
+                continue
             removals_before = sum(1 for removed_index in removed_indices if removed_index < file_block.message_index)
             file_block.message_index -= removals_before
 

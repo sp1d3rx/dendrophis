@@ -119,7 +119,7 @@ class ConfigLoader:
 
     @classmethod
     def load(cls, config_path: str | None = None) -> ConfigLoadResult:
-        is_explicit_config = config_path is not None or "DENDROPHIS_CONFIG" in os.environ
+        is_explicit_config = config_path is not None or bool(os.environ.get("DENDROPHIS_CONFIG"))
         candidate_paths = [Path(config_path)] if config_path else _config_search_paths()
         if is_explicit_config:
             expanded: list[Path] = []
@@ -144,6 +144,8 @@ class ConfigLoader:
 
         yaml_parser = _make_yaml()
         disk_raw = yaml_parser.load(resolved_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(disk_raw, dict):
+            raise ValueError(f"Config file must contain a YAML mapping: {resolved_path}")
         effective_raw, system_prompt_source = _build_effective_dict(disk_raw)
         config = DendrophisConfig.from_dict(effective_raw)
         loader = cls(
@@ -157,31 +159,37 @@ class ConfigLoader:
     def save(self, new_yaml_text: str | None = None) -> None:
         """Persist current config to disk, optionally replacing from raw YAML text."""
         yaml_parser = _make_yaml()
-        if new_yaml_text is not None:
-            parsed_raw = yaml_parser.load(new_yaml_text) or {}
-            self._raw = parsed_raw
+        candidate_raw = (yaml_parser.load(new_yaml_text) or {}) if new_yaml_text is not None else self._raw
+        if not isinstance(candidate_raw, dict):
+            raise ValueError("Config must be a YAML mapping")
+
+        effective_raw, system_prompt_source = _build_effective_dict(candidate_raw)
+        validated_config = DendrophisConfig.from_dict(effective_raw)
 
         buffer = io.StringIO()
-        yaml_parser.dump(self._raw, buffer)
+        yaml_parser.dump(candidate_raw, buffer)
         self._path.write_text(buffer.getvalue(), encoding="utf-8")
         ensure_secure_file(self._path)
 
-        effective_raw, self.system_prompt_source = _build_effective_dict(self._raw)
-        self.config = DendrophisConfig.from_dict(effective_raw)
+        self._raw = candidate_raw
+        self.system_prompt_source = system_prompt_source
+        self.config = validated_config
 
     def reload(self) -> None:
         """Re-read config file from disk and re-validate."""
         yaml_parser = _make_yaml()
         disk_raw = yaml_parser.load(self._path.read_text(encoding="utf-8")) or {}
+        if not isinstance(disk_raw, dict):
+            raise ValueError(f"Config file must contain a YAML mapping: {self._path}")
+        effective_raw, system_prompt_source = _build_effective_dict(disk_raw)
+        validated_config = DendrophisConfig.from_dict(effective_raw)
         self._raw = disk_raw
-        effective_raw, self.system_prompt_source = _build_effective_dict(disk_raw)
-        self.config = DendrophisConfig.from_dict(effective_raw)
+        self.system_prompt_source = system_prompt_source
+        self.config = validated_config
 
     def set_llm_value(self, key: str, value: Any) -> None:
         """Update a single key under ``llm`` in the on-disk YAML config and save."""
-        llm_map = self._raw.setdefault("llm", {})
-        llm_map[key] = value
-        self.save()
+        self.set_config_value(["llm", key], value)
 
     def set_config_value(self, keys: list[str], value: Any) -> None:
         """Update a nested key (e.g. ``["caching", "primer_exclude_patterns"]``)
@@ -189,6 +197,7 @@ class ConfigLoader:
         when missing or not a mapping."""
         if not keys:
             raise ValueError("set_config_value requires at least one key")
+        previous_raw = copy.deepcopy(self._raw)
         current_map = self._raw
         for key in keys[:-1]:
             existing = current_map.get(key)
@@ -197,7 +206,11 @@ class ConfigLoader:
                 current_map[key] = existing
             current_map = existing
         current_map[keys[-1]] = value
-        self.save()
+        try:
+            self.save()
+        except Exception:
+            self._raw = previous_raw
+            raise
 
     @property
     def raw_yaml(self) -> str:

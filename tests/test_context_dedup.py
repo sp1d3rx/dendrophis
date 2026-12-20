@@ -247,3 +247,21 @@ def test_tool_policy_sets_populated_from_base_tool_metadata() -> None:
         + len(context_manager._PATH_MUTATING_TOOL_NAMES)
         + len(context_manager._BLANKET_INVALIDATING_TOOL_NAMES)
     )
+
+
+def test_remove_messages_with_prefix_invalidates_removed_file_block() -> None:
+    """Removing a message that owns a tracked FileBlock must unmark it rather than pointing at a neighbor."""
+    config = DendrophisConfig()
+    context = ContextManager(config)
+
+    context.append_file("target.py", "print('hello')")
+    context.append_user("follow-up question")
+    tracked_index = context.get_file_tracker().get_file_message_index("target.py")
+    assert tracked_index >= 0
+    context.get_file_tracker().mark_cacheable("target.py")
+
+    message_prefix = context.messages[tracked_index]["content"][:20]
+    removed_count = context.remove_messages_with_prefix(message_prefix)
+    assert removed_count == 1
+    assert context.get_file_tracker().get_file_message_index("target.py") == -1
+    assert "target.py" not in context.get_file_tracker().list_cached_files()

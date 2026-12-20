@@ -112,3 +112,51 @@ def test_set_config_value_writes_nested_key_and_roundtrips(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="at least one key"):
         loader.set_config_value([], "nope")
+
+
+def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) -> None:
+    """Invalid YAML on save() or reload() must not overwrite the file on disk or corrupt loader state."""
+    config_file_path = tmp_path / "config.yaml"
+    original_yaml = "llm:\n  model: original-model\n"
+    config_file_path.write_text(original_yaml, encoding="utf-8")
+
+    loader = ConfigLoader.load(str(config_file_path)).loader
+
+    for bad_yaml, expected_pattern in (
+        ("- not-a-mapping\n", "YAML mapping"),
+        ("ui: dark\n", "Expected mapping for UIConfig"),
+        ("mcp_servers:\n  broken:\n", "Null value not allowed"),
+        ("mcp_servers:\n  broken:\n    enabled: true\n", "Either command or url"),
+    ):
+        with pytest.raises(ValueError, match=expected_pattern):
+            loader.save(new_yaml_text=bad_yaml)
+        assert config_file_path.read_text(encoding="utf-8") == original_yaml
+        assert loader.config.llm.model == "original-model"
+
+    config_file_path.write_text("- corrupted-on-disk\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML mapping"):
+        loader.reload()
+    assert loader.config.llm.model == "original-model"
+
+
+def test_set_llm_value_handles_null_llm_section(tmp_path: Path) -> None:
+    """set_llm_value must succeed even when the YAML file has an empty `llm:` section."""
+    config_file_path = tmp_path / "config.yaml"
+    config_file_path.write_text("llm:\n", encoding="utf-8")
+
+    loader = ConfigLoader.load(str(config_file_path)).loader
+    loader.set_llm_value("model", "new-model")
+
+    assert loader.config.llm.model == "new-model"
+    assert ConfigLoader.load(str(config_file_path)).config.llm.model == "new-model"
+
+
+def test_empty_dendrophis_config_env_falls_back_to_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty DENDROPHIS_CONFIG env var must be treated as unset, not as a missing explicit path."""
+    monkeypatch.setenv("DENDROPHIS_CONFIG", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    load_result = ConfigLoader.load()
+    assert load_result.path == tmp_path / ".config" / "dendrophis" / "config.yaml"
+    assert load_result.path.exists()

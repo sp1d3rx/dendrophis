@@ -108,10 +108,15 @@ class ModelCapabilities:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelCapabilities:
         """Create from dictionary."""
+        rejected_params = data.get("rejected_params")
+        requires_params = data.get("requires_params")
+        test_results = data.get("test_results")
+        test_errors = data.get("test_errors")
+        raw_metadata = data.get("raw_metadata")
         return cls(
-            model_id=data.get("model_id", ""),
+            model_id=data.get("model_id") or "",
             provider=data.get("provider"),
-            context_window=data.get("context_window", 0),
+            context_window=data.get("context_window") or 0,
             max_tokens=data.get("max_tokens"),
             supports_streaming=data.get("supports_streaming", True),
             supports_tools=data.get("supports_tools", True),
@@ -120,11 +125,11 @@ class ModelCapabilities:
             supports_prompt_cache=data.get("supports_prompt_cache", False),
             supports_prompt_cache_key=data.get("supports_prompt_cache_key", False),
             supports_vlm=data.get("supports_vlm", False),
-            rejected_params=data.get("rejected_params", []),
-            requires_params=data.get("requires_params", []),
-            test_results=data.get("test_results", {}),
-            test_errors=data.get("test_errors", {}),
-            raw_metadata=data.get("raw_metadata", {}),
+            rejected_params=list(rejected_params) if isinstance(rejected_params, list) else [],
+            requires_params=list(requires_params) if isinstance(requires_params, list) else [],
+            test_results=dict(test_results) if isinstance(test_results, dict) else {},
+            test_errors=dict(test_errors) if isinstance(test_errors, dict) else {},
+            raw_metadata=dict(raw_metadata) if isinstance(raw_metadata, dict) else {},
         )
 
     def get_recommended_config(self) -> dict[str, Any]:
@@ -225,9 +230,15 @@ class ModelOverrideStore:
             yaml_parser = _new_yaml(safe=True)
             with open(self.path, encoding="utf-8") as file_handle:
                 data = yaml_parser.load(file_handle) or {}
-            self._overrides = {
-                model_id: ModelCapabilities.from_dict(cap_data) for model_id, cap_data in data.get("models", {}).items()
-            }
+            models_section = data.get("models") if isinstance(data, dict) else None
+            if isinstance(models_section, dict):
+                self._overrides = {
+                    model_id: ModelCapabilities.from_dict(cap_data)
+                    for model_id, cap_data in models_section.items()
+                    if isinstance(cap_data, dict)
+                }
+            else:
+                self._overrides = {}
         except Exception as load_error:
             logger.warning("Failed to load model overrides: %s", load_error)
             self._overrides = {}
@@ -380,17 +391,29 @@ def extract_capabilities_from_metadata(metadata: dict[str, Any]) -> ModelCapabil
     context_window = 0
     for source in (metadata, nested_meta):
         for key in ("context_length", "max_input_tokens", "max_model_len"):
-            if key in source:
-                context_window = int(source[key])
+            raw_context = source.get(key)
+            if raw_context is None or isinstance(raw_context, bool):
+                continue
+            try:
+                parsed_context = int(raw_context)
+            except (ValueError, TypeError):
+                continue
+            if parsed_context > 0:
+                context_window = parsed_context
                 break
         if context_window:
             break
 
     max_tokens = None
     for source in (metadata, nested_meta):
-        if "max_tokens" in source:
-            max_tokens = int(source["max_tokens"])
+        raw_max_tokens = source.get("max_tokens")
+        if raw_max_tokens is None or isinstance(raw_max_tokens, bool):
+            continue
+        try:
+            max_tokens = int(raw_max_tokens)
             break
+        except (ValueError, TypeError):
+            continue
 
     supports_vlm = _metadata_indicates_vlm(metadata) or _metadata_indicates_vlm(nested_meta)
 
@@ -427,6 +450,19 @@ def _metadata_indicates_vlm(metadata: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 # Validation Tests
 # ---------------------------------------------------------------------------
+
+
+def _extract_http_error_message(response: httpx.Response) -> str:
+    """Extract a readable error message from an HTTP error response without crashing on non-JSON bodies."""
+    if not response.text:
+        return ""
+    try:
+        error_data = response.json()
+    except ValueError:
+        return response.text[:200]
+    if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict):
+        return str(error_data["error"].get("message") or response.text[:200])
+    return response.text[:200]
 
 
 async def check_parameter_support(
@@ -471,13 +507,7 @@ async def check_parameter_support(
         response = await client.post(url, json=payload, headers=headers, timeout=15.0)
         if response.status_code in (200, 201):
             return True, None
-        error_data = response.json() if response.text else {}
-        error_msg = (
-            error_data.get("error", {}).get("message", response.text[:200])
-            if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict)
-            else response.text[:200]
-        )
-        return False, error_msg
+        return False, _extract_http_error_message(response)
     except Exception as test_error:
         return False, str(test_error)
 
@@ -513,13 +543,7 @@ async def _probe_param_status(
         response = await client.post(url, json=payload, headers=headers, timeout=15.0)
         if response.status_code in (200, 201):
             return True, response.status_code, None
-        error_data = response.json() if response.text else {}
-        error_msg = (
-            error_data.get("error", {}).get("message", response.text[:200])
-            if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict)
-            else response.text[:200]
-        )
-        return False, response.status_code, error_msg
+        return False, response.status_code, _extract_http_error_message(response)
     except Exception as probe_error:
         return False, None, str(probe_error)
 
@@ -564,13 +588,7 @@ async def _probe_vlm_status(
         response = await client.post(url, json=payload, headers=headers, timeout=120.0)
         if response.status_code in (200, 201):
             return True, response.status_code, None
-        error_data = response.json() if response.text else {}
-        error_msg = (
-            error_data.get("error", {}).get("message", response.text[:200])
-            if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict)
-            else response.text[:200]
-        )
-        return False, response.status_code, error_msg
+        return False, response.status_code, _extract_http_error_message(response)
     except Exception as probe_error:
         return False, None, str(probe_error)
 

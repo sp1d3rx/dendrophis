@@ -106,6 +106,16 @@ def supports_prompt_cache_key_by_id(model_id: str) -> bool:
     return any(pattern in low for pattern in prompt_cache_families)
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Parse an integer metadata field safely, returning default for None or invalid values."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
+
+
 # ---------------------------------------------------------------------------
 # ModelInfo — metadata for a single model returned by the /v1/models endpoint
 # ---------------------------------------------------------------------------
@@ -154,7 +164,8 @@ class ModelInfo:
             return not any(pattern in low_id for pattern in exclude_patterns)
 
         metadata = self.extra.get("metadata") or {}
-        tags = [str(tag).lower() for tag in metadata.get("tags", [])]
+        raw_tags = metadata.get("tags") or []
+        tags = [str(tag).lower() for tag in raw_tags] if isinstance(raw_tags, list) else []
         if any(tag in tags for tag in ("reasoning", "prompt_cache", "roleplay", "chat", "text")):
             return True
 
@@ -261,18 +272,23 @@ class ModelInfo:
         if supports_tools_by_id(self.id):
             return True
         metadata = self.extra.get("metadata") or {}
-        supported_features = metadata.get("supported_features", [])
-        supported_params = self.extra.get("supported_parameters", [])
-        if any(feature in supported_features for feature in ("tools", "tool_use", "function_calling")):
+        supported_features = metadata.get("supported_features") or []
+        supported_params = self.extra.get("supported_parameters") or []
+        if isinstance(supported_features, list) and any(
+            feature in supported_features for feature in ("tools", "tool_use", "function_calling")
+        ):
             return True
-        return any(param_name in supported_params for param_name in ("tools", "tool_choice"))
+        return isinstance(supported_params, list) and any(
+            param_name in supported_params for param_name in ("tools", "tool_choice")
+        )
 
     @property
     def supports_caching(self) -> bool:
         if supports_caching_by_id(self.id):
             return True
         metadata = self.extra.get("metadata") or {}
-        tags = [str(tag).lower() for tag in metadata.get("tags", [])]
+        raw_tags = metadata.get("tags") or []
+        tags = [str(tag).lower() for tag in raw_tags] if isinstance(raw_tags, list) else []
         return "prompt_cache" in tags
 
     @property
@@ -293,10 +309,10 @@ class ModelInfo:
             or 0
         )
         return cls(
-            id=data.get("id", ""),
-            context_window=int(context_length),
-            max_completion_tokens=int(metadata.get("max_tokens", 0)),
-            owned_by=data.get("owned_by", ""),
+            id=str(data.get("id") or ""),
+            context_window=_safe_int(context_length, 0),
+            max_completion_tokens=_safe_int(metadata.get("max_tokens"), 0),
+            owned_by=str(data.get("owned_by") or ""),
             type=str(data.get("type") or ""),
             extra=data,
         )

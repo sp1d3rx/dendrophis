@@ -480,6 +480,7 @@ async def compact(context: ContextManager, llm: LLMClient, enable_caching: bool 
 
         context.messages = [*messages[:start], summary_message, *messages[end:]]
         context.recalculate_tokens()
+        context.clear_read_hashes()
         total_compacted += len(compactable)
         kept_recent = len(context.messages) - start - 1
         compacted_any = True
@@ -496,8 +497,6 @@ async def compact(context: ContextManager, llm: LLMClient, enable_caching: bool 
         if event_bus:
             event_bus.publish(CompactionFailedEvent(reason=reason))
         return {"compacted": False, "reason": reason}
-
-    context.clear_read_hashes()
 
     tokens_reclaimed = max(0, original_token_count - context.token_count)
     if event_bus:
@@ -626,7 +625,7 @@ def prune(context: ContextManager) -> dict[str, Any]:
                 if read_path:
                     pruned_read_paths.append(read_path)
 
-    if pruned_read_paths:
+    if pruned_read_paths or tool_results_stubbed:
         context.invalidate_pruned_reads(pruned_read_paths)
     if tokens_reclaimed:
         context.token_count = max(0, context.token_count - tokens_reclaimed)

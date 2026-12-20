@@ -121,7 +121,12 @@ class FileBlockTracker:
         index_shift = inserted_count - removed_count
         for file_block in self._files.values():
             if file_block.message_index >= 0:
-                file_block.message_index += index_shift
+                rebased_index = file_block.message_index + index_shift
+                if rebased_index < 0:
+                    file_block.message_index = -1
+                    file_block.cached = False
+                else:
+                    file_block.message_index = rebased_index
 
     def list_cached_files(self) -> list[str]:
         """Return list of currently cached files."""

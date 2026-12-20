@@ -113,6 +113,31 @@ def test_understanding_detector_instances_are_independent():
     assert d2._last_user_message_types == []
 
 
+def test_should_cache_understanding_block_false_when_not_established():
+    """Unestablished understanding (checkpoint_turn == -1) must never report cacheable."""
+    from dendrophis.caching.understanding import should_cache_understanding_block
+
+    assert should_cache_understanding_block([], checkpoint_turn=-1, message_count=10) is False
+    assert should_cache_understanding_block([], checkpoint_turn=5, message_count=7) is False
+    assert should_cache_understanding_block([], checkpoint_turn=5, message_count=8) is True
+
+
+def test_shift_message_indexes_invalidates_blocks_shifted_below_zero():
+    """Shifting a tracked file block below index 0 must mark it untracked (-1) and uncached."""
+    tracker = FileBlockTracker()
+    tracker.track_file("early.py", "print(1)", turn=1, message_index=1)
+    tracker.track_file("later.py", "print(2)", turn=1, message_index=5)
+    tracker.mark_cacheable("early.py")
+    tracker.mark_cacheable("later.py")
+
+    tracker.shift_message_indexes(removed_count=3, inserted_count=0)
+
+    assert tracker.get_file_message_index("early.py") == -1
+    assert "early.py" not in tracker.list_cached_files()
+    assert tracker.get_file_message_index("later.py") == 2
+    assert "later.py" in tracker.list_cached_files()
+
+
 if __name__ == "__main__":
     print("Testing Phase 1 token caching implementation...\n")
 
