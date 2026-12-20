@@ -219,4 +219,7 @@ Provide a plan with steps, agent assignments, dependencies, and risk assessment.
 async def execute(request: SubagentRequest) -> SubagentResponse:
     """Execute planner task using default handler instance."""
     handler = PlannerHandler()
-    return await handler.execute(request)
+    try:
+        return await handler.execute(request)
+    finally:
+        await handler.aclose()

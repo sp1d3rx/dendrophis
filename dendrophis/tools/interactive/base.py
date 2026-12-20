@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 class InteractiveBaseTool(BaseTool):
     """Base class handling event-waiting and approval boilerplate for interactive tools."""
 
+    APPROVAL_TIMEOUT_SECONDS = 300.0
+
     def __init__(
         self,
         event_bus: IEventBus,
@@ -23,7 +25,7 @@ class InteractiveBaseTool(BaseTool):
     ) -> None:
         super().__init__()
         self._base_tool = base_tool
-        self._pending_approvals: dict[str, asyncio.Event] = {}
+        self._pending_approvals: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._approval_results: dict[str, bool] = {}
         self._event_bus = event_bus
         self._preview_type = preview_type
@@ -66,6 +68,24 @@ class InteractiveBaseTool(BaseTool):
         return self._base_tool.file_path_params
 
     @property
+    def reads_files(self) -> bool:
+        return self._base_tool.reads_files
+
+    @property
+    def blanket_invalidates_files(self) -> bool:
+        return self._base_tool.blanket_invalidates_files
+
+    @property
+    def permission_controlled(self) -> bool:
+        return self._base_tool.permission_controlled
+
+    def execution_timeout(self, arguments: dict[str, Any]) -> float | None:
+        base_timeout = self._base_tool.execution_timeout(arguments)
+        if self.silent:
+            return base_timeout
+        return max(self.APPROVAL_TIMEOUT_SECONDS, base_timeout or 0.0)
+
+    @property
     def requires_confirmation(self) -> bool:
         return self._base_tool.requires_confirmation
 
@@ -79,17 +99,29 @@ class InteractiveBaseTool(BaseTool):
 
     def _handle_approval_event(self, event: Any) -> None:
         """Callback for when an approval event is received from the event bus."""
-        if event.request_id in self._pending_approvals:
-            self._approval_results[event.request_id] = event.approved
-            self._pending_approvals[event.request_id].set()
+        pending = self._pending_approvals.get(event.request_id)
+        if pending is None:
+            return
+        target_loop, approval_event = pending
+        self._approval_results[event.request_id] = event.approved
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is target_loop:
+            approval_event.set()
+        elif not target_loop.is_closed():
+            target_loop.call_soon_threadsafe(approval_event.set)
 
     async def _wait_for_approval(self, request_id: str, proposal_event: Any) -> bool:
         """Publish a proposal event and wait for human approval."""
         approval_event = asyncio.Event()
-        self._pending_approvals[request_id] = approval_event
+        running_loop = asyncio.get_running_loop()
+        self._pending_approvals[request_id] = (running_loop, approval_event)
         self._event_bus.publish(proposal_event)
         try:
-            await asyncio.wait_for(approval_event.wait(), timeout=300.0)
+            await asyncio.wait_for(approval_event.wait(), timeout=self.APPROVAL_TIMEOUT_SECONDS)
+            return self._approval_results.pop(request_id, False)
         finally:
             self._pending_approvals.pop(request_id, None)
-        return self._approval_results.pop(request_id, False)
+            self._approval_results.pop(request_id, None)

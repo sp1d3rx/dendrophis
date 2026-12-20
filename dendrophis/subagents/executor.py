@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -107,6 +108,18 @@ class SubagentExecutor:
             )
             return ExecutionResult(success=is_successful, response=response)
 
+        except asyncio.CancelledError:
+            self._record_status(task_id, "failed")
+            self._emit(
+                SubagentTaskFinishedEvent(
+                    task_id=task_id,
+                    agent_name=agent,
+                    success=False,
+                    result=None,
+                    error_message="Cancelled",
+                )
+            )
+            raise
         except Exception as subagent_execution_error:
             error_message = str(subagent_execution_error)
             self._record_status(task_id, "failed")

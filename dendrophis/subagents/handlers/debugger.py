@@ -171,4 +171,7 @@ Provide a diagnosis with root cause, location, reproduction steps, error analysi
 async def execute(request: SubagentRequest) -> SubagentResponse:
     """Execute debugging task using default handler instance."""
     handler = DebuggerHandler()
-    return await handler.execute(request)
+    try:
+        return await handler.execute(request)
+    finally:
+        await handler.aclose()

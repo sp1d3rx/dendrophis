@@ -83,6 +83,13 @@ class ToolExecutor:
             call_arguments = {}
             if tool_call.arguments and tool_call.arguments.strip():
                 call_arguments = json.loads(tool_call.arguments)
+            if not isinstance(call_arguments, dict):
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    name=tool_call.name,
+                    content=json.dumps({"error": "Invalid JSON arguments: expected a JSON object"}),
+                    success=False,
+                )
 
             # Execute the tool
             raw_result = await tool.execute(**call_arguments)

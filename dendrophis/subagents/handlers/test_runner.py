@@ -111,6 +111,17 @@ class TestRunnerHandler:
                 full_output=True,
             )
 
+            if "error" in result and "returncode" not in result:
+                return SubagentResponse(
+                    agent="test-runner",
+                    task_id=request.task_id,
+                    status="failure",
+                    result={
+                        "error": result["error"],
+                        "summary": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "error": 0},
+                    },
+                )
+
             output = result.get("stdout", "") + "\n" + result.get("stderr", "")
             returncode = result.get("returncode", 1)
 
@@ -250,7 +261,7 @@ class TestRunnerHandler:
         summary["error"] = int(error_match.group(1)) if error_match else 0
         summary["total"] = sum(summary.values()) - summary["total"]
 
-        failure_pattern = r"FAILED\s+([\w/\.]+::\w+)\s*-\s*(.+?)(?=\n\n|\nFAILED|\Z)"
+        failure_pattern = r"FAILED\s+(\S+)\s*-\s*(.+?)(?=\n\n|\nFAILED|\Z)"
         for match in re.finditer(failure_pattern, output, re.DOTALL):
             test_name = match.group(1)
             error_text = match.group(2).strip()
@@ -265,7 +276,7 @@ class TestRunnerHandler:
                 }
             )
 
-        error_pattern = r"ERROR\s+([\w/\.]+)\s*-\s*(.+?)(?=\n\n|\nERROR|\Z)"
+        error_pattern = r"ERROR\s+(\S+)\s*-\s*(.+?)(?=\n\n|\nERROR|\Z)"
         failures.extend(
             [
                 {

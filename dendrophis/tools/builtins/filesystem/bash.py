@@ -109,6 +109,7 @@ class BashTool(BaseTool):
                 shell=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=timeout_seconds,
             )
 
@@ -129,6 +130,6 @@ class BashTool(BaseTool):
                 "categories": [effect.category.value for effect in simulation.effects if hasattr(effect, "category")],
             }
         except subprocess.TimeoutExpired:
-            return {"error": f"Command timed out after {timeout}ms"}
+            return {"error": f"Command timed out after {effective_timeout}ms"}
         except Exception as exception_error:
             return {"error": str(exception_error)}

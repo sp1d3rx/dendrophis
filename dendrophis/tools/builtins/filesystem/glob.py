@@ -32,7 +32,10 @@ def _is_excluded_dir(dirname: str) -> bool:
 
 def _matches_glob(relative_posix: str, filename: str, pattern: str) -> bool:
     """Match a POSIX relative path against standard glob/rglob patterns."""
-    normalized = pattern.lstrip("./")
+    normalized = pattern
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
     if not normalized:
         return True
     if normalized.startswith("**/"):

@@ -269,4 +269,7 @@ class CodeReviewerHandler:
 async def execute(request: SubagentRequest) -> SubagentResponse:
     """Entry point for code reviewer subagent."""
     handler = CodeReviewerHandler()
-    return await handler.execute(request)
+    try:
+        return await handler.execute(request)
+    finally:
+        await handler.aclose()

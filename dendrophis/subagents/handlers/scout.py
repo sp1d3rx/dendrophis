@@ -205,4 +205,7 @@ class ScoutHandler:
 async def execute(request: SubagentRequest) -> SubagentResponse:
     """Execute a scout task using a default handler instance."""
     handler = ScoutHandler()
-    return await handler.execute(request)
+    try:
+        return await handler.execute(request)
+    finally:
+        await handler.aclose()

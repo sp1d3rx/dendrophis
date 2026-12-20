@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import difflib
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -81,8 +82,14 @@ class EditFunctionTool(BaseTool):
             if not path.is_file():
                 return {"error": f"Not a file: {file_path}"}
 
+            if not new_source.strip():
+                return {
+                    "error": "New source cannot be empty",
+                    "hint": "Provide a complete function definition",
+                }
+
             try:
-                ast.parse(new_source, filename="<new_source>")
+                ast.parse(textwrap.dedent(new_source), filename="<new_source>")
             except SyntaxError as exc:
                 return {
                     "error": f"New source has syntax errors: {exc}",
