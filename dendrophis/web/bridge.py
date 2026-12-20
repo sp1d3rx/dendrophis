@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 # (unbounded). After this many seconds the send is abandoned and the client dropped.
 _SEND_TIMEOUT_S = 10.0
 _MAX_TRACKED_FILES = 500
+_STREAM_FLUSH_INTERVAL_S = 0.03
+_CLIENT_QUEUE_MAX = 512
+_STATE_SNAPSHOT_EVENT_TYPES = frozenset({"SUBAGENT_STATE", "FILESYSTEM_CHANGE", "TOOL_TIMELINE", "SESSION_STATS"})
 
 _FILE_TOOL_ACTIONS: dict[str, str] = {
     "read": "accessed",
@@ -128,11 +131,15 @@ class EventBridge:
         self._state_lock = threading.RLock()
         self._subscriptions: list[Subscription] = []
         self._clients: set[Any] = set()
+        self._client_queues: dict[Any, deque[str]] = {}
+        self._client_send_tasks: dict[Any, asyncio.Task[Any]] = {}
         self._sse_queues: set[asyncio.Queue[str | None]] = set()
         self._history: deque[dict[str, Any]] = deque(maxlen=history_size)
+        self._state_history_entries: dict[str, dict[str, Any]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         # Keep strong refs to in-flight send tasks so they aren't GC'd mid-send.
         self._send_tasks: set[asyncio.Task[Any]] = set()
+        self._stream_flush_handle: asyncio.TimerHandle | None = None
 
         # State tracking for visualization graphs & file trees
         self._subagents: dict[str, dict[str, Any]] = {
@@ -152,9 +159,13 @@ class EventBridge:
         self._active_tool_id: str | None = None
         self._stream_sequence: int = 0
         self._active_thought_stream_id: str | None = None
-        self._active_thought_text: str = ""
+        self._active_thought_parts: list[str] = []
+        self._pending_thought_deltas: list[str] = []
+        self._active_thought_entry: dict[str, Any] | None = None
         self._active_response_stream_id: str | None = None
-        self._active_response_text: str = ""
+        self._active_response_parts: list[str] = []
+        self._pending_response_deltas: list[str] = []
+        self._active_response_entry: dict[str, Any] | None = None
 
         self._session_stats: dict[str, Any] = {
             "model": initial_model,
@@ -238,6 +249,7 @@ class EventBridge:
 
     def get_snapshot(self) -> list[dict[str, Any]]:
         """Return initial graph, file, stats, timeline, and memory states plus recent event history."""
+        self._flush_pending_stream_deltas(dispatch=False)
         now_iso = datetime.now(UTC).isoformat()
         with self._state_lock:
             initial_states = [
@@ -294,18 +306,28 @@ class EventBridge:
                     "timestamp": now_iso,
                 },
             ]
-            return initial_states + list(self._history)
+            # Exclude coalesced state-snapshot entries from history tail because
+            # initial_states already provides fresh authoritative snapshots.
+            tail_history = [entry for entry in self._history if entry.get("type") not in _STATE_SNAPSHOT_EVENT_TYPES]
+            return initial_states + tail_history
 
     def register_client(self, websocket: Any) -> list[dict[str, Any]]:
         """Register a connected WebSocket client and return recent event history."""
         with contextlib.suppress(RuntimeError):
             self._loop = asyncio.get_running_loop()
         self._clients.add(websocket)
+        self._client_queues.setdefault(websocket, deque(maxlen=_CLIENT_QUEUE_MAX))
         return self.get_snapshot()
 
     def unregister_client(self, websocket: Any) -> None:
         """Unregister a disconnected WebSocket client."""
         self._clients.discard(websocket)
+        self._client_queues.pop(websocket, None)
+        active_task = self._client_send_tasks.pop(websocket, None)
+        if active_task is not None:
+            self._send_tasks.discard(active_task)
+            if not active_task.done():
+                active_task.cancel()
 
     def register_sse_client(self) -> tuple[asyncio.Queue[str | None], list[dict[str, Any]]]:
         """Register a Server-Sent Events client queue and return initial snapshot."""
@@ -321,29 +343,41 @@ class EventBridge:
 
     def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         """Construct a standardized event package and send to all connected clients."""
+        now_iso = datetime.now(UTC).isoformat()
         event_data = {
             "type": event_type,
             "payload": payload,
-            "timestamp": datetime.now(UTC).isoformat(),
+            "timestamp": now_iso,
         }
 
         with self._state_lock:
-            # Coalesce streaming THOUGHT_LOG deltas with the same stream_id in history
-            stream_identifier = payload.get("stream_id") if event_type == "THOUGHT_LOG" else None
-            updated_existing = False
-            if stream_identifier and self._history:
-                for history_entry in reversed(self._history):
-                    if (
-                        history_entry.get("type") == "THOUGHT_LOG"
-                        and history_entry.get("payload", {}).get("stream_id") == stream_identifier
-                    ):
-                        history_entry["payload"] = payload
-                        history_entry["timestamp"] = event_data["timestamp"]
-                        updated_existing = True
-                        break
+            if event_type in _STATE_SNAPSHOT_EVENT_TYPES:
+                # Keep at most one coalesced entry per state event type in _history
+                # so reconnect snapshots and history buffers don't accumulate redundant copies.
+                existing_state_entry = self._state_history_entries.get(event_type)
+                if existing_state_entry is not None and existing_state_entry in self._history:
+                    existing_state_entry["payload"] = payload
+                    existing_state_entry["timestamp"] = now_iso
+                else:
+                    self._history.append(event_data)
+                    self._state_history_entries[event_type] = event_data
+            else:
+                # Coalesce streaming THOUGHT_LOG deltas with the same stream_id in history
+                stream_identifier = payload.get("stream_id") if event_type == "THOUGHT_LOG" else None
+                updated_existing = False
+                if stream_identifier and self._history:
+                    for history_entry in reversed(self._history):
+                        if (
+                            history_entry.get("type") == "THOUGHT_LOG"
+                            and history_entry.get("payload", {}).get("stream_id") == stream_identifier
+                        ):
+                            history_entry["payload"] = payload
+                            history_entry["timestamp"] = now_iso
+                            updated_existing = True
+                            break
 
-            if not updated_existing:
-                self._history.append(event_data)
+                if not updated_existing:
+                    self._history.append(event_data)
 
         if not self._clients and not self._sse_queues:
             return
@@ -379,21 +413,38 @@ class EventBridge:
                     sse_queue.put_nowait(None)
 
         for client in list(self._clients):
-            try:
-                task = asyncio.create_task(self._send_with_timeout(client, message))
-            except Exception:
-                self.unregister_client(client)
-                continue
-            self._send_tasks.add(task)
-            task.add_done_callback(lambda done_task, target_client=client: self._on_send_done(target_client, done_task))
+            client_queue = self._client_queues.get(client)
+            if client_queue is None:
+                client_queue = deque(maxlen=_CLIENT_QUEUE_MAX)
+                self._client_queues[client] = client_queue
+            client_queue.append(message)
+            existing_task = self._client_send_tasks.get(client)
+            if existing_task is None or existing_task.done():
+                try:
+                    drainer_task = asyncio.create_task(self._drain_client_queue(client))
+                except Exception:
+                    self.unregister_client(client)
+                    continue
+                self._client_send_tasks[client] = drainer_task
+                self._send_tasks.add(drainer_task)
+                drainer_task.add_done_callback(
+                    lambda done_task, target_client=client: self._on_send_done(target_client, done_task)
+                )
 
-    async def _send_with_timeout(self, client: Any, message: str) -> None:
-        """Send one message to a client with a bounded wait."""
-        await asyncio.wait_for(client.send_text(message), timeout=_SEND_TIMEOUT_S)
+    async def _drain_client_queue(self, client: Any) -> None:
+        """Drain queued messages for a single client in order with bounded per-send timeout."""
+        while client in self._clients:
+            client_queue = self._client_queues.get(client)
+            if not client_queue:
+                return
+            next_message = client_queue.popleft()
+            await asyncio.wait_for(client.send_text(next_message), timeout=_SEND_TIMEOUT_S)
 
     def _on_send_done(self, client: Any, task: asyncio.Task[Any]) -> None:
-        """Done callback for a broadcast send."""
+        """Done callback for a per-client queue drainer."""
         self._send_tasks.discard(task)
+        if self._client_send_tasks.get(client) is task:
+            self._client_send_tasks.pop(client, None)
         if task.cancelled():
             return
         send_exception = task.exception()
@@ -401,12 +452,125 @@ class EventBridge:
             logger.debug("WebSocket send failed, dropping client: %s", send_exception)
             self.unregister_client(client)
 
+    def _schedule_stream_flush(self) -> None:
+        """Coalesce high-frequency token deltas into ~30ms incremental flushes."""
+        if self._stream_flush_handle is not None:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None and not running_loop.is_closed():
+            self._stream_flush_handle = running_loop.call_later(
+                _STREAM_FLUSH_INTERVAL_S,
+                self._flush_pending_stream_deltas,
+            )
+            return
+
+        target_loop = self._loop or getattr(self.event_bus, "_loop", None)
+        if target_loop is not None and not target_loop.is_closed():
+            target_loop.call_soon_threadsafe(self._schedule_stream_flush_on_loop, target_loop)
+            return
+
+        self._flush_pending_stream_deltas()
+
+    def _schedule_stream_flush_on_loop(self, target_loop: asyncio.AbstractEventLoop) -> None:
+        if self._stream_flush_handle is not None or target_loop.is_closed():
+            return
+        self._stream_flush_handle = target_loop.call_later(
+            _STREAM_FLUSH_INTERVAL_S,
+            self._flush_pending_stream_deltas,
+        )
+
+    def _flush_pending_stream_deltas(self, *, dispatch: bool = True) -> None:
+        """Flush buffered reasoning/response deltas once to history and connected clients."""
+        flush_handle = self._stream_flush_handle
+        self._stream_flush_handle = None
+        if flush_handle is not None:
+            flush_handle.cancel()
+
+        wire_messages: list[str] = []
+        now_iso = datetime.now(UTC).isoformat()
+
+        with self._state_lock:
+            has_listeners = bool(self._clients or self._sse_queues)
+            for stream_kind in ("thought", "assistant"):
+                if stream_kind == "thought":
+                    stream_id = self._active_thought_stream_id
+                    all_parts = self._active_thought_parts
+                    pending_deltas = self._pending_thought_deltas
+                    history_entry = self._active_thought_entry
+                else:
+                    stream_id = self._active_response_stream_id
+                    all_parts = self._active_response_parts
+                    pending_deltas = self._pending_response_deltas
+                    history_entry = self._active_response_entry
+
+                if not stream_id or not pending_deltas:
+                    continue
+
+                delta_chunk = "".join(pending_deltas)
+                pending_deltas.clear()
+                full_text = "".join(all_parts)
+                if len(all_parts) > 1:
+                    all_parts[:] = [full_text]
+
+                if history_entry is None or history_entry not in self._history:
+                    history_entry = {
+                        "type": "THOUGHT_LOG",
+                        "payload": {
+                            "text": full_text,
+                            "delta": delta_chunk,
+                            "stream_id": stream_id,
+                            "level": stream_kind,
+                        },
+                        "timestamp": now_iso,
+                    }
+                    self._history.append(history_entry)
+                    if stream_kind == "thought":
+                        self._active_thought_entry = history_entry
+                    else:
+                        self._active_response_entry = history_entry
+                else:
+                    history_entry["payload"] = {
+                        "text": full_text,
+                        "delta": delta_chunk,
+                        "stream_id": stream_id,
+                        "level": stream_kind,
+                    }
+                    history_entry["timestamp"] = now_iso
+
+                if dispatch and has_listeners:
+                    # Send only the incremental delta over the wire (O(1) per flush, not O(N^2)).
+                    wire_messages.append(
+                        json.dumps(
+                            {
+                                "type": "THOUGHT_LOG",
+                                "payload": {
+                                    "delta": delta_chunk,
+                                    "stream_id": stream_id,
+                                    "level": stream_kind,
+                                },
+                                "timestamp": now_iso,
+                            }
+                        )
+                    )
+
+        for serialized_message in wire_messages:
+            self._dispatch_message(serialized_message)
+
     def _reset_stream_buffers(self) -> None:
-        """Reset active thought and response stream accumulators at boundaries."""
+        """Flush pending deltas and reset active thought/response accumulators at boundaries."""
+        self._flush_pending_stream_deltas()
         self._active_thought_stream_id = None
-        self._active_thought_text = ""
+        self._active_thought_parts.clear()
+        self._pending_thought_deltas.clear()
+        self._active_thought_entry = None
         self._active_response_stream_id = None
-        self._active_response_text = ""
+        self._active_response_parts.clear()
+        self._pending_response_deltas.clear()
+        self._active_response_entry = None
 
     def _record_file_activity(
         self,
@@ -415,7 +579,7 @@ class EventBridge:
         diff_text: str = "",
         tool_name: str = "",
     ) -> None:
-        """Record file activity in tracked files and detailed metadata."""
+        """Record file activity in tracked files and broadcast the incremental file detail."""
         if not file_path:
             return
         with self._state_lock:
@@ -427,7 +591,7 @@ class EventBridge:
             existing_detail = self._file_details.get(file_path, {})
             touch_count = int(existing_detail.get("touch_count", 0)) + 1
             updated_diff = diff_text or existing_detail.get("diff", "")
-            self._file_details[file_path] = {
+            detail_record = {
                 "path": file_path,
                 "action": action,
                 "touch_count": touch_count,
@@ -435,15 +599,14 @@ class EventBridge:
                 "diff": updated_diff[:8000] if updated_diff else "",
                 "updated_at": datetime.now(UTC).isoformat(),
             }
-            files_snapshot = dict(self._tracked_files)
-            details_snapshot = dict(self._file_details)
+            self._file_details[file_path] = detail_record
+            detail_copy = dict(detail_record)
         self.broadcast(
             "FILESYSTEM_CHANGE",
             {
                 "path": file_path,
                 "action": action,
-                "files": files_snapshot,
-                "details": details_snapshot,
+                "detail": detail_copy,
             },
         )
 
@@ -487,38 +650,30 @@ class EventBridge:
     def _handle_reasoning(self, event: ReasoningDeltaEvent) -> None:
         if not event.delta:
             return
-        if self._active_thought_stream_id is None:
-            self._stream_sequence += 1
-            self._active_thought_stream_id = f"thought-{self._stream_sequence}"
-            self._active_thought_text = ""
-        self._active_thought_text += event.delta
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": self._active_thought_text,
-                "delta": event.delta,
-                "stream_id": self._active_thought_stream_id,
-                "level": "thought",
-            },
-        )
+        with self._state_lock:
+            if self._active_thought_stream_id is None:
+                self._stream_sequence += 1
+                self._active_thought_stream_id = f"thought-{self._stream_sequence}"
+                self._active_thought_parts.clear()
+                self._pending_thought_deltas.clear()
+                self._active_thought_entry = None
+            self._active_thought_parts.append(event.delta)
+            self._pending_thought_deltas.append(event.delta)
+        self._schedule_stream_flush()
 
     def _handle_text_delta(self, event: TextDeltaEvent) -> None:
         if not event.delta:
             return
-        if self._active_response_stream_id is None:
-            self._stream_sequence += 1
-            self._active_response_stream_id = f"response-{self._stream_sequence}"
-            self._active_response_text = ""
-        self._active_response_text += event.delta
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": self._active_response_text,
-                "delta": event.delta,
-                "stream_id": self._active_response_stream_id,
-                "level": "assistant",
-            },
-        )
+        with self._state_lock:
+            if self._active_response_stream_id is None:
+                self._stream_sequence += 1
+                self._active_response_stream_id = f"response-{self._stream_sequence}"
+                self._active_response_parts.clear()
+                self._pending_response_deltas.clear()
+                self._active_response_entry = None
+            self._active_response_parts.append(event.delta)
+            self._pending_response_deltas.append(event.delta)
+        self._schedule_stream_flush()
 
     def _handle_error(self, event: ErrorEvent) -> None:
         self._reset_stream_buffers()
@@ -564,19 +719,18 @@ class EventBridge:
             "parent": "dendrophis-core",
             "calls": call_count,
         }
-        self._tool_executions.append(
-            {
-                "id": event.id,
-                "name": event.name,
-                "kind": "tool",
-                "status": "running",
-                "arguments": "",
-                "output": "",
-                "diff": "",
-                "duration_seconds": None,
-                "started_at": datetime.now(UTC).isoformat(),
-            }
-        )
+        execution_record = {
+            "id": event.id,
+            "name": event.name,
+            "kind": "tool",
+            "status": "running",
+            "arguments": "",
+            "output": "",
+            "diff": "",
+            "duration_seconds": None,
+            "started_at": datetime.now(UTC).isoformat(),
+        }
+        self._tool_executions.append(execution_record)
         self.broadcast(
             "SUBAGENT_STATE",
             {
@@ -588,8 +742,8 @@ class EventBridge:
         self.broadcast(
             "TOOL_TIMELINE",
             {
-                "executions": list(self._tool_executions),
-                "action": "update",
+                "execution": dict(execution_record),
+                "action": "upsert",
             },
         )
 
@@ -599,28 +753,29 @@ class EventBridge:
         description_text = getattr(event, "description", "") or ""
 
         # Attach arguments to the latest matching running tool entry
+        matched_execution = None
         for execution_entry in reversed(self._tool_executions):
             if execution_entry["name"] == tool_name and not execution_entry.get("arguments"):
                 execution_entry["arguments"] = raw_arguments
                 execution_entry["description"] = description_text
+                matched_execution = execution_entry
                 break
-        else:
-            self._tool_executions.append(
-                {
-                    # Use the provider call id when present so finish/result events
-                    # (which carry tool_call_id) pair exactly; fall back to a counter.
-                    "id": getattr(event, "tool_call_id", "") or f"exec-{len(self._tool_executions) + 1}",
-                    "name": tool_name,
-                    "kind": "tool",
-                    "status": "running",
-                    "arguments": raw_arguments,
-                    "description": description_text,
-                    "output": "",
-                    "diff": "",
-                    "duration_seconds": None,
-                    "started_at": datetime.now(UTC).isoformat(),
-                }
-            )
+        if matched_execution is None:
+            matched_execution = {
+                # Use the provider call id when present so finish/result events
+                # (which carry tool_call_id) pair exactly; fall back to a counter.
+                "id": getattr(event, "tool_call_id", "") or f"exec-{len(self._tool_executions) + 1}",
+                "name": tool_name,
+                "kind": "tool",
+                "status": "running",
+                "arguments": raw_arguments,
+                "description": description_text,
+                "output": "",
+                "diff": "",
+                "duration_seconds": None,
+                "started_at": datetime.now(UTC).isoformat(),
+            }
+            self._tool_executions.append(matched_execution)
 
         agent_id = f"subagent-{tool_name}"
         extracted_path = _extract_file_path_from_args(raw_arguments, description_text)
@@ -642,8 +797,8 @@ class EventBridge:
         self.broadcast(
             "TOOL_TIMELINE",
             {
-                "executions": list(self._tool_executions),
-                "action": "update",
+                "execution": dict(matched_execution),
+                "action": "upsert",
             },
         )
 
@@ -653,6 +808,7 @@ class EventBridge:
         if agent_id in self._subagents:
             self._subagents[agent_id]["status"] = "idle"
 
+        updated_execution = None
         for execution_entry in reversed(self._tool_executions):
             if (event.tool_call_id and execution_entry["id"] == event.tool_call_id) or (
                 execution_entry["name"] == tool_name and execution_entry["status"] == "running"
@@ -661,6 +817,7 @@ class EventBridge:
                 execution_entry["duration_seconds"] = round(float(event.duration_seconds or 0.0), 3)
                 if event.error_message:
                     execution_entry["error"] = event.error_message
+                updated_execution = execution_entry
                 break
 
         self.broadcast(
@@ -671,13 +828,14 @@ class EventBridge:
                 "action": "update",
             },
         )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "executions": list(self._tool_executions),
-                "action": "update",
-            },
-        )
+        if updated_execution is not None:
+            self.broadcast(
+                "TOOL_TIMELINE",
+                {
+                    "execution": dict(updated_execution),
+                    "action": "upsert",
+                },
+            )
 
     def _handle_tool_result(self, event: ToolResultEvent) -> None:
         level = "success" if event.consecutive_failures == 0 else "error"
@@ -728,8 +886,8 @@ class EventBridge:
         self.broadcast(
             "TOOL_TIMELINE",
             {
-                "executions": list(self._tool_executions),
-                "action": "update",
+                "execution": dict(matched_entry),
+                "action": "upsert",
             },
         )
 
@@ -781,20 +939,19 @@ class EventBridge:
             "parent": "dendrophis-core",
             "calls": call_count,
         }
-        self._tool_executions.append(
-            {
-                "id": event.task_id,
-                "name": f"subagent:{event.agent_name}",
-                "kind": "subagent",
-                "status": "running",
-                "arguments": json.dumps(event.payload, default=str)[:4000] if event.payload else "",
-                "description": task_summary,
-                "output": "",
-                "diff": "",
-                "duration_seconds": None,
-                "started_at": datetime.now(UTC).isoformat(),
-            }
-        )
+        subagent_execution = {
+            "id": event.task_id,
+            "name": f"subagent:{event.agent_name}",
+            "kind": "subagent",
+            "status": "running",
+            "arguments": json.dumps(event.payload, default=str)[:4000] if event.payload else "",
+            "description": task_summary,
+            "output": "",
+            "diff": "",
+            "duration_seconds": None,
+            "started_at": datetime.now(UTC).isoformat(),
+        }
+        self._tool_executions.append(subagent_execution)
         self.broadcast(
             "THOUGHT_LOG",
             {
@@ -813,8 +970,8 @@ class EventBridge:
         self.broadcast(
             "TOOL_TIMELINE",
             {
-                "executions": list(self._tool_executions),
-                "action": "update",
+                "execution": dict(subagent_execution),
+                "action": "upsert",
             },
         )
 
@@ -845,6 +1002,7 @@ class EventBridge:
             self._subagents[node_id]["status"] = "idle" if event.success else "error"
             self._subagents[node_id]["task"] = "Completed" if event.success else (event.error_message or "Failed")[:80]
 
+        updated_subagent_exec = None
         for execution_entry in reversed(self._tool_executions):
             if execution_entry["id"] == event.task_id:
                 execution_entry["status"] = "success" if event.success else "error"
@@ -853,6 +1011,7 @@ class EventBridge:
                     if event.result
                     else (event.error_message or "")
                 )
+                updated_subagent_exec = execution_entry
                 break
 
         status_icon = "✓" if event.success else "❌"
@@ -871,13 +1030,14 @@ class EventBridge:
                 "action": "update",
             },
         )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "executions": list(self._tool_executions),
-                "action": "update",
-            },
-        )
+        if updated_subagent_exec is not None:
+            self.broadcast(
+                "TOOL_TIMELINE",
+                {
+                    "execution": dict(updated_subagent_exec),
+                    "action": "upsert",
+                },
+            )
 
     def _handle_memory_saved(self, event: MemorySavedEvent) -> None:
         self.broadcast(

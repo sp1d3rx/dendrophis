@@ -297,17 +297,30 @@ class AnsiMarkdownStreamer:
             return chunk
 
         rendered_parts: list[str] = []
-        for character in chunk:
-            self._line_buf += character
-            if character == "\n":
-                rendered_parts.append(self._flush_complete_line(self._line_buf[:-1]))
+        if "\n" not in chunk:
+            self._line_buf += chunk
+            if not self._in_fence:
+                while True:
+                    emitted_prefix = self._try_stream_partial_prose()
+                    if not emitted_prefix:
+                        break
+                    rendered_parts.append(emitted_prefix)
+            return "".join(rendered_parts)
+
+        line_pieces = chunk.split("\n")
+        last_piece_index = len(line_pieces) - 1
+        for piece_index, piece in enumerate(line_pieces):
+            if piece:
+                self._line_buf += piece
+            if piece_index < last_piece_index:
+                rendered_parts.append(self._flush_complete_line(self._line_buf))
                 self._line_buf = ""
                 self._line_prefix_resolved = False
-                continue
-
-            if not self._in_fence:
-                emitted_prefix = self._try_stream_partial_prose()
-                if emitted_prefix:
+            elif not self._in_fence and self._line_buf:
+                while True:
+                    emitted_prefix = self._try_stream_partial_prose()
+                    if not emitted_prefix:
+                        break
                     rendered_parts.append(emitted_prefix)
 
         return "".join(rendered_parts)

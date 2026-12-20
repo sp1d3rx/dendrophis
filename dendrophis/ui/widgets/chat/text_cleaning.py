@@ -3,46 +3,65 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 
 _CODE_SPAN_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
-_LATEX_SHORTHAND_REPLACEMENTS: tuple[tuple[str, str | Callable[[re.Match[str]], str]], ...] = (
-    (r"\$?\s*\\rightarrow\s*\$?", "→"),
-    (r"\$?\s*\\to\s*\$?", "→"),
-    (r"\$?\s*\\Rightarrow\s*\$?", "⇒"),
-    (r"\$?\s*\\leftarrow\s*\$?", "←"),
-    (r"\$?\s*\\Leftarrow\s*\$?", "⇐"),
-    (r"\$?\s*\\leftrightarrow\s*\$?", "↔"),
-    (r"\$?\s*\\Leftrightarrow\s*\$?", "⇔"),
-    (r"\$?\s*\\times\s*\$?", "\u00d7"),
-    (r"\$?\s*\\dots\s*\$?", "..."),
-    (r"\$?\s*\\quad\s*\$?", "  "),
-    (r"\$?\s*\\qquad\s*\$?", "    "),
-    (r"\\text\{([^}]*)\}", r"\1"),
-    (
-        r"\\xrightarrow(?:\[([^\]]*)\])?\{([^}]*)\}",
-        lambda match: (
-            f" → ({match.group(2)} / {match.group(1)}) "
-            if match.group(1)
-            else (f" → ({match.group(2)}) " if match.group(2) else " → ")
-        ),
-    ),
-    (r"\$\$", ""),
-    ("\u2014", "-"),
-    ("\u2013", "-"),
+
+_SIMPLE_LATEX_MAP: dict[str, str] = {
+    "rightarrow": "→",
+    "to": "→",
+    "Rightarrow": "⇒",
+    "leftarrow": "←",
+    "Leftarrow": "⇐",
+    "leftrightarrow": "↔",
+    "Leftrightarrow": "⇔",
+    "times": "\u00d7",
+    "dots": "...",
+    "quad": "  ",
+    "qquad": "    ",
+}
+
+_SIMPLE_LATEX_RE = re.compile(
+    r"\$?\s*\\(leftrightarrow|Leftrightarrow|rightarrow|Rightarrow|leftarrow|Leftarrow|qquad|quad|times|dots|to)\s*\$?"
 )
+_TEXT_MACRO_RE = re.compile(r"\\text\{([^}]*)\}")
+_XRIGHTARROW_RE = re.compile(r"\\xrightarrow(?:\[([^\]]*)\])?\{([^}]*)\}")
+
+
+def _replace_simple_latex(match: re.Match[str]) -> str:
+    return _SIMPLE_LATEX_MAP[match.group(1)]
+
+
+def _replace_xrightarrow(match: re.Match[str]) -> str:
+    if match.group(1):
+        return f" → ({match.group(2)} / {match.group(1)}) "
+    if match.group(2):
+        return f" → ({match.group(2)}) "
+    return " → "
 
 
 def _clean_latex_shorthand(text: str) -> str:
     """Replace common LaTeX symbols and non-standard dashes outside code blocks/spans."""
     if not text:
         return text
+    if "\\" not in text and "$" not in text and "\u2014" not in text and "\u2013" not in text:
+        return text
+
     segments = _CODE_SPAN_RE.split(text)
     for segment_index in range(0, len(segments), 2):
         prose_segment = segments[segment_index]
         if not prose_segment:
             continue
-        for pattern, replacement in _LATEX_SHORTHAND_REPLACEMENTS:
-            prose_segment = re.sub(pattern, replacement, prose_segment)
+        if "\\" in prose_segment:
+            prose_segment = _SIMPLE_LATEX_RE.sub(_replace_simple_latex, prose_segment)
+            if "\\text{" in prose_segment:
+                prose_segment = _TEXT_MACRO_RE.sub(r"\1", prose_segment)
+            if "\\xrightarrow" in prose_segment:
+                prose_segment = _XRIGHTARROW_RE.sub(_replace_xrightarrow, prose_segment)
+        if "$$" in prose_segment:
+            prose_segment = prose_segment.replace("$$", "")
+        if "\u2014" in prose_segment:
+            prose_segment = prose_segment.replace("\u2014", "-")
+        if "\u2013" in prose_segment:
+            prose_segment = prose_segment.replace("\u2013", "-")
         segments[segment_index] = prose_segment
     return "".join(segments)

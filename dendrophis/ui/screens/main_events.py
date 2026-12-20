@@ -10,7 +10,6 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from dendrophis.context.tokenizer import count_tokens
 from dendrophis.events import (
     AppendProposalEvent,
     CompactionCompletedEvent,
@@ -95,17 +94,27 @@ class MainScreenEventHandler:
         """Unsubscribe all event handlers to prevent memory leaks."""
         self._events.unsubscribe_all()
 
+    def _get_chat_view(self) -> ChatView:
+        """Return the mounted ChatView, caching the lookup to avoid DOM queries per token."""
+        cached_view = getattr(self, "_cached_chat_view", None)
+        if cached_view is not None:
+            return cached_view
+        chat_view = self.query_one(ChatView)
+        if getattr(self, "is_mounted", False):
+            self._cached_chat_view = chat_view
+        return chat_view
+
     @listen
     def _on_text_delta(self, event: TextDeltaEvent) -> None:
         """Handle text delta events."""
         self._note_stream_activity()
-        self.query_one(ChatView).append_text_delta(event.delta)
+        self._get_chat_view().append_text_delta(event.delta)
 
     @listen
     def _on_reasoning_delta(self, event: ReasoningDeltaEvent) -> None:
         """Handle reasoning delta events."""
         self._note_stream_activity()
-        self.query_one(ChatView).append_reasoning_delta(event.delta)
+        self._get_chat_view().append_reasoning_delta(event.delta)
 
     @listen
     def _on_hint(self, event: HintEvent) -> None:
@@ -268,9 +277,11 @@ class MainScreenEventHandler:
         self._note_stream_activity()
         self._tool_call_saw_delta.add(event.index)
         self._stop_tool_call_generating_timer(event.index)
-        token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + count_tokens(event.arguments_delta)
+        delta_len = len(event.arguments_delta)
+        delta_tokens = max(1, (delta_len + 3) // 4) if delta_len else 0
+        token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + delta_tokens
         self._tool_call_stream_tokens[event.index] = token_estimate
-        self.query_one(ChatView).update_tool_call_progress(event.index, token_estimate)
+        self._get_chat_view().update_tool_call_progress(event.index, token_estimate)
 
     def _push_screen_later(self, screen_factory: Callable[[], Any]) -> None:
         """Schedule a screen push on the UI thread.

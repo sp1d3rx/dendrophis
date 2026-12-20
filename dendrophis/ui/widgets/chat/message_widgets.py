@@ -139,10 +139,15 @@ class ThoughtBubble(VerticalScroll):
     }
     """
 
+    _STREAMING_TAIL_CHARS = 2048
+
     def __init__(self) -> None:
         super().__init__()
         self._parts: list[str] = []
+        self._total_chars = 0
         self._collapsed = False
+        self._streaming = False
+        self._full_text_synced = False
         self._flush_pending = False
 
     def compose(self) -> ComposeResult:
@@ -170,12 +175,31 @@ class ThoughtBubble(VerticalScroll):
         read the new geometry as scrolled-away and flash the follow banner.
         """
 
+    def _recent_tail_text(self) -> str:
+        """Return only the trailing slice needed while streaming in a 6-line viewport."""
+        if self._total_chars <= self._STREAMING_TAIL_CHARS:
+            return "".join(self._parts)
+        tail_chunks: list[str] = []
+        collected_chars = 0
+        for part in reversed(self._parts):
+            tail_chunks.append(part)
+            collected_chars += len(part)
+            if collected_chars >= self._STREAMING_TAIL_CHARS:
+                break
+        tail_chunks.reverse()
+        return "".join(tail_chunks)[-self._STREAMING_TAIL_CHARS :]
+
     def _flush_thought(self) -> None:
         self._flush_pending = False
         if not self.is_mounted or not self._parts:
             return
-        joined = "".join(self._parts)
-        if not joined.strip():
+        if self._streaming and not self._collapsed:
+            rendered_text = self._recent_tail_text()
+            self._full_text_synced = self._total_chars <= self._STREAMING_TAIL_CHARS
+        else:
+            rendered_text = "".join(self._parts)
+            self._full_text_synced = True
+        if not rendered_text.strip():
             return
         was_hidden = self.styles.display != "block"
         self.styles.display = "block"
@@ -183,14 +207,14 @@ class ThoughtBubble(VerticalScroll):
             self.query_one("#thought-header", Static).update("🧠 [bold]Thinking...[/bold]")
             body = self.query_one("#thought-text", Static)
             body.styles.display = "block"
-            body.update(joined)
+            body.update(rendered_text)
             if self.virtual_size.height > 6:
                 self.styles.height = 6
             else:
                 self.styles.height = "auto"
             self.scroll_end(animate=False)
         else:
-            self.query_one("#thought-text", Static).update(joined)
+            self.query_one("#thought-text", Static).update(rendered_text)
         if was_hidden:
             # Authoritative reveal notice: posted only once the body content
             # is rendered, so the chat's post-layout follow check sees the
@@ -199,12 +223,15 @@ class ThoughtBubble(VerticalScroll):
 
     def append_text(self, text: str) -> None:
         self._parts.append(text)
+        self._total_chars += len(text)
+        self._full_text_synced = False
         if not text.strip() and len(self._parts) == 1:
             return
 
         was_hidden = self.styles.display != "block"
         self.styles.display = "block"
         self._collapsed = False
+        self._streaming = True
 
         if not self.is_mounted:
             return
@@ -219,7 +246,7 @@ class ThoughtBubble(VerticalScroll):
 
         if not self._flush_pending:
             self._flush_pending = True
-            self.set_timer(0.05, self._flush_thought)
+            self.set_timer(0.10, self._flush_thought)
 
     def collapse(self) -> None:
         """Collapse the thought bubble after thinking finishes.
@@ -231,6 +258,7 @@ class ThoughtBubble(VerticalScroll):
         would silently drop it whenever collapse races the bubble's initial
         mount.
         """
+        self._streaming = False
         self._flush_thought()
         was_expanded = not self._collapsed
         self._collapsed = True
@@ -241,7 +269,11 @@ class ThoughtBubble(VerticalScroll):
 
     def on_click(self) -> None:
         """Toggle collapsed/expanded state on click."""
+        self._streaming = False
         self._collapsed = not self._collapsed
+        if not self._collapsed and not self._full_text_synced and self.is_mounted and self._parts:
+            self.query_one("#thought-text", Static).update("".join(self._parts))
+            self._full_text_synced = True
         self._update_display_state()
 
     def _update_display_state(self) -> None:

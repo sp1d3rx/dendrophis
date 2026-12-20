@@ -52,6 +52,14 @@ _THINKING_BLOCK = re.compile(
 
 # Opening fence of a ```json block (fallback tool-call format).
 _JSON_FENCE = re.compile(r"```(?:json)?\s*")
+_FUNCTION_XML_RE = re.compile(r"<function=([^>]+)>(.*)</function>", re.DOTALL)
+_PARAMETER_XML_RE = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
+_TEXT_TOOL_CALL_RE = re.compile(
+    r"(?:<\|?tool_call\|?>|<\|tool_call_start\>|\[TOOL_CALLS\]|<tool_use>|<tool_result>)"
+    r"(.*?)"
+    r"(?:<\|?/?tool_calls?\|?>|<\|tool_call_end\>|\[/TOOL_CALLS\]|</tool_use>|</tool_result>|$)",
+    re.DOTALL,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -119,12 +127,12 @@ _MAX_TOOL_TRANSITION_LEN = max(len(tag_item) for tag_item in _ALL_TOOL_TRANSITIO
 
 def _parse_function_xml(raw_text: str) -> tuple[str, dict[str, Any]] | None:
     """Parse <function=name><parameter=p>v</parameter>...</function> into (name, args)."""
-    function_match = re.match(r"<function=([^>]+)>(.*)</function>", raw_text.strip(), re.DOTALL)
+    function_match = _FUNCTION_XML_RE.match(raw_text.strip())
     if not function_match:
         return None
     function_name = function_match.group(1).strip()
     tool_arguments: dict[str, Any] = {}
-    for parameter_match in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", function_match.group(2), re.DOTALL):
+    for parameter_match in _PARAMETER_XML_RE.finditer(function_match.group(2)):
         argument_key = parameter_match.group(1).strip()
         argument_value = parameter_match.group(2).strip()
         try:
@@ -275,6 +283,56 @@ def _consume_inline_code(
     return ""
 
 
+def _append_tool_buffer(parsing_state: dict[str, Any], fragment: str) -> None:
+    """Append a chunk fragment to the O(1) list-backed tool-call buffer."""
+    if not fragment:
+        return
+    buffer_parts: list[str] | None = parsing_state.get("buffer_parts")
+    if buffer_parts is None:
+        existing_buffer = parsing_state.get("buffer", "")
+        buffer_parts = [existing_buffer, fragment] if existing_buffer else [fragment]
+        parsing_state["buffer"] = ""
+        parsing_state["buffer_parts"] = buffer_parts
+    else:
+        buffer_parts.append(fragment)
+
+
+def _pop_tool_buffer(parsing_state: dict[str, Any], tail_fragment: str = "") -> str:
+    """Join and clear any accumulated tool-call buffer fragments."""
+    buffer_parts: list[str] | None = parsing_state.pop("buffer_parts", None)
+    existing_buffer = parsing_state.get("buffer", "")
+    parsing_state["buffer"] = ""
+    if buffer_parts is None:
+        return existing_buffer + tail_fragment
+    if existing_buffer:
+        buffer_parts.insert(0, existing_buffer)
+    if tail_fragment:
+        buffer_parts.append(tail_fragment)
+    return "".join(buffer_parts)
+
+
+def _find_partial_tag_suffix(
+    remaining_content: str,
+    max_tag_len: int,
+    candidate_tags: tuple[str, ...],
+    lead_chars: tuple[str, ...],
+) -> int:
+    """Return start index of the longest trailing partial tag prefix, or -1 if none."""
+    content_len = len(remaining_content)
+    window_start = max(0, content_len - (max_tag_len - 1))
+    best_start = -1
+    for lead_char in lead_chars:
+        search_pos = remaining_content.find(lead_char, window_start)
+        while search_pos != -1:
+            if best_start == -1 or search_pos < best_start:
+                candidate_suffix = remaining_content[search_pos:]
+                if any(target_tag.startswith(candidate_suffix) for target_tag in candidate_tags):
+                    best_start = search_pos
+                    break
+            search_pos = remaining_content.find(lead_char, search_pos + 1)
+    return best_start
+
+
 def _scan_text_mode(
     remaining_content: str,
     parsing_state: dict[str, Any],
@@ -284,16 +342,29 @@ def _scan_text_mode(
     if parsing_state.get("inline_code"):
         return _consume_inline_code(remaining_content, parsing_state, events)
 
-    mode_indices: list[tuple[int, str, int, str]] = []
-    for think_tag in THINK_START_TAGS:
-        think_index = remaining_content.find(think_tag)
-        if think_index != -1:
-            mode_indices.append((think_index, "thinking", len(think_tag), think_tag))
+    has_angle = "<" in remaining_content
+    has_bracket = "[" in remaining_content
+    has_tick = "`" in remaining_content
+    if not has_angle and not has_bracket and not has_tick:
+        events.append(TextDeltaEvent(delta=remaining_content))
+        return ""
 
-    for tool_tag in TOOL_START_TAGS:
-        tool_index = remaining_content.find(tool_tag)
-        if tool_index != -1:
-            mode_indices.append((tool_index, "tool_calling", len(tool_tag), tool_tag))
+    mode_indices: list[tuple[int, str, int, str]] = []
+    if has_angle:
+        for think_tag in THINK_START_TAGS:
+            think_index = remaining_content.find(think_tag)
+            if think_index != -1:
+                mode_indices.append((think_index, "thinking", len(think_tag), think_tag))
+        for tool_tag in TOOL_START_TAGS:
+            if tool_tag[0] == "<":
+                tool_index = remaining_content.find(tool_tag)
+                if tool_index != -1:
+                    mode_indices.append((tool_index, "tool_calling", len(tool_tag), tool_tag))
+
+    if has_bracket:
+        bracket_index = remaining_content.find("[TOOL_CALLS]")
+        if bracket_index != -1:
+            mode_indices.append((bracket_index, "tool_calling", len("[TOOL_CALLS]"), "[TOOL_CALLS]"))
 
     earliest_tag_index = (
         min(mode_indices, key=lambda mode_pair: (mode_pair[0], -mode_pair[2]))[0]
@@ -301,16 +372,17 @@ def _scan_text_mode(
         else len(remaining_content)
     )
 
-    tick_pos, tick_len = _find_first_backtick_run(remaining_content)
-    if 0 <= tick_pos < earliest_tag_index:
-        if tick_pos + tick_len == len(remaining_content):
-            if tick_pos > 0:
-                events.append(TextDeltaEvent(delta=remaining_content[:tick_pos]))
-            parsing_state["pending"] = remaining_content[tick_pos:]
-            return ""
-        events.append(TextDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        parsing_state["inline_code"] = "`" * tick_len
-        return remaining_content[tick_pos + tick_len :]
+    if has_tick:
+        tick_pos, tick_len = _find_first_backtick_run(remaining_content)
+        if 0 <= tick_pos < earliest_tag_index:
+            if tick_pos + tick_len == len(remaining_content):
+                if tick_pos > 0:
+                    events.append(TextDeltaEvent(delta=remaining_content[:tick_pos]))
+                parsing_state["pending"] = remaining_content[tick_pos:]
+                return ""
+            events.append(TextDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
+            parsing_state["inline_code"] = "`" * tick_len
+            return remaining_content[tick_pos + tick_len :]
 
     if mode_indices:
         # Select earliest opening tag; break ties in favor of longer match (e.g. "<|channel>thought\n")
@@ -330,13 +402,12 @@ def _scan_text_mode(
         return remaining_content[first_index + tag_length :]
 
     # No complete opening tag found; check for a partial opening tag suffix at the end of remaining_content.
-    for candidate_length in range(min(len(remaining_content), _MAX_START_TAG_LEN - 1), 0, -1):
-        candidate_suffix = remaining_content[-candidate_length:]
-        if any(start_tag.startswith(candidate_suffix) for start_tag in _ALL_START_TAGS):
-            prefix_index = len(remaining_content) - candidate_length
+    if has_angle or has_bracket:
+        prefix_index = _find_partial_tag_suffix(remaining_content, _MAX_START_TAG_LEN, _ALL_START_TAGS, ("<", "["))
+        if prefix_index != -1:
             if prefix_index > 0:
                 events.append(TextDeltaEvent(delta=remaining_content[:prefix_index]))
-            parsing_state["pending"] = candidate_suffix
+            parsing_state["pending"] = remaining_content[prefix_index:]
             return ""
 
     events.append(TextDeltaEvent(delta=remaining_content))
@@ -352,28 +423,36 @@ def _scan_thinking_mode(
     if parsing_state.get("inline_code"):
         return _consume_inline_code(remaining_content, parsing_state, events)
 
+    has_angle = "<" in remaining_content
+    has_tick = "`" in remaining_content
+    if not has_angle and not has_tick:
+        events.append(ReasoningDeltaEvent(delta=remaining_content))
+        return ""
+
     valid_close_tags: tuple[str, ...] = parsing_state.get("expected_close") or THOUGHT_CLOSE_TAGS
 
     found_end_indices: list[tuple[int, int]] = []
-    for close_tag in valid_close_tags:
-        tag_index = remaining_content.find(close_tag)
-        if tag_index != -1:
-            found_end_indices.append((tag_index, len(close_tag)))
+    if has_angle:
+        for close_tag in valid_close_tags:
+            tag_index = remaining_content.find(close_tag)
+            if tag_index != -1:
+                found_end_indices.append((tag_index, len(close_tag)))
 
     earliest_close_index = (
         min(found_end_indices, key=lambda tag_pair: tag_pair[0])[0] if found_end_indices else len(remaining_content)
     )
 
-    tick_pos, tick_len = _find_first_backtick_run(remaining_content)
-    if 0 <= tick_pos < earliest_close_index:
-        if tick_pos + tick_len == len(remaining_content):
-            if tick_pos > 0:
-                events.append(ReasoningDeltaEvent(delta=remaining_content[:tick_pos]))
-            parsing_state["pending"] = remaining_content[tick_pos:]
-            return ""
-        events.append(ReasoningDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
-        parsing_state["inline_code"] = "`" * tick_len
-        return remaining_content[tick_pos + tick_len :]
+    if has_tick:
+        tick_pos, tick_len = _find_first_backtick_run(remaining_content)
+        if 0 <= tick_pos < earliest_close_index:
+            if tick_pos + tick_len == len(remaining_content):
+                if tick_pos > 0:
+                    events.append(ReasoningDeltaEvent(delta=remaining_content[:tick_pos]))
+                parsing_state["pending"] = remaining_content[tick_pos:]
+                return ""
+            events.append(ReasoningDeltaEvent(delta=remaining_content[: tick_pos + tick_len]))
+            parsing_state["inline_code"] = "`" * tick_len
+            return remaining_content[tick_pos + tick_len :]
 
     if found_end_indices:
         first_index, tag_length = min(found_end_indices, key=lambda tag_pair: tag_pair[0])
@@ -383,13 +462,12 @@ def _scan_thinking_mode(
         parsing_state.pop("expected_close", None)
         return remaining_content[first_index + tag_length :]
 
-    for candidate_length in range(min(len(remaining_content), _MAX_THOUGHT_CLOSE_LEN - 1), 0, -1):
-        candidate_suffix = remaining_content[-candidate_length:]
-        if any(close_tag.startswith(candidate_suffix) for close_tag in valid_close_tags):
-            prefix_index = len(remaining_content) - candidate_length
+    if has_angle:
+        prefix_index = _find_partial_tag_suffix(remaining_content, _MAX_THOUGHT_CLOSE_LEN, valid_close_tags, ("<",))
+        if prefix_index != -1:
             if prefix_index > 0:
                 events.append(ReasoningDeltaEvent(delta=remaining_content[:prefix_index]))
-            parsing_state["pending"] = candidate_suffix
+            parsing_state["pending"] = remaining_content[prefix_index:]
             return ""
 
     events.append(ReasoningDeltaEvent(delta=remaining_content))
@@ -402,38 +480,53 @@ def _scan_tool_calling_mode(
     events: list[StreamEvent],
 ) -> str:
     """Scan tool_calling mode for tag ends. Returns unconsumed content."""
+    has_angle = "<" in remaining_content
+    has_bracket = "[" in remaining_content
+    if not has_angle and not has_bracket:
+        _append_tool_buffer(parsing_state, remaining_content)
+        return ""
+
     interesting_indices: list[tuple[int, str, int]] = []
-    for close_tag in TOOL_CLOSE_TAGS:
-        close_index = remaining_content.find(close_tag)
-        if close_index != -1:
-            interesting_indices.append((close_index, "end", len(close_tag)))
+    if has_angle:
+        for close_tag in TOOL_CLOSE_TAGS:
+            if close_tag[0] == "<":
+                close_index = remaining_content.find(close_tag)
+                if close_index != -1:
+                    interesting_indices.append((close_index, "end", len(close_tag)))
+        for next_tool_tag in TOOL_START_TAGS:
+            if next_tool_tag[0] == "<":
+                next_tool_index = remaining_content.find(next_tool_tag)
+                if next_tool_index != -1:
+                    interesting_indices.append((next_tool_index, "transition", 0))
+        for next_think_tag in THINK_START_TAGS:
+            next_think_index = remaining_content.find(next_think_tag)
+            if next_think_index != -1:
+                interesting_indices.append((next_think_index, "transition", 0))
 
-    for next_tool_tag in TOOL_START_TAGS:
-        next_tool_index = remaining_content.find(next_tool_tag)
-        if next_tool_index != -1:
-            interesting_indices.append((next_tool_index, "transition", 0))
-
-    for next_think_tag in THINK_START_TAGS:
-        next_think_index = remaining_content.find(next_think_tag)
-        if next_think_index != -1:
-            interesting_indices.append((next_think_index, "transition", 0))
+    if has_bracket:
+        close_bracket_index = remaining_content.find("[/TOOL_CALLS]")
+        if close_bracket_index != -1:
+            interesting_indices.append((close_bracket_index, "end", len("[/TOOL_CALLS]")))
+        start_bracket_index = remaining_content.find("[TOOL_CALLS]")
+        if start_bracket_index != -1:
+            interesting_indices.append((start_bracket_index, "transition", 0))
 
     if not interesting_indices:
-        for candidate_length in range(min(len(remaining_content), _MAX_TOOL_TRANSITION_LEN - 1), 0, -1):
-            candidate_suffix = remaining_content[-candidate_length:]
-            if any(target_tag.startswith(candidate_suffix) for target_tag in _ALL_TOOL_TRANSITION_TAGS):
-                prefix_index = len(remaining_content) - candidate_length
-                parsing_state["buffer"] += remaining_content[:prefix_index]
-                parsing_state["pending"] = candidate_suffix
-                return ""
+        prefix_index = _find_partial_tag_suffix(
+            remaining_content, _MAX_TOOL_TRANSITION_LEN, _ALL_TOOL_TRANSITION_TAGS, ("<", "[")
+        )
+        if prefix_index != -1:
+            if prefix_index > 0:
+                _append_tool_buffer(parsing_state, remaining_content[:prefix_index])
+            parsing_state["pending"] = remaining_content[prefix_index:]
+            return ""
 
-        parsing_state["buffer"] += remaining_content
+        _append_tool_buffer(parsing_state, remaining_content)
         return ""
 
     first_index, transition_kind, tag_length = min(interesting_indices, key=lambda item_pair: item_pair[0])
-    call_payload = parsing_state["buffer"] + remaining_content[:first_index]
+    call_payload = _pop_tool_buffer(parsing_state, remaining_content[:first_index])
     events.extend(_emit_tool_call_events(call_payload))
-    parsing_state["buffer"] = ""
     parsing_state["mode"] = "text"
 
     if transition_kind == "end":
@@ -494,12 +587,7 @@ def parse_text_tool_calls(raw_text: str) -> list[ToolCall]:
     cleaned_text = _THINKING_BLOCK.sub("", raw_text)
     results: list[ToolCall] = []
 
-    tag_pattern = (
-        r"(?:<\|?tool_call\|?>|<\|tool_call_start\>|\[TOOL_CALLS\]|<tool_use>|<tool_result>)"
-        r"(.*?)"
-        r"(?:<\|?/?tool_calls?\|?>|<\|tool_call_end\>|\[/TOOL_CALLS\]|</tool_use>|</tool_result>|$)"
-    )
-    for regex_match in re.finditer(tag_pattern, cleaned_text, re.DOTALL):
+    for regex_match in _TEXT_TOOL_CALL_RE.finditer(cleaned_text):
         matched_content = regex_match.group(1).strip()
         raw_tool_call_id = f"call_{uuid.uuid4().hex[:8]}"
 

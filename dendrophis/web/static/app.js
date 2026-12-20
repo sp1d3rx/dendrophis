@@ -259,7 +259,9 @@
 
     const levelName = payload.level || 'info';
     const streamId = payload.stream_id || null;
-    const entryText = payload.text || '';
+    const hasFullText = typeof payload.text === 'string' && payload.text.length > 0;
+    const deltaText = typeof payload.delta === 'string' ? payload.delta : '';
+    const entryText = hasFullText ? payload.text : deltaText;
     const timeString = timestamp
       ? new Date(timestamp).toLocaleTimeString()
       : new Date().toLocaleTimeString();
@@ -268,9 +270,14 @@
       const existingEntry = streamEntriesById.get(streamId);
       const textSpan = existingEntry.querySelector('.msg-text');
       if (textSpan) {
-        textSpan.textContent = entryText;
+        if (hasFullText) {
+          textSpan.textContent = payload.text;
+          existingEntry.dataset.searchText = payload.text.toLowerCase();
+        } else if (deltaText) {
+          textSpan.textContent += deltaText;
+          existingEntry.dataset.searchText = (existingEntry.dataset.searchText || '') + deltaText.toLowerCase();
+        }
       }
-      existingEntry.dataset.searchText = entryText.toLowerCase();
       applyStreamEntryVisibility(existingEntry);
       if (!autoScrollPaused) {
         thoughtStreamEl.scrollTop = thoughtStreamEl.scrollHeight;
@@ -457,8 +464,23 @@
   }
 
   function updateToolTimeline(payload) {
-    if (!payload || !Array.isArray(payload.executions)) return;
-    toolExecutions = payload.executions;
+    if (!payload) return;
+    if (Array.isArray(payload.executions)) {
+      toolExecutions = payload.executions;
+    } else if (payload.execution && typeof payload.execution === 'object') {
+      const incoming = payload.execution;
+      const existingIndex = toolExecutions.findIndex((item) => item.id && item.id === incoming.id);
+      if (existingIndex !== -1) {
+        toolExecutions[existingIndex] = incoming;
+      } else {
+        toolExecutions.push(incoming);
+        if (toolExecutions.length > 100) {
+          toolExecutions.shift();
+        }
+      }
+    } else {
+      return;
+    }
     if (timelineCountEl) {
       timelineCountEl.textContent = String(toolExecutions.length);
     }
@@ -795,6 +817,8 @@
     }
     if (payload.details) {
       fileDetails = payload.details;
+    } else if (payload.detail && payload.path) {
+      fileDetails[payload.path] = payload.detail;
     }
 
     renderFilesList();

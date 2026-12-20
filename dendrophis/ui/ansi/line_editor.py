@@ -28,6 +28,7 @@ from dendrophis.ui.common import find_matching_files
 
 _HISTORY_LIMIT = 1000
 _GHOST_MIN_LENGTH = 2
+_TOKEN_RE = re.compile(r"([@/]\S*)$")
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x01|\x02")
 _CLEAR_LINE = "\r\x1b[2K"
@@ -119,7 +120,7 @@ class LineEditor:
     def _current_token(self) -> str:
         """The completion token under the cursor (readline word semantics)."""
         text = "".join(self._buffer[: self._cursor])
-        match = re.search(r"([@/]\S*)$", text)
+        match = _TOKEN_RE.search(text)
         return match.group(1) if match else ""
 
     def _refresh_matches(self) -> None:
@@ -170,21 +171,20 @@ class LineEditor:
         """Full repaint: prompt + buffer, with grey ghost hint and list line."""
         text = "".join(self._buffer)
         ghost = self._ghost_suffix()
-        line = f"{_CLEAR_LINE}{self._display_prompt()}{text}"
+        cursor_seq = self._cursor_column_sequence()
+        output_parts = [f"{_CLEAR_LINE}{self._display_prompt()}{text}"]
         if ghost:
-            line += f"{_DIM}{ghost}{_RESET}"
-        self._write(line)
-        # Reposition cursor: prompt + cursor offset within buffer.
-        self._write(self._cursor_column_sequence())
+            output_parts.append(f"{_DIM}{ghost}{_RESET}")
+        output_parts.append(cursor_seq)
         if self._list_active and self._matches:
             listed = "  ".join(self._matches)
             # Write the listing on the line below, clear everything from the
             # cursor onward (rest of the listing line + below), then move back
             # up onto the input line. Do NOT "\r" first: that would clear the
             # listing from col 0 and erase it.
-            self._write(f"\n{_DIM}{listed}{_RESET}\x1b[J\r\x1b[1A")
-            # Reposition cursor back onto the input line.
-            self._write(self._cursor_column_sequence())
+            output_parts.append(f"\n{_DIM}{listed}{_RESET}\x1b[J\r\x1b[1A")
+            output_parts.append(cursor_seq)
+        self._write("".join(output_parts))
 
     def _erase_list_line(self) -> None:
         if self._list_active:

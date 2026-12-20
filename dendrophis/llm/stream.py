@@ -33,6 +33,7 @@ from dendrophis.events import (
 from dendrophis.llm.tag_parser import (
     THOUGHT_CLOSE_TAGS,
     _emit_tool_call_events,
+    _pop_tool_buffer,
     _run_tag_state_machine,
     parse_text_tool_calls,
 )
@@ -166,6 +167,45 @@ def _extract_stream_error(chunk: dict[str, Any]) -> list[StreamEvent] | None:
     return None
 
 
+def _append_call_argument_delta(
+    parsing_state: dict[str, Any],
+    call_index: int,
+    arguments_delta: str,
+) -> None:
+    """Buffer tool-call argument chunks in a list to avoid O(N^2) string concatenation."""
+    if not arguments_delta:
+        return
+    parts_map: dict[int, list[str]] | None = parsing_state.get("call_arg_parts")
+    if parts_map is None:
+        parts_map = {call_index: [arguments_delta]}
+        parsing_state["call_arg_parts"] = parts_map
+        return
+    parts = parts_map.get(call_index)
+    if parts is None:
+        parts_map[call_index] = [arguments_delta]
+    else:
+        parts.append(arguments_delta)
+
+
+def _finalize_call_arguments(
+    parsing_state: dict[str, Any],
+    call_index: int,
+    tool_call: ToolCall,
+) -> ToolCall:
+    """Materialize any buffered argument fragments onto ``tool_call.arguments`` once."""
+    parts_map: dict[int, list[str]] | None = parsing_state.get("call_arg_parts")
+    if parts_map is not None:
+        parts = parts_map.pop(call_index, None)
+        if parts:
+            if tool_call.arguments:
+                tool_call.arguments = tool_call.arguments + "".join(parts)
+            else:
+                tool_call.arguments = "".join(parts)
+        if not parts_map:
+            parsing_state.pop("call_arg_parts", None)
+    return tool_call
+
+
 def _parse_responses_api_chunk(
     chunk: dict[str, Any],
     in_progress_calls: dict[int, ToolCall],
@@ -199,8 +239,8 @@ def _parse_responses_api_chunk(
     elif event_type == "response.function_call_arguments.delta":
         output_index = chunk.get("output_index", 0)
         text_delta = chunk.get("delta", "")
-        if output_index in updated_calls:
-            updated_calls[output_index].arguments += text_delta
+        if output_index in updated_calls and text_delta:
+            _append_call_argument_delta(parsing_state, output_index, text_delta)
         if text_delta:
             events.append(ToolCallDeltaEvent(index=output_index, arguments_delta=text_delta))
     elif event_type == "response.output_item.done":
@@ -208,12 +248,13 @@ def _parse_responses_api_chunk(
         if output_item.get("type") == "function_call":
             output_index = chunk.get("output_index", 0)
             if output_index in updated_calls:
-                tool_call = updated_calls.pop(output_index)
+                tool_call = _finalize_call_arguments(parsing_state, output_index, updated_calls.pop(output_index))
                 tool_call.arguments = output_item.get("arguments", tool_call.arguments)
                 events.append(ToolCallDoneEvent(tool_call=tool_call))
     elif event_type == "response.completed":
         response_details = chunk.get("response", {})
-        events.extend(ToolCallDoneEvent(tool_call=tool_call) for tool_call in updated_calls.values())
+        for call_index, tool_call in updated_calls.items():
+            events.append(ToolCallDoneEvent(tool_call=_finalize_call_arguments(parsing_state, call_index, tool_call)))
         updated_calls = {}
         usage_details = response_details.get("usage", {})
         if usage_details:
@@ -245,6 +286,8 @@ _FINISH_REASON_MAP: dict[str, str] = {
 
 def _update_inline_backtick_depth(current_depth: int, delta_text: str) -> int:
     """Track unclosed single-line inline backtick depth (``1`` or ``2``) across ``reasoning_content`` deltas."""
+    if "`" not in delta_text:
+        return 0 if "\n" in delta_text else current_depth
     index = 0
     length = len(delta_text)
     while index < length:
@@ -324,9 +367,9 @@ def _flush_parsing_buffers(
     if parsing_state.get("split_thought_tail"):
         events.append(ReasoningDeltaEvent(delta=parsing_state["split_thought_tail"]))
 
-    if parsing_state["mode"] == "tool_calling" and parsing_state["buffer"]:
-        events.extend(_emit_tool_call_events(parsing_state["buffer"]))
-        parsing_state["buffer"] = ""
+    if parsing_state["mode"] == "tool_calling" and (parsing_state.get("buffer_parts") or parsing_state.get("buffer")):
+        buffered_payload = _pop_tool_buffer(parsing_state)
+        events.extend(_emit_tool_call_events(buffered_payload))
         parsing_state["mode"] = "text"
 
     if parsing_state["pending"]:
@@ -336,20 +379,25 @@ def _flush_parsing_buffers(
             events.append(TextDeltaEvent(delta=parsing_state["pending"]))
         parsing_state["pending"] = ""
 
+    if updated_calls:
+        for call_index, tool_call in updated_calls.items():
+            events.append(ToolCallDoneEvent(tool_call=_finalize_call_arguments(parsing_state, call_index, tool_call)))
+        updated_calls = {}
+
     for transient_key in (
         "inline_code",
         "expected_close",
         "reasoning_open_ticks",
         "reasoning_seen",
+        "reasoning_parts",
+        "reasoning_len",
+        "buffer_parts",
+        "call_arg_parts",
         "had_visible_text",
         "recovering_split_thought",
         "split_thought_tail",
     ):
         parsing_state.pop(transient_key, None)
-
-    if updated_calls:
-        events.extend(ToolCallDoneEvent(tool_call=tool_call) for tool_call in updated_calls.values())
-        updated_calls = {}
 
     return updated_calls
 
@@ -399,7 +447,12 @@ def parse_sse_event(
 
     raw_payload = sse_event.data
     if raw_payload == "[DONE]":
-        if in_progress_calls or parsing_state.get("buffer") or parsing_state.get("pending"):
+        if (
+            in_progress_calls
+            or parsing_state.get("buffer")
+            or parsing_state.get("buffer_parts")
+            or parsing_state.get("pending")
+        ):
             done_events: list[StreamEvent] = []
             had_calls = bool(in_progress_calls or parsing_state.get("mode") == "tool_calling")
             remaining_calls = _flush_parsing_buffers(parsing_state, dict(in_progress_calls), done_events)
@@ -420,8 +473,6 @@ def parse_sse_event(
         return error_events, in_progress_calls, parsing_state
 
     events: list[StreamEvent] = []
-    updated_calls = dict(in_progress_calls)
-
     events, updated_calls, parsing_state = _parse_responses_api_chunk(chunk, in_progress_calls, events, parsing_state)
     if events:
         return events, updated_calls, parsing_state
@@ -433,7 +484,7 @@ def parse_sse_event(
 
         reasoning_delta = _extract_delta_reasoning(delta)
         if reasoning_delta:
-            if "reasoning_seen" in parsing_state or not parsing_state.get("had_visible_text"):
+            if "reasoning_parts" in parsing_state or not parsing_state.get("had_visible_text"):
                 open_ticks = _update_inline_backtick_depth(
                     parsing_state.get("reasoning_open_ticks", 0),
                     reasoning_delta,
@@ -442,17 +493,26 @@ def parse_sse_event(
                     parsing_state["reasoning_open_ticks"] = open_ticks
                 else:
                     parsing_state.pop("reasoning_open_ticks", None)
-                parsing_state["reasoning_seen"] = parsing_state.get("reasoning_seen", "") + reasoning_delta
+                reasoning_parts: list[str] | None = parsing_state.get("reasoning_parts")
+                if reasoning_parts is None:
+                    parsing_state["reasoning_parts"] = [reasoning_delta]
+                    parsing_state["reasoning_len"] = len(reasoning_delta)
+                else:
+                    reasoning_parts.append(reasoning_delta)
+                    parsing_state["reasoning_len"] += len(reasoning_delta)
             events.append(ReasoningDeltaEvent(delta=reasoning_delta))
 
         text_delta = _extract_delta_text(delta)
         if text_delta:
-            prior_reasoning = parsing_state.pop("reasoning_seen", "")
+            prior_reasoning_parts: list[str] | None = parsing_state.pop("reasoning_parts", None)
+            prior_reasoning_len: int = parsing_state.pop("reasoning_len", 0)
             open_reasoning_ticks = parsing_state.pop("reasoning_open_ticks", 0)
 
             # Guard 1: oMLX dumps accumulated reasoning_content verbatim into content if EOS hits before </think>
-            if len(prior_reasoning) >= 20 and text_delta.strip() == prior_reasoning.strip():
-                text_delta = ""
+            if prior_reasoning_parts and prior_reasoning_len >= 20:
+                prior_reasoning = "".join(prior_reasoning_parts)
+                if text_delta.strip() == prior_reasoning.strip():
+                    text_delta = ""
 
             # Guard 2: Server-side reasoning parser split prematurely on literal `</think>` inside inline backticks
             if text_delta and open_reasoning_ticks > 0:
@@ -463,34 +523,40 @@ def parse_sse_event(
                 text_delta = _consume_recovered_split_thought(text_delta, parsing_state, events)
 
             if text_delta:
-                if prior_reasoning:
+                if prior_reasoning_parts:
                     parsing_state["had_visible_text"] = True
                 remaining_content = parsing_state.get("pending", "") + text_delta
                 parsing_state["pending"] = ""
                 _run_tag_state_machine(remaining_content, parsing_state, events)
 
-        for tool_call_item in delta.get("tool_calls") or []:
-            if parsing_state.get("split_thought_tail"):
-                events.append(ReasoningDeltaEvent(delta=parsing_state.pop("split_thought_tail")))
-            parsing_state.pop("recovering_split_thought", None)
-            tool_call_index, tool_call_id, tool_name, arguments_delta = _extract_tool_call_chunk(tool_call_item)
-            if tool_call_index not in updated_calls:
-                final_tool_call_id = tool_call_id if tool_call_id else f"call_{tool_call_index}"
-                updated_calls[tool_call_index] = ToolCall(
-                    index=tool_call_index, id=final_tool_call_id, name=tool_name or ""
-                )
-                events.append(ToolCallStreamingEvent())
-                events.append(ToolCallStartEvent(index=tool_call_index, id=final_tool_call_id, name=tool_name or ""))
-            else:
-                existing_call = updated_calls[tool_call_index]
-                if tool_name and not existing_call.name:
-                    existing_call.name = tool_name
-                if tool_call_id and existing_call.id == f"call_{tool_call_index}":
-                    existing_call.id = tool_call_id
+        tool_call_deltas = delta.get("tool_calls")
+        if tool_call_deltas:
+            if updated_calls is in_progress_calls:
+                updated_calls = dict(in_progress_calls)
+            for tool_call_item in tool_call_deltas:
+                if parsing_state.get("split_thought_tail"):
+                    events.append(ReasoningDeltaEvent(delta=parsing_state.pop("split_thought_tail")))
+                parsing_state.pop("recovering_split_thought", None)
+                tool_call_index, tool_call_id, tool_name, arguments_delta = _extract_tool_call_chunk(tool_call_item)
+                if tool_call_index not in updated_calls:
+                    final_tool_call_id = tool_call_id if tool_call_id else f"call_{tool_call_index}"
+                    updated_calls[tool_call_index] = ToolCall(
+                        index=tool_call_index, id=final_tool_call_id, name=tool_name or ""
+                    )
+                    events.append(ToolCallStreamingEvent())
+                    events.append(
+                        ToolCallStartEvent(index=tool_call_index, id=final_tool_call_id, name=tool_name or "")
+                    )
+                else:
+                    existing_call = updated_calls[tool_call_index]
+                    if tool_name and not existing_call.name:
+                        existing_call.name = tool_name
+                    if tool_call_id and existing_call.id == f"call_{tool_call_index}":
+                        existing_call.id = tool_call_id
 
-            updated_calls[tool_call_index].arguments += arguments_delta
-            if arguments_delta:
-                events.append(ToolCallDeltaEvent(index=tool_call_index, arguments_delta=arguments_delta))
+                if arguments_delta:
+                    _append_call_argument_delta(parsing_state, tool_call_index, arguments_delta)
+                    events.append(ToolCallDeltaEvent(index=tool_call_index, arguments_delta=arguments_delta))
 
         events, updated_calls, parsing_state = _handle_finish_reason(
             finish_reason, parsing_state, updated_calls, events
