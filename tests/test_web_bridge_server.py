@@ -197,3 +197,136 @@ async def test_start_failure_is_logged_not_lost(caplog) -> None:
         await _drain()
 
     assert any("address already in use" in record.message for record in caplog.records)
+
+
+# --- Streaming snapshot drops, deferred drain ordering, parallel tool pairing ---
+
+
+async def test_snapshot_and_new_client_do_not_drop_or_duplicate_stream_deltas() -> None:
+    """Polling get_snapshot() or registering a second client must not drop buffered deltas."""
+    import json
+
+    from dendrophis.events.types import TextDeltaEvent
+
+    existing_client = _FakeWS()
+    bridge = _bridge_with(existing_client)
+
+    bridge._handle_text_delta(TextDeltaEvent(delta="hello "))
+    # Before the 30ms flush timer fires, a second client connects and /api/snapshot is polled.
+    newcomer_client = _FakeWS()
+    newcomer_snapshot = bridge.register_client(newcomer_client)
+    bridge._handle_text_delta(TextDeltaEvent(delta="world"))
+    polled_snapshot = bridge.get_snapshot()
+    await _drain()
+
+    existing_deltas = [
+        json.loads(raw_msg)["payload"]["delta"]
+        for raw_msg in existing_client.sent
+        if json.loads(raw_msg)["type"] == "THOUGHT_LOG"
+    ]
+    assert "".join(existing_deltas) == "hello world"
+
+    newcomer_snapshot_text = "".join(
+        entry["payload"].get("text", "")
+        for entry in newcomer_snapshot
+        if entry["type"] == "THOUGHT_LOG" and entry["payload"].get("level") == "assistant"
+    )
+    newcomer_live_deltas = [
+        json.loads(raw_msg)["payload"]["delta"]
+        for raw_msg in newcomer_client.sent
+        if json.loads(raw_msg)["type"] == "THOUGHT_LOG"
+    ]
+    assert newcomer_snapshot_text == "hello "
+    assert "".join(newcomer_live_deltas) == "world"
+
+    polled_text = "".join(
+        entry["payload"].get("text", "")
+        for entry in polled_snapshot
+        if entry["type"] == "THOUGHT_LOG" and entry["payload"].get("level") == "assistant"
+    )
+    assert polled_text == "hello world"
+
+
+async def test_defer_drain_serializes_snapshot_before_live_broadcasts() -> None:
+    """register_client(defer_drain=True) buffers live broadcasts until resume_client()."""
+    import json
+
+    client = _FakeWS()
+    bridge = EventBridge()
+    snapshot = bridge.register_client(client, defer_drain=True)
+
+    # Broadcast while caller is still sending the initial snapshot.
+    bridge.broadcast("THOUGHT_LOG", {"text": "live-event", "level": "info"})
+    await _drain()
+    assert client.sent == [], "live sends must wait until resume_client() completes handshake"
+
+    for snapshot_item in snapshot:
+        await client.send_text(json.dumps(snapshot_item))
+    bridge.resume_client(client)
+    await _drain()
+
+    assert len(client.sent) == len(snapshot) + 1
+    assert json.loads(client.sent[-1])["payload"]["text"] == "live-event"
+
+
+async def test_parallel_same_name_tool_calls_match_by_tool_call_id() -> None:
+    """Out-of-order completion of parallel same-name tools must update the matching call ID."""
+    from dendrophis.events.types import (
+        ToolCallStartEvent,
+        ToolExecutionFinishedEvent,
+        ToolExecutionStartedEvent,
+        ToolResultEvent,
+    )
+
+    bridge = EventBridge()
+    bridge._handle_tool_start(ToolCallStartEvent(index=0, id="call-1", name="read"))
+    bridge._handle_tool_start(ToolCallStartEvent(index=1, id="call-2", name="read"))
+
+    bridge._handle_tool_exec_start(
+        ToolExecutionStartedEvent(
+            tool_name="read",
+            description="first",
+            arguments='{"file_path": "first.py"}',
+            tool_call_index=0,
+            tool_call_id="call-1",
+        )
+    )
+    bridge._handle_tool_exec_start(
+        ToolExecutionStartedEvent(
+            tool_name="read",
+            description="second",
+            arguments='{"file_path": "second.py"}',
+            tool_call_index=1,
+            tool_call_id="call-2",
+        )
+    )
+
+    # First call finishes before second call (reversed() visits call-2 first).
+    bridge._handle_tool_exec_finish(
+        ToolExecutionFinishedEvent(
+            tool_name="read",
+            success=True,
+            tool_call_id="call-1",
+            duration_seconds=0.11,
+        )
+    )
+    bridge._handle_tool_result(
+        ToolResultEvent(
+            tool_call_id="call-1",
+            name="read",
+            content="first-content",
+            description="first",
+            arguments='{"file_path": "first.py"}',
+            consecutive_failures=0,
+        )
+    )
+
+    by_id = {entry["id"]: entry for entry in bridge._tool_executions}
+    assert by_id["call-1"]["arguments"] == '{"file_path": "first.py"}'
+    assert by_id["call-1"]["status"] == "success"
+    assert by_id["call-1"]["duration_seconds"] == 0.11
+    assert by_id["call-1"]["output"] == "first-content"
+
+    assert by_id["call-2"]["arguments"] == '{"file_path": "second.py"}'
+    assert by_id["call-2"]["status"] == "running"
+    assert by_id["call-2"]["output"] == ""

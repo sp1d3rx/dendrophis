@@ -98,23 +98,25 @@ def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) ->
             return
 
         await websocket.accept()
-        # Register client and get initial event state history
-        initial_history = bridge.register_client(websocket)
+        # Register client with draining deferred so live broadcasts queue behind
+        # the initial snapshot rather than racing websocket.send_text concurrently.
+        initial_history = bridge.register_client(websocket, defer_drain=True)
         try:
-            # Send initial history batch
             for item in initial_history:
                 await websocket.send_text(json.dumps(item))
+            bridge.resume_client(websocket)
 
             # Keep connection open and listen for incoming messages (e.g. pings/commands)
             while True:
                 data = await websocket.receive_text()
-                # Optional ping handling
+                # Optional ping handling routed through the serialized client drainer
                 if data == "ping":
-                    await websocket.send_text("pong")
+                    bridge.send_to_client(websocket, "pong")
         except WebSocketDisconnect:
-            bridge.unregister_client(websocket)
+            pass
         except Exception as err:
             logger.debug("WebSocket client disconnected with error: %s", err)
+        finally:
             bridge.unregister_client(websocket)
 
     return app
