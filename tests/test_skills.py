@@ -133,4 +133,43 @@ def test_ensure_user_skills_dir_leaves_existing_dir_untouched(tmp_path: Path) ->
     result = ensure_user_skills_dir(dest)
 
     assert result == dest
-    assert [p.name for p in dest.glob("*.md")] == ["my-skill.md"]
+    assert [path.name for path in dest.glob("*.md")] == ["my-skill.md"]
+
+
+def test_reload_clears_deleted_skills_and_skips_unreadable_files(skills_dir: Path) -> None:
+    _write_skill(
+        skills_dir,
+        "keep.md",
+        "---\nname: keep\naliases: [keep-alias]\ndescription: Keep me\n---\n\nKeep body.\n",
+    )
+    _write_skill(
+        skills_dir,
+        "remove.md",
+        "---\nname: remove\naliases: [remove-alias]\ndescription: Remove me\n---\n\nRemove body.\n",
+    )
+    # Invalid UTF-8 file must be skipped without aborting remaining skills.
+    (skills_dir / "bad_utf8.md").write_bytes(b"\xff\xfe\x00invalid")
+
+    manager = SkillManager(skills_dir)
+    manager.load_skills()
+    assert manager.list_skills() == ["keep", "remove"]
+
+    (skills_dir / "remove.md").unlink()
+    manager.load_skills()
+    assert manager.list_skills() == ["keep"]
+    assert manager.get_skill("remove") is None
+    assert manager.get_skill("remove-alias") is None
+
+
+def test_get_instructions_preserves_body_when_frontmatter_contains_dashes(skills_dir: Path) -> None:
+    _write_skill(
+        skills_dir,
+        "dashed.md",
+        '---\nname: dashed\ndescription: "Use --- separator carefully"\n---\n\nActual skill instructions.\n',
+    )
+    manager = SkillManager(skills_dir)
+    manager.load_skills()
+    assert manager.activate("dashed")
+    instructions = manager.get_instructions()
+    assert "Actual skill instructions." in instructions
+    assert "description:" not in instructions

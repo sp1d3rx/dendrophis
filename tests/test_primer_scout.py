@@ -901,3 +901,99 @@ def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
     changed_paths = primer.verify_files(tmp_path)
     assert "a_directory" in changed_paths
     assert any(entry.path == "a_directory" for entry in primer.key_files)
+
+
+def test_build_manifest_budget_counts_unsummarized_structure_entries(primer_dir, project_root, monkeypatch):
+    """Unsummarized entries with structure blocks must decrement _MANIFEST_BUDGET_CHARS."""
+    from dendrophis.memory.project import _project_id
+
+    monkeypatch.setattr(primer_module, "_MANIFEST_BUDGET_CHARS", 250)
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    for file_index in range(10):
+        primer.add_file(
+            f"mod_{file_index:02d}.py",
+            "content",
+            summary="",
+            structure=f"def func_{file_index:02d}(): L1-10 — " + ("detail " * 15),
+        )
+
+    manager, _context = make_manager(project_root)
+    manifest_text, omitted_count = manager._build_manifest_text(primer)
+
+    assert omitted_count > 0
+    assert "omitted to keep the manifest" in manifest_text
+
+
+@pytest.mark.asyncio
+async def test_refresh_chunk_failure_keeps_changed_summarized_files_stale(primer_dir, project_root, monkeypatch):
+    """When chunk 1 succeeds and chunk 2 fails on previously summarized changed files,
+    chunk 2's files must retain their old hashes on disk so they get re-scouted."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    monkeypatch.setattr(primer_module, "_SCOUT_CHUNK_MAX_FILES", 2)
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    for file_index in range(4):
+        module_path = f"mod_{file_index:02d}.py"
+        (project_root / module_path).write_text("version = 1\n")
+        primer.add_file(module_path, "version = 1\n", summary=f"Old summary {file_index}")
+    save_primer(primer)
+
+    # Modify all 4 files on disk so every entry becomes stale with an existing summary.
+    for file_index in range(4):
+        (project_root / f"mod_{file_index:02d}.py").write_text("version = 2\n")
+
+    call_index = 0
+
+    async def fake_execute(agent, payload, context=None):
+        nonlocal call_index
+        call_index += 1
+        scouted_paths = [item["path"] for item in payload["files"]]
+        if call_index == 2:
+            return ExecutionResult(success=False, error="transient chunk 2 failure")
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="task-1",
+                status="success",
+                result={
+                    "understanding": "",
+                    "files": [{"path": path, "summary": f"New summary for {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _context = make_manager(project_root, executor)
+
+    first_result = await manager.refresh_primer_summaries(project_id)
+    assert first_result["scouted"] == 2
+    assert first_result["error"] == "transient chunk 2 failure"
+
+    # Reload from disk: chunk 2's files must STILL be detected as stale!
+    after_first = load_primer(project_id)
+    assert after_first is not None
+    still_stale = after_first.verify_files(project_root)
+    assert sorted(still_stale) == ["mod_02.py", "mod_03.py"]
+
+
+def test_save_project_primer_extra_files_rejects_traversal_and_normalizes(primer_dir, project_root):
+    """extra_files must reject paths escaping the project root and normalize './' prefixes."""
+    from dendrophis.memory.project import load_primer
+
+    outside_file = project_root.parent / "outside_secret.py"
+    outside_file.write_text("secret = True\n")
+
+    manager, _context = make_manager(project_root)
+    project_id = manager.save_project_primer(extra_files=["../outside_secret.py", "./alpha.py", "alpha.py"])
+    assert project_id is not None
+
+    reloaded = load_primer(project_id)
+    assert reloaded is not None
+    tracked_paths = [entry.path for entry in reloaded.key_files]
+    assert tracked_paths == ["alpha.py"]

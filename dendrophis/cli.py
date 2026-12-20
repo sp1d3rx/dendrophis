@@ -155,11 +155,16 @@ def _read_session_archive(session_file: Path) -> dict[str, Any]:
 
 def _sorted_session_files(sessions_dir: Path) -> list[Path]:
     """Return saved session files ordered newest-first."""
-    return sorted(
-        sessions_dir.glob("session-*.json*"),
-        key=lambda session_file: session_file.stat().st_mtime,
-        reverse=True,
-    )
+    dated_files: list[tuple[float, Path]] = []
+    for session_file in sessions_dir.glob("session-*.json*"):
+        if not session_file.name.endswith((".json", ".json.xz")):
+            continue
+        try:
+            dated_files.append((session_file.stat().st_mtime, session_file))
+        except OSError:
+            continue
+    dated_files.sort(key=lambda entry: entry[0], reverse=True)
+    return [session_file for _mtime, session_file in dated_files]
 
 
 def _list_sessions() -> None:
@@ -467,13 +472,16 @@ def _cmd_model_config(model_id: str, config_path: str | None = None) -> None:
 
 def _setup_exception_log() -> None:
     log_path = Path.home() / ".config" / "dendrophis" / "exceptions.log"
-    ensure_secure_dir(log_path.parent)
-    handler = logging.FileHandler(log_path)
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s\n%(message)s\n"))
-    logging.root.addHandler(handler)
-    logging.root.setLevel(logging.WARNING)
-    ensure_secure_file(log_path)
+    try:
+        ensure_secure_dir(log_path.parent)
+        handler = logging.FileHandler(log_path)
+        handler.setLevel(logging.WARNING)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s\n%(message)s\n"))
+        logging.root.addHandler(handler)
+        logging.root.setLevel(logging.WARNING)
+        ensure_secure_file(log_path)
+    except OSError as log_error:
+        logger.debug("Could not set up exception log at %s: %s", log_path, log_error)
 
 
 def main() -> None:
@@ -566,8 +574,10 @@ def main() -> None:
         )
     app.run()
 
-    saved = app._session.save_session()
-    if saved:
-        print(f"Session: {app._session.session_id[:8]}")
+    session = getattr(app, "_session", None)
+    if session is not None:
+        saved = session.save_session()
+        if saved:
+            print(f"Session: {session.session_id[:8]}")
 
     sys.exit(0)

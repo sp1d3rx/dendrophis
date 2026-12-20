@@ -419,17 +419,16 @@ class PrimerManager:
                         pass
 
             # Path 3: Explicit files passed by the caller (e.g. the save_primer tool).
-            # Resolve relative paths against the project root first, then CWD.
+            # Resolve relative paths against the project root first, then CWD, always
+            # enforcing containment inside resolved_root and canonical relative paths.
             for extra_file in extra_files or []:
                 candidate_path = Path(extra_file)
                 relative_path: str | None = None
                 if candidate_path.is_absolute():
                     relative_path = _resolve_path(str(candidate_path))
                 else:
-                    root_relative_candidate = resolved_root / candidate_path
-                    if root_relative_candidate.is_file():
-                        relative_path = str(candidate_path)
-                    else:
+                    relative_path = _resolve_path(str(resolved_root / candidate_path))
+                    if relative_path is None:
                         relative_path = _resolve_path(str(candidate_path))
                 if relative_path:
                     _capture_file(relative_path)
@@ -535,18 +534,23 @@ class PrimerManager:
                 return result
 
             # Re-hash against disk to find files that changed since last save.
-            # verify_files mutates content_hash in place, so snapshot the old
-            # hashes first: a changed file that fails to receive a new summary
-            # must keep its old hash so the next cycle re-scouts it instead of
-            # treating the stale summary as current.
+            # verify_files mutates content_hash in place across all tracked files,
+            # so snapshot both old and new hashes, then restore old hashes for all
+            # stale entries up front. Each entry's hash only advances once its
+            # chunk actually produces a new summary — so saving after chunk 1
+            # never marks chunk 2's not-yet-scouted or failed files as fresh.
             old_hashes_by_path = {file_entry.path: file_entry.content_hash for file_entry in primer.key_files}
             changed_paths = set(primer.verify_files(root))
+            new_hashes_by_path = {file_entry.path: file_entry.content_hash for file_entry in primer.key_files}
 
             stale_entries: list[FileEntry] = [
                 file_entry
                 for file_entry in primer.key_files
                 if not file_entry.summary or file_entry.path in changed_paths
             ]
+            for file_entry in stale_entries:
+                if file_entry.path in old_hashes_by_path:
+                    file_entry.content_hash = old_hashes_by_path[file_entry.path]
 
             result["skipped"] = len(primer.key_files) - len(stale_entries)
             if not stale_entries:
@@ -589,12 +593,10 @@ class PrimerManager:
                     new_summary = summary_by_path.get(file_entry.path, "").strip()
                     if new_summary:
                         file_entry.summary = new_summary[:_SUMMARY_CAP]
+                        if file_entry.path in new_hashes_by_path:
+                            file_entry.content_hash = new_hashes_by_path[file_entry.path]
                         primer.mark_fresh(file_entry.path)
                         chunk_scouted += 1
-                    elif file_entry.path in old_hashes_by_path:
-                        # No summary this cycle: roll back the hash verify_files
-                        # bumped so the file stays stale and gets retried.
-                        file_entry.content_hash = old_hashes_by_path[file_entry.path]
                 result["scouted"] += chunk_scouted
 
                 understanding_text = str(scout_result.get("understanding", "")).strip()
@@ -787,9 +789,11 @@ class PrimerManager:
                 # manifest small once the scout has run.
                 entry_text = f"- {file_entry.path}: (no summary yet)"
                 structure_text = file_entry.structure or ""
-                fits = len(entry_text) + len(structure_text) <= budget_remaining
-                if fits and structure_text:
-                    entry_text += "\n" + structure_text
+                candidate_text = f"{entry_text}\n{structure_text}" if structure_text else entry_text
+                fits = len(candidate_text) <= budget_remaining
+                if fits:
+                    entry_text = candidate_text
+                    budget_remaining -= len(entry_text)
             if not fits:
                 omitted_count += 1
                 entry_text = f"- {file_entry.path}"
@@ -881,7 +885,7 @@ class PrimerManager:
             if root is None:
                 return False
 
-            primer = load_primer(_project_id(root))
+            primer = load_primer(_project_id(root), self._exclude_patterns)
             if primer is None:
                 return False
 
@@ -895,8 +899,17 @@ class PrimerManager:
                 return False
 
             relative_target = str(resolved_target.relative_to(resolved_root))
+            if is_excluded_from_primer(relative_target, self._exclude_patterns):
+                self._log(f"Refused to track excluded temporary/noise file: {relative_target}")
+                return False
+            stat_info = resolved_target.stat()
             text = resolved_target.read_text(encoding="utf-8", errors="replace")
-            primer.add_file(relative_target, text)
+            primer.add_file(
+                relative_target,
+                text,
+                structure=_structure_evidence_for_file(relative_target, text),
+                mtime_ns=stat_info.st_mtime_ns,
+            )
             primer.mark_all_fresh()
             save_primer(primer)
             self._log(f"Tracked file: {relative_target}")
@@ -920,7 +933,7 @@ class PrimerManager:
             if root is None:
                 return False
 
-            primer = load_primer(_project_id(root))
+            primer = load_primer(_project_id(root), self._exclude_patterns)
             if primer is None:
                 return False
 

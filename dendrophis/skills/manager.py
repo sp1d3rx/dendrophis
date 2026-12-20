@@ -63,11 +63,17 @@ class SkillManager:
 
     def load_skills(self) -> None:
         """Scan skills directory and parse Markdown files."""
+        self._all_skills.clear()
+        self._aliases.clear()
         if not self.skills_dir.exists():
             return
 
         for md_file in sorted(self.skills_dir.glob("*.md")):
-            content = md_file.read_text(encoding="utf-8")
+            try:
+                content = md_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as read_error:
+                logger.warning("Skipping unreadable skill file %s: %s", md_file.name, read_error)
+                continue
             skill = self._parse_skill(content)
             if skill:
                 self._all_skills[skill.name] = skill
@@ -171,13 +177,11 @@ class SkillManager:
         instructions = ["\n# Active Skills Instructions\n"]
         scripts_dir = str(BUNDLED_SCRIPTS_DIR)
         for skill in self.active_skills.values():
-            parts = skill.raw_content.split("---", 2)
-            if len(parts) >= 3:
-                body = parts[2].strip()
-            elif len(parts) >= 2:
-                body = parts[1].strip()
+            frontmatter_match = re.match(r"^---\s*\n.*?\n---\s*(?:\n|$)", skill.raw_content, re.DOTALL)
+            if frontmatter_match:
+                body = skill.raw_content[frontmatter_match.end() :].strip()
             else:
-                body = skill.raw_content
+                body = skill.raw_content.strip()
             instructions.append(body.replace("{{scripts_dir}}", scripts_dir))
 
         return "\n".join(instructions)
