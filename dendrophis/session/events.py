@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -103,9 +104,9 @@ class SessionEventHandler:
         self._session.switch_model(event.model_id)
 
     @listen
-    def _on_memory_recall_request(self, event: MemoryRecallRequestEvent) -> None:
-        """Force a memory association right now (the /recall slash command)."""
-        self._session.recall_memory(event.trigger)
+    async def _on_memory_recall_request(self, event: MemoryRecallRequestEvent) -> None:
+        """Force a memory association right now (the /recall slash command) off the event loop."""
+        await asyncio.to_thread(self._session.recall_memory, event.trigger)
 
     @listen
     def _on_temperature_change_request(self, event: TemperatureChangeRequest) -> None:

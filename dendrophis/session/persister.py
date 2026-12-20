@@ -8,9 +8,11 @@ Responsibilities:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import lzma
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -89,19 +91,69 @@ def _summarize_session_payload(session_payload: dict[str, Any], session_file: Pa
 # large files); mtime+size keying invalidates naturally on re-save/replace.
 _SCAN_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _SCAN_CACHE_LIMIT = 256
+_INDEX_FILENAME = ".session_index.json"
 
 
-def _scan_session_file(session_file: Path) -> dict[str, Any] | None:
-    """Read and summarize one session file, with an mtime-keyed cache."""
+def _load_disk_session_index(target_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load the lightweight per-directory session summary index if present."""
+    index_path = target_dir / _INDEX_FILENAME
     try:
-        stat = session_file.stat()
+        if index_path.is_file():
+            raw_index = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(raw_index, dict):
+                return raw_index
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return {}
+
+
+def _save_disk_session_index(target_dir: Path, index_data: dict[str, dict[str, Any]]) -> None:
+    """Atomically persist the lightweight session summary index."""
+    index_path = target_dir / _INDEX_FILENAME
+    tmp_path = target_dir / f"{_INDEX_FILENAME}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(index_data, ensure_ascii=False), encoding="utf-8")
+        ensure_secure_file(tmp_path)
+        tmp_path.replace(index_path)
+    except OSError as index_error:
+        logger.debug("Could not write session index %s: %s", index_path, index_error)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+def _scan_session_file(
+    session_file: Path,
+    *,
+    file_stat: os.stat_result | None = None,
+    disk_index: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read and summarize one session file using memory + disk mtime/size index."""
+    try:
+        stat = file_stat if file_stat is not None else session_file.stat()
     except OSError as err:
         logger.debug("Skipping unreadable session file %s: %s", session_file, err)
-        return None
+        return None, False
+
     cache_key = (str(session_file), stat.st_mtime_ns, stat.st_size)
     cached = _SCAN_CACHE.get(cache_key)
     if cached is not None:
-        return dict(cached)
+        return dict(cached), False
+
+    if disk_index is not None:
+        index_entry = disk_index.get(session_file.name)
+        if (
+            isinstance(index_entry, dict)
+            and index_entry.get("mtime_ns") == stat.st_mtime_ns
+            and index_entry.get("size") == stat.st_size
+            and isinstance(index_entry.get("summary"), dict)
+        ):
+            indexed_summary = dict(index_entry["summary"])
+            indexed_summary["path"] = str(session_file)
+            if len(_SCAN_CACHE) >= _SCAN_CACHE_LIMIT:
+                _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
+            _SCAN_CACHE[cache_key] = indexed_summary
+            return dict(indexed_summary), False
+
     try:
         if session_file.suffix == ".xz":
             with lzma.open(session_file, "rb") as file_handle:
@@ -111,11 +163,18 @@ def _scan_session_file(session_file: Path) -> dict[str, Any] | None:
         summary = _summarize_session_payload(session_payload, session_file)
     except (OSError, lzma.LZMAError, UnicodeDecodeError, json.JSONDecodeError, TypeError, AttributeError) as err:
         logger.debug("Skipping unreadable session file %s: %s", session_file, err)
-        return None
+        return None, False
+
     if len(_SCAN_CACHE) >= _SCAN_CACHE_LIMIT:
         _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
     _SCAN_CACHE[cache_key] = summary
-    return dict(summary)
+    if disk_index is not None:
+        disk_index[session_file.name] = {
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "summary": summary,
+        }
+    return dict(summary), True
 
 
 def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -124,16 +183,34 @@ def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) 
     if not target_dir.exists():
         return []
 
-    session_files = sorted(
-        target_dir.glob("session-*.json*"),
-        key=lambda session_file: session_file.stat().st_mtime,
-        reverse=True,
-    )
+    candidates_with_stat: list[tuple[float, Path, os.stat_result]] = []
+    try:
+        with os.scandir(target_dir) as dir_entries:
+            for dir_entry in dir_entries:
+                name = dir_entry.name
+                if not name.startswith("session-") or ".json" not in name:
+                    continue
+                try:
+                    entry_stat = dir_entry.stat()
+                except OSError:
+                    continue
+                candidates_with_stat.append((entry_stat.st_mtime, Path(dir_entry.path), entry_stat))
+    except OSError:
+        return []
+
+    candidates_with_stat.sort(key=lambda item: item[0], reverse=True)
+    disk_index = _load_disk_session_index(target_dir)
+    index_dirty = False
     loaded_sessions: list[dict[str, Any]] = []
-    for session_file in session_files[:limit]:
-        summary = _scan_session_file(session_file)
+    for _mtime, session_file, entry_stat in candidates_with_stat[:limit]:
+        summary, was_parsed = _scan_session_file(session_file, file_stat=entry_stat, disk_index=disk_index)
+        if was_parsed:
+            index_dirty = True
         if summary is not None:
             loaded_sessions.append(summary)
+
+    if index_dirty:
+        _save_disk_session_index(target_dir, disk_index)
     return loaded_sessions
 
 
@@ -219,13 +296,13 @@ class SessionPersister:
             timestamp = datetime.now().strftime("%Y-%m-%d.%H%M%S")
             filepath = sessions_dir / f"session-{short_id}.{timestamp}.json.xz"
 
-        # Build session data
+        # Build session data — omit transcript when identical to messages (~2x smaller archive;
+        # load() deep-copies messages as transcript when transcript is absent).
         session_data: dict[str, Any] = {
             "session_id": session_id,
             "timestamp": datetime.now().isoformat(),
             "model": self._config.llm.model,
             "messages": self._context.messages,
-            "transcript": self._context.transcript,
             "stats": {
                 "prompt_tokens": self._stats.prompt_tokens,
                 "completion_tokens": self._stats.completion_tokens,
@@ -233,6 +310,8 @@ class SessionPersister:
                 "total_cost_usd": self._stats.total_cost_usd,
             },
         }
+        if self._context.transcript != self._context.messages:
+            session_data["transcript"] = self._context.transcript
 
         if fork_name is not None:
             session_data["fork_name"] = fork_name
@@ -253,6 +332,20 @@ class SessionPersister:
             # of dropping the error silently (the caller only sees None).
             self._log(f"save_session failed for {filepath}: {save_error!s}")
             return None
+
+        # Update lightweight metadata index so future cold scans skip LZMA decompression.
+        try:
+            saved_stat = filepath.stat()
+            summary = _summarize_session_payload(session_data, filepath)
+            disk_index = _load_disk_session_index(filepath.parent)
+            disk_index[filepath.name] = {
+                "mtime_ns": saved_stat.st_mtime_ns,
+                "size": saved_stat.st_size,
+                "summary": summary,
+            }
+            _save_disk_session_index(filepath.parent, disk_index)
+        except OSError as index_error:
+            self._log(f"Failed to update session index: {index_error}")
 
         # Enforce retention: drop saved sessions older than the configured age.
         # Runs only AFTER the current session is safely on disk, and prune
@@ -354,16 +447,6 @@ class SessionPersister:
                 saved_prompt_cache_key = session_payload.get("prompt_cache_key")
                 if saved_prompt_cache_key:
                     self._config.llm.prompt_cache_key = saved_prompt_cache_key
-
-            # Recalculate turn count and turn-to-index map from restored messages
-            turn_index_map: dict[int, int] = {0: 0}
-            turn_counter = 0
-            for message_index, message in enumerate(self._context.messages):
-                if message.get("role") == "user":
-                    turn_counter += 1
-                    turn_index_map[turn_counter] = message_index
-            self._context._turn_count = turn_counter
-            self._context._turn_to_index = turn_index_map
 
             session_summary = {
                 "message_count": sum(1 for message in self._context.transcript if message.get("role") != "system"),

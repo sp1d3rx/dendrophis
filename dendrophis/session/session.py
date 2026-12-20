@@ -417,9 +417,23 @@ class Session:
             self._session_file = session_file
             self.fork_name = loaded_summary.get("fork_name")
             self.parent_session_id = loaded_summary.get("parent_session_id")
-            # Update LLM config with loaded model
+            # Apply the saved model explicitly (do not rely on the persister's
+            # side-effect mutation of the shared config) and notify UI via
+            # ModelSwitchedEvent, mirroring switch_model: without the event,
+            # panels that cache model state from it keep showing the
+            # pre-load model while chat already runs the restored one.
             if loaded_summary.get("model"):
+                saved_model = loaded_summary["model"]
+                self.config.llm.model = saved_model
                 self.llm._config = self.config.llm
+                active = self.models_by_id.get(saved_model)
+                if active and active.context_window > 0:
+                    if self.config.llm.context_limit <= 0 or self.config.llm.context_limit > active.context_window:
+                        self.config.llm.context_limit = active.context_window
+                    self.context._config = self.config
+                self._emit(ModelSwitchedEvent(model_id=saved_model, context_window=self.config.llm.context_limit))
+                if self._chat:
+                    self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
             # Emit events for UI to refresh
             self._emit(
                 ContextUpdatedEvent(
@@ -552,6 +566,8 @@ class Session:
         self.context.reset()
         self.stats.reset()
         self._understanding_detector.reset()
+        self._chat.surfaced_memories.clear()
+        self._chat._verdict_cursor = 0
         if self._skill_manager is not None:
             self._skill_manager.clear_active()
         self.context.update_system_prompt_caching(

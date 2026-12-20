@@ -161,8 +161,10 @@ class ChatOrchestrator:
     # callback discards each so the set never grows unbounded).
     _memory_verdict_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
     # Memories surfaced via association so far this session: (memory_id, summary).
-    # Feeds post-turn memory verdicts.
+    # Feeds post-turn memory verdicts; _verdict_cursor tracks which entries have
+    # already been scheduled so prior turns are never re-graded.
     surfaced_memories: list[tuple[str, str]] = field(default_factory=list)
+    _verdict_cursor: int = 0
 
     def _log(self, message: str) -> None:
         """Log a debug message to file."""
@@ -212,8 +214,7 @@ class ChatOrchestrator:
     def _record_surfaced_association(self, association: MemoryAssociationEvent) -> None:
         """Single recording path for surfaced memories: context, event, log, session list."""
         summary = association.memory_summary or ""
-        memory_id = association.memory_id[:8]
-        self.context.append_system(f"[Memory surfaced (ID: {memory_id}): {summary}]")
+        self.context.append_system(f"[Memory surfaced (ID: {association.memory_id}): {summary}]")
         self._emit(association)
         self._record_surface(association)
         self.surfaced_memories.append((association.memory_id, summary))
@@ -531,9 +532,11 @@ class ChatOrchestrator:
                     except Exception as stats_task_error:
                         self._log(f"Failed to cancel stats task: {stats_task_error}")
 
-            # Post-turn usefulness verdicts for surfaced memories: fire-and-forget so
-            # turn finalisation and UI teardown are never blocked (gated by config).
-            self._schedule_memory_verdicts(text, self.surfaced_memories)
+            # Post-turn usefulness verdicts for newly surfaced memories only:
+            # fire-and-forget so turn finalisation and UI teardown are never blocked.
+            newly_surfaced_memories = self.surfaced_memories[self._verdict_cursor :]
+            self._verdict_cursor = len(self.surfaced_memories)
+            self._schedule_memory_verdicts(text, newly_surfaced_memories)
 
             try:
                 if self.is_caching_enabled() and self.config.caching.tier2_file_blocks:

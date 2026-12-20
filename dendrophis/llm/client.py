@@ -311,6 +311,9 @@ class LLMClient:
                     current_text = _content_to_text(content)
                     previous_message["content"] = (previous_text + "\n\n" + current_text).strip()
 
+                if "cache_control" in message_dict:
+                    previous_message["cache_control"] = message_dict["cache_control"]
+
                 if "tool_calls" in message_dict and isinstance(message_dict["tool_calls"], list):
                     existing_calls = previous_message.setdefault("tool_calls", [])
                     existing_ids = {
@@ -528,6 +531,14 @@ class LLMClient:
         """Transform text system prompt, compaction, or large tool outputs to 1-bit images for VLMs."""
         self.last_visual_tokens_saved = 0
 
+        if not (
+            self._config.visual_system_prompt
+            or self._config.visual_tool_results
+            or self._config.visual_compaction
+            or self._config.visual_user_prompts
+        ):
+            return messages_list
+
         if not is_vlm_model(self._config.model):
             return messages_list
 
@@ -554,21 +565,22 @@ class LLMClient:
                 )
                 if data_uri:
                     self.last_visual_tokens_saved += self._count_visual_savings(content_data)
-                    transformed_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": "System Instructions & Tool Declarations (8-bit Grayscale visual image):",
-                                },
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": data_uri},
-                                },
-                            ],
-                        }
-                    )
+                    visual_system_msg: dict[str, Any] = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "System Instructions & Tool Declarations (8-bit Grayscale visual image):",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": data_uri},
+                            },
+                        ],
+                    }
+                    if "cache_control" in message_item:
+                        visual_system_msg["cache_control"] = message_item["cache_control"]
+                    transformed_messages.append(visual_system_msg)
                     continue
 
             # 2. Visual Tool Results — emit all `role: tool` stubs first, then attach `role: user` images
@@ -627,21 +639,22 @@ class LLMClient:
                 )
                 if data_uri:
                     self.last_visual_tokens_saved += self._count_visual_savings(content_data)
-                    transformed_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": "Compacted Past Conversation Snapshot (8-bit Grayscale visual PNG):",
-                                },
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": data_uri},
-                                },
-                            ],
-                        }
-                    )
+                    visual_compaction_msg: dict[str, Any] = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Compacted Past Conversation Snapshot (8-bit Grayscale visual PNG):",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": data_uri},
+                            },
+                        ],
+                    }
+                    if "cache_control" in message_item:
+                        visual_compaction_msg["cache_control"] = message_item["cache_control"]
+                    transformed_messages.append(visual_compaction_msg)
                     continue
 
             # 4. Visual User Prompts / Error Logs
@@ -656,21 +669,22 @@ class LLMClient:
                 )
                 if data_uri:
                     self.last_visual_tokens_saved += self._count_visual_savings(content_data)
-                    transformed_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": f"User Prompt ({len(content_data)} chars, 8-bit Grayscale visual PNG):",
-                                },
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": data_uri},
-                                },
-                            ],
-                        }
-                    )
+                    visual_user_msg: dict[str, Any] = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"User Prompt ({len(content_data)} chars, 8-bit Grayscale visual PNG):",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": data_uri},
+                            },
+                        ],
+                    }
+                    if "cache_control" in message_item:
+                        visual_user_msg["cache_control"] = message_item["cache_control"]
+                    transformed_messages.append(visual_user_msg)
                     continue
 
             transformed_messages.append(message_item)

@@ -347,17 +347,43 @@ class PrimerManager:
                 except (ValueError, OSError):
                     return None
 
+            seen_paths: set[str] = set()
+            existing_by_path = {entry.path: entry for entry in primer.key_files}
+
             # Helper: capture a file into the primer with cached structure evidence.
             def _capture_file(relative_path: str) -> None:
+                if relative_path in seen_paths:
+                    return
+                seen_paths.add(relative_path)
                 if is_excluded_from_primer(relative_path, self._exclude_patterns):
                     self._log(f"Skipped excluded file during primer save: {relative_path}")
                     return
+                full_file_path = resolved_root / relative_path
                 try:
-                    text = (resolved_root / relative_path).read_text(encoding="utf-8", errors="replace")
+                    stat_info = full_file_path.stat()
+                    existing_entry = existing_by_path.get(relative_path)
+                    if (
+                        existing_entry is not None
+                        and existing_entry.mtime_ns > 0
+                        and existing_entry.mtime_ns == stat_info.st_mtime_ns
+                        and existing_entry.size_bytes == stat_info.st_size
+                        and (not relative_path.endswith(".py") or existing_entry.structure)
+                    ):
+                        return
+                    text = full_file_path.read_text(encoding="utf-8", errors="replace")
+                    if (
+                        existing_entry is not None
+                        and existing_entry.content_hash == _hash_file(full_file_path)
+                        and (not relative_path.endswith(".py") or existing_entry.structure)
+                    ):
+                        existing_entry.mtime_ns = stat_info.st_mtime_ns
+                        existing_entry.size_bytes = stat_info.st_size
+                        return
                     primer.add_file(
                         relative_path,
                         text,
                         structure=_structure_evidence_for_file(relative_path, text),
+                        mtime_ns=stat_info.st_mtime_ns,
                     )
                 except OSError as read_error:
                     self._log(f"Skipping unreadable primer file {relative_path}: {read_error}")
@@ -791,15 +817,32 @@ class PrimerManager:
         hash_changed = False
         for file_entry in primer.key_files:
             full_path = root / file_entry.path
-            # A fresh entry that already carries evidence needs no disk read
-            # at all; only stale hashes or missing evidence trigger a re-derive.
-            evidence_is_missing = not file_entry.structure
+            # Only Python files yield structural evidence; non-Python files
+            # always have structure == "" and must not be re-read every time.
+            evidence_is_missing = file_entry.path.endswith(".py") and not file_entry.structure
+            try:
+                stat_info = full_path.stat()
+            except OSError:
+                stat_info = None
+
+            if (
+                stat_info is not None
+                and not evidence_is_missing
+                and file_entry.mtime_ns > 0
+                and stat_info.st_mtime_ns == file_entry.mtime_ns
+                and stat_info.st_size == file_entry.size_bytes
+            ):
+                continue
+
             try:
                 current_hash = _hash_file(full_path)
             except OSError:
                 current_hash = None
             hash_is_stale = current_hash is None or current_hash != file_entry.content_hash
             if not hash_is_stale and not evidence_is_missing:
+                if stat_info is not None:
+                    file_entry.mtime_ns = stat_info.st_mtime_ns
+                    file_entry.size_bytes = stat_info.st_size
                 continue
             if current_hash is None:
                 # Unreadable or deleted: drop stale evidence rather than
@@ -810,6 +853,9 @@ class PrimerManager:
                 continue
             source_text = full_path.read_text(encoding="utf-8", errors="replace")
             file_entry.structure = _structure_evidence_for_file(file_entry.path, source_text)
+            if stat_info is not None:
+                file_entry.mtime_ns = stat_info.st_mtime_ns
+                file_entry.size_bytes = stat_info.st_size
             if hash_is_stale:
                 file_entry.content_hash = current_hash
                 hash_changed = True

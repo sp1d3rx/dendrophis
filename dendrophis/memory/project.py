@@ -76,10 +76,11 @@ def _project_id(root: Path) -> str:
 
 
 def _hash_file(path: Path) -> str | None:
-    """Hash a file on disk. Returns None if the file doesn't exist."""
+    """Hash a file on disk directly from raw bytes. Returns None if unreadable."""
     try:
-        return _hash_content(path.read_text(errors="replace"))
-    except Exception:
+        with path.open("rb") as file_handle:
+            return hashlib.file_digest(file_handle, "sha256").hexdigest()
+    except OSError:
         return None
 
 
@@ -92,6 +93,7 @@ class FileEntry:
     language: str = ""
     summary: str = ""
     size_bytes: int = 0
+    mtime_ns: int = 0
     # Cached structural evidence (function/class signatures for Python).
     # Derived locally from the file's own content, so it is invalidated by
     # the same content_hash gate as the summary — no LLM involved.
@@ -137,30 +139,47 @@ class ProjectPrimer:
         return primer
 
     def verify_files(self, root: Path) -> list[str]:
-        """Re-hash all tracked files and return paths that have changed.
+        """Re-hash tracked files whose mtime/size changed and return stale paths.
 
         Files that no longer exist on disk are untracked entirely instead of
-        being marked stale: temporary test files created and deleted during a
-        turn would otherwise linger in the primer forever (nothing ever
-        re-hashes them successfully again) and keep being scouted/injected.
+        being marked stale.
         """
         changed: list[str] = []
-        deleted_paths: list[str] = []
+        deleted_paths: set[str] = set()
         for entry in self.key_files:
             full_path = root / entry.path
-            current_hash = _hash_file(full_path)
-            if current_hash is None:
+            try:
+                stat_info = full_path.stat()
+            except OSError:
                 if not full_path.exists():
-                    deleted_paths.append(entry.path)
+                    deleted_paths.add(entry.path)
                     continue
                 changed.append(entry.path)
                 self._stale_files.add(entry.path)
-            elif current_hash != entry.content_hash:
+                continue
+
+            if entry.mtime_ns > 0 and stat_info.st_mtime_ns == entry.mtime_ns and stat_info.st_size == entry.size_bytes:
+                continue
+
+            current_hash = _hash_file(full_path)
+            if current_hash is None:
+                if not full_path.exists():
+                    deleted_paths.add(entry.path)
+                    continue
                 changed.append(entry.path)
                 self._stale_files.add(entry.path)
-                entry.content_hash = current_hash
-        for deleted_path in deleted_paths:
-            self.remove_file(deleted_path)
+            else:
+                if current_hash != entry.content_hash:
+                    changed.append(entry.path)
+                    self._stale_files.add(entry.path)
+                    entry.content_hash = current_hash
+                    entry.mtime_ns = 0
+                else:
+                    entry.mtime_ns = stat_info.st_mtime_ns
+                    entry.size_bytes = stat_info.st_size
+        if deleted_paths:
+            self.key_files = [file_entry for file_entry in self.key_files if file_entry.path not in deleted_paths]
+            self._stale_files.difference_update(deleted_paths)
         return changed
 
     def has_stale_files(self) -> bool:
@@ -176,7 +195,15 @@ class ProjectPrimer:
     def mark_all_fresh(self) -> None:
         self._stale_files.clear()
 
-    def add_file(self, path: str, content: str, summary: str = "", structure: str = "") -> None:
+    def add_file(
+        self,
+        path: str,
+        content: str,
+        summary: str = "",
+        structure: str = "",
+        *,
+        mtime_ns: int = 0,
+    ) -> None:
         """Add or update a tracked file."""
         ext = Path(path).suffix.lstrip(".")
         lang = _EXTENSION_MAP.get(ext, ext)
@@ -186,6 +213,7 @@ class ProjectPrimer:
             language=lang,
             summary=summary,
             size_bytes=len(content.encode()),
+            mtime_ns=mtime_ns,
             structure=structure,
         )
         for existing_index, existing_entry in enumerate(self.key_files):

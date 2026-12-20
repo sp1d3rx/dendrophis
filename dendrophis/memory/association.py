@@ -101,8 +101,14 @@ class MemoryAssociationGenerator:
 
         if semantic is None:
             # Embedder unavailable (none configured or endpoint down) - degrade
-            # to the hybrid keyword search rather than surfacing nothing.
-            results = self._searcher.search(trigger, limit=3, min_score=0.3, project_ids=scope)
+            # to lexical/recency hybrid search without re-calling the failed embedder.
+            results = self._searcher.search(
+                trigger,
+                limit=3,
+                min_score=0.3,
+                project_ids=scope,
+                skip_embedding=True,
+            )
             if results and results[0].score > 0.6:
                 return self._build_event(trigger, results[0].memory, results[0].score, "strong")
             if results and results[0].score > 0.4:
@@ -203,5 +209,5 @@ class MemoryAssociationGenerator:
         summary = event.memory_summary or MemoryAssociationGenerator._truncate(event.memory_content, 120)
 
         if event.confidence == "random":
-            return f"{opener} {event.when}... {summary} (ID: {event.memory_id[:8]})"
-        return f"{opener} {event.when}: {summary} (ID: {event.memory_id[:8]})"
+            return f"{opener} {event.when}... {summary} (ID: {event.memory_id})"
+        return f"{opener} {event.when}: {summary} (ID: {event.memory_id})"

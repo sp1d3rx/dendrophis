@@ -34,20 +34,22 @@ logger = logging.getLogger(__name__)
 # from the built-in tool modules via _populate_tool_policy(). This module must
 # NOT import dendrophis.tools (its factory pulls session components -> cycle);
 # instead it walks the built-ins package with pkgutil and reads class attributes.
-_READ_TOOL_NAMES: set[str] = set()
-_PATH_MUTATING_TOOL_NAMES: set[str] = set()
-_BLANKET_INVALIDATING_TOOL_NAMES: set[str] = set()
+_tool_policy_populated = False
+_read_tool_names: set[str] = set()
+_path_mutating_tool_names: set[str] = set()
+_blanket_invalidating_tool_names: set[str] = set()
 
 
 def _populate_tool_policy() -> None:
-    """Fill the dedup-policy name sets from BaseTool class metadata.
+    """Fill the dedup-policy name sets from BaseTool class metadata lazily on first use.
 
-    Idempotent and import-time-safe: walks dendrophis.tools.builtins, imports
-    each module, and collects concrete BaseTool subclasses by their declared
-    flags. Tools that add or drop a flag need no change here — adding a tool
-    is a one-file job, same as the rest of the declarative tool metadata.
+    Idempotent: walks dendrophis.tools.builtins, imports each module, and
+    collects concrete BaseTool subclasses by their declared flags. Tools that
+    add or drop a flag need no change here — adding a tool is a one-file job,
+    same as the rest of the declarative tool metadata.
     """
-    if _READ_TOOL_NAMES or _PATH_MUTATING_TOOL_NAMES or _BLANKET_INVALIDATING_TOOL_NAMES:
+    global _tool_policy_populated
+    if _tool_policy_populated:
         return
 
     from dendrophis.tools.base import BaseTool
@@ -67,11 +69,12 @@ def _populate_tool_policy() -> None:
                 continue
             canonical_name = _canonical_tool_name(candidate)
             if candidate.reads_files:
-                _READ_TOOL_NAMES.add(canonical_name)
+                _read_tool_names.add(canonical_name)
             elif candidate.mutates_files:
-                _PATH_MUTATING_TOOL_NAMES.add(canonical_name)
+                _path_mutating_tool_names.add(canonical_name)
             elif candidate.blanket_invalidates_files:
-                _BLANKET_INVALIDATING_TOOL_NAMES.add(canonical_name)
+                _blanket_invalidating_tool_names.add(canonical_name)
+    _tool_policy_populated = True
 
 
 def _canonical_tool_name(tool_class: type) -> str:
@@ -91,7 +94,19 @@ def _canonical_tool_name(tool_class: type) -> str:
         return ""
 
 
-_populate_tool_policy()
+def __getattr__(attribute_name: str) -> Any:
+    """Lazily populate tool-policy sets when accessed directly as module attributes."""
+    if attribute_name == "_READ_TOOL_NAMES":
+        _populate_tool_policy()
+        return _read_tool_names
+    if attribute_name == "_PATH_MUTATING_TOOL_NAMES":
+        _populate_tool_policy()
+        return _path_mutating_tool_names
+    if attribute_name == "_BLANKET_INVALIDATING_TOOL_NAMES":
+        _populate_tool_policy()
+        return _blanket_invalidating_tool_names
+    raise AttributeError(f"module {__name__!r} has no attribute {attribute_name!r}")
+
 
 # Cap on the read-dedup hash caches to prevent unbounded growth.
 _READ_HASH_CACHE_LIMIT = 500
@@ -350,7 +365,9 @@ class ContextManager:
         # the transcript keeps full content for display and persistence.
         self._mirror_to_transcript(make_tool_result_message(tool_call_id, name, content))
         self._invalidate_hashes_for_tool_result(name, content)
-        if name in _READ_TOOL_NAMES:
+        if not _tool_policy_populated:
+            _populate_tool_policy()
+        if name in _read_tool_names:
             content = self._stub_if_unchanged_read(content)
             self._evict_oldest_read_hashes()
         tool_message = make_tool_result_message(tool_call_id, name, content)
@@ -364,11 +381,13 @@ class ContextManager:
         the mutated path, so reverting a file to an earlier state still returns
         full content on re-read.
         """
-        if tool_name in _BLANKET_INVALIDATING_TOOL_NAMES:
+        if not _tool_policy_populated:
+            _populate_tool_policy()
+        if tool_name in _blanket_invalidating_tool_names:
             self._read_file_hashes.clear()
             self._raw_read_hashes.clear()
             return
-        if tool_name not in _PATH_MUTATING_TOOL_NAMES:
+        if tool_name not in _path_mutating_tool_names:
             return
         try:
             mutation_data = json.loads(content)
@@ -488,6 +507,9 @@ class ContextManager:
         """
         for path in paths:
             self._invalidate_read_hashes_for(path)
+            normalized_path = _normalized_dedup_path(path)
+            if normalized_path != path:
+                self._invalidate_read_hashes_for(normalized_path)
         self._raw_read_hashes.clear()
 
     def clear_read_hashes(self) -> None:
@@ -527,7 +549,7 @@ class ContextManager:
 
     def invalidate_file_cache(self, path: str) -> None:
         """Invalidate cache for a specific file (content changed or user signal)."""
-        self._file_tracker.invalidate_file(path)
+        self._file_tracker.invalidate_file(path, current_turn=self._turn_count)
         # Remove cache_control from corresponding message
         msg_idx = self._file_tracker.get_file_message_index(path)
         if msg_idx >= 0 and msg_idx < len(self.messages):
@@ -535,7 +557,7 @@ class ContextManager:
 
     def invalidate_all_file_caches(self) -> None:
         """Invalidate all file caches (user says 'project changed')."""
-        self._file_tracker.invalidate_all()
+        self._file_tracker.invalidate_all(current_turn=self._turn_count)
         # Remove cache_control from all messages
         for msg in self.messages:
             if msg.get("role") == "user" and "cache_control" in msg:

@@ -533,7 +533,7 @@ class MemoryViewerScreen(ModalScreen[None]):
     # Button actions
     # ------------------------------------------------------------------
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle card selection and the detail-panel action buttons."""
         if isinstance(event.button, MemoryCard):
             self._show_detail(event.button.memory)
@@ -544,11 +544,11 @@ class MemoryViewerScreen(ModalScreen[None]):
             case "detail-edit":
                 self._start_edit()
             case "detail-delete":
-                self._delete_memory()
+                await self._delete_memory()
             case "scope-toggle":
                 self.action_toggle_scope()
             case "edit-save":
-                self._save_edit()
+                await self._save_edit()
             case "edit-cancel":
                 self._cancel_edit()
 
@@ -563,21 +563,23 @@ class MemoryViewerScreen(ModalScreen[None]):
         tags_input = self.query_one("#edit-tags", Input)
         tags_input.value = ", ".join(memory_item.tags) if memory_item.tags else ""
 
-    def _save_edit(self) -> None:
-        """Save edited memory content and tags."""
+    async def _save_edit(self) -> None:
+        """Save edited memory content and tags off the UI event loop."""
         if not self._selected_memory_id or not self._session.memory_store:
             return
 
+        memory_id = self._selected_memory_id
+        memory_store = self._session.memory_store
         new_content = self.query_one("#edit-textarea", TextArea).text
         tags_input = self.query_one("#edit-tags", Input)
         new_tags = [tag.strip().lstrip("#") for tag in tags_input.value.split(",") if tag.strip()]
 
-        self._session.memory_store.update_memory(self._selected_memory_id, content=new_content, tags=new_tags)
-        # Tag edits can shift tag stats; keep bus consumers in sync.
-        self._publish_stats_updated()
+        await asyncio.to_thread(memory_store.update_memory, memory_id, content=new_content, tags=new_tags)
+        # Tag edits can shift tag stats; keep bus consumers in sync off-loop.
+        await self._publish_stats_updated_async()
 
         self._update_list(self._effective_query())
-        updated_memory = self._session.memory_store.get_memory(self._selected_memory_id)
+        updated_memory = await asyncio.to_thread(memory_store.get_memory, memory_id)
         if updated_memory is None:
             # Deleted elsewhere between edit and save: drop out of the panel
             # instead of stranding the user on stale content.
@@ -595,10 +597,9 @@ class MemoryViewerScreen(ModalScreen[None]):
             # The memory vanished while editing; leave the panel cleanly.
             self._clear_detail()
             return
-        self._update_list(self._effective_query())
         self._show_detail(memory_item)
 
-    def _delete_memory(self) -> None:
+    async def _delete_memory(self) -> None:
         """Delete the currently selected memory, behind a two-press confirmation.
 
         The first press arms the button ("Sure? Delete?"); a second press
@@ -621,14 +622,27 @@ class MemoryViewerScreen(ModalScreen[None]):
             return
         self._disarm_delete(delete_button)
 
-        self._session.memory_store.delete_memory(self._selected_memory_id)
+        memory_id = self._selected_memory_id
+        await asyncio.to_thread(self._session.memory_store.delete_memory, memory_id)
         # The store changed outside the memory tools; publish fresh stats so
         # web bridge / stats consumers do not drift until the next tool save.
-        self._publish_stats_updated()
+        await self._publish_stats_updated_async()
 
         self._update_list("")
         self._clear_detail()
         self.query_one("#memory-search", Input).focus()
+
+    async def _publish_stats_updated_async(self) -> None:
+        """Publish MemoryStatsUpdatedEvent off the UI event loop."""
+        memory_store = getattr(self._session, "memory_store", None)
+        event_bus = getattr(self._session, "event_bus", None)
+        if memory_store is None or event_bus is None:
+            return
+        try:
+            stats_event = await asyncio.to_thread(stats_updated_event, memory_store)
+            event_bus.publish(stats_event)
+        except Exception as stats_error:
+            logger.debug("Failed to publish memory stats update: %s", stats_error)
 
     def _is_delete_armed(self, delete_button: Button) -> bool:
         """True when the arm is live AND still points at the selected memory.

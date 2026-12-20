@@ -10,10 +10,9 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import httpx
-import numpy as np
-
 if TYPE_CHECKING:
+    import httpx
+    import numpy as np
     from spacy.language import Language
 
 logger = logging.getLogger(__name__)
@@ -59,6 +58,8 @@ class SpacyEmbedder(BaseEmbedder):
         self._nlp = nlp
 
     def embed(self, text: str) -> np.ndarray | None:
+        import numpy as np
+
         doc = self._nlp(text)
         if doc.has_vector:
             return doc.vector.astype(np.float32)
@@ -136,6 +137,8 @@ class OpenAIEmbedder(BaseEmbedder):
             if embedding is None:
                 self._warn_failure("endpoint returned no embedding")
                 return None
+            import numpy as np
+
             self._failure_warned = False
             return np.array(embedding, dtype=np.float32)
         except Exception as exc:
@@ -173,6 +176,8 @@ class OpenAIEmbedder(BaseEmbedder):
         }
 
         if self._http_client is None or self._http_client.is_closed:
+            import httpx
+
             self._http_client = httpx.Client(timeout=30.0)
 
         response = self._http_client.post(url, headers=headers, json=payload)

@@ -250,7 +250,10 @@ class DeleteMemoryTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "Delete a previously saved memory entry by ID. This action cannot be undone."
+        return (
+            "Delete a previously saved memory entry by ID. This action cannot be undone. "
+            "A shortened (unique-prefix) ID is accepted."
+        )
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -294,7 +297,8 @@ class RecallMemoryTool(BaseTool):
         return (
             "Retrieve the full content of a previously saved memory entry. "
             "This brings the memory into my context so I can reference it. "
-            "Use this after finding a memory via search to see complete details."
+            "Use this after finding a memory via search to see complete details. "
+            "A shortened (unique-prefix) ID is accepted."
         )
 
     @property

@@ -36,9 +36,12 @@ class FileBlockTracker:
 
     _files: dict[str, FileBlock] = field(default_factory=dict)  # path -> FileBlock
     _stable_threshold: int = 3  # Mark cacheable after N turns
+    _last_seen_turn: int = 0
 
     def track_file(self, path: str, content: str, turn: int, message_index: int) -> None:
         """Register a file read at current turn."""
+        if turn > self._last_seen_turn:
+            self._last_seen_turn = turn
         content_hash = _hash_content(content)
 
         if path in self._files:
@@ -67,23 +70,30 @@ class FileBlockTracker:
 
     def get_cacheable_files(self, current_turn: int) -> list[str]:
         """Return list of files ready to cache (stable for N+ turns)."""
+        if current_turn > self._last_seen_turn:
+            self._last_seen_turn = current_turn
         cacheable = []
         for path, block in self._files.items():
             if not block.cached and block.is_stable_for(current_turn, self._stable_threshold):
                 cacheable.append(path)
         return cacheable
 
-    def invalidate_file(self, path: str) -> None:
+    def invalidate_file(self, path: str, current_turn: int | None = None) -> None:
         """Invalidate cache for a file (content changed or user signal)."""
         if path in self._files:
-            self._files[path].cached = False
-            self._files[path].turns_stable = 0
+            reset_turn = current_turn if current_turn is not None else self._last_seen_turn
+            file_block = self._files[path]
+            file_block.cached = False
+            file_block.turns_stable = 0
+            file_block.turn_added = max(file_block.turn_added, reset_turn)
 
-    def invalidate_all(self) -> None:
+    def invalidate_all(self, current_turn: int | None = None) -> None:
         """Invalidate all file caches (user says 'project changed')."""
+        reset_turn = current_turn if current_turn is not None else self._last_seen_turn
         for block in self._files.values():
             block.cached = False
             block.turns_stable = 0
+            block.turn_added = max(block.turn_added, reset_turn)
 
     def check_file_changed(self, path: str, current_content: str) -> bool:
         """Check if a file's content has changed since last read."""

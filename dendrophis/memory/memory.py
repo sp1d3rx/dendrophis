@@ -13,13 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
 from dendrophis.memory.embedder import BaseEmbedder, NullEmbedder, SpacyEmbedder
 from dendrophis.memory.models import MemoryEntry, MemoryStats
 from dendrophis.utils import ensure_secure_dir, ensure_secure_file
 
 if TYPE_CHECKING:
+    import numpy as np
     from spacy.language import Language
 
 
@@ -28,14 +27,34 @@ logger = logging.getLogger(__name__)
 _UPDATABLE_COLUMNS = frozenset(
     {"tags", "content", "summary", "score", "source", "project_id", "session_id", "embedding"}
 )
+_COLUMNS_NO_EMBEDDING = "id, content, summary, tags, source, project_id, session_id, created_at, updated_at, score"
 
 
 def _vector_to_blob(vec: np.ndarray) -> bytes:
+    import numpy as np
+
     return vec.astype(np.float32).tobytes()
 
 
 def _blob_to_vector(blob: bytes) -> np.ndarray:
+    import numpy as np
+
     return np.frombuffer(blob, dtype=np.float32)
+
+
+def _prefix_upper_bound(prefix: str) -> str | None:
+    """Return lexicographic exclusive upper bound for B-tree prefix range scans."""
+    if not prefix:
+        return None
+    last_codepoint = ord(prefix[-1])
+    if last_codepoint >= 0x10FFFF:
+        return None
+    return prefix[:-1] + chr(last_codepoint + 1)
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape LIKE wildcards so a memory-id prefix matches literally."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class MemoryStore:
@@ -60,9 +79,28 @@ class MemoryStore:
             embedder = NullEmbedder()
 
         self._embedder = embedder
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._local = threading.local()
+        self._open_connections: set[sqlite3.Connection] = set()
+        self._write_version: int = 0
         self._init_db()
         ensure_secure_file(self._db_path)
+
+    def close(self) -> None:
+        """Close all thread-local SQLite connections opened by this store."""
+        with self._conn_lock:
+            connections = list(self._open_connections)
+            self._open_connections.clear()
+        for connection in connections:
+            with contextlib.suppress(Exception):
+                connection.close()
+        if hasattr(self._local, "conn"):
+            delattr(self._local, "conn")
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     @property
     def embedder(self) -> BaseEmbedder:
@@ -85,31 +123,40 @@ class MemoryStore:
         else:
             self._embedder = NullEmbedder()
 
+    def _get_thread_connection(self) -> sqlite3.Connection:
+        """Return a persistent thread-local SQLite connection, creating it on first use."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
+        conn = sqlite3.connect(str(self._db_path), timeout=3.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        self._local.conn = conn
+        with self._conn_lock:
+            self._open_connections.add(conn)
+        return conn
+
     @contextmanager
     def _connect(self):
-        """Get a thread-local SQLite connection with auto-commit."""
-        conn = sqlite3.connect(str(self._db_path), timeout=3.0)
-        cursor = conn.cursor()
-        try:
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA foreign_keys=ON")
-        finally:
-            cursor.close()
-        conn.row_factory = sqlite3.Row
+        """Yield a persistent thread-local SQLite connection with auto-commit on write."""
+        conn = self._get_thread_connection()
         try:
             yield conn
-            conn.commit()
+            if conn.in_transaction:
+                conn.commit()
+                self._write_version += 1
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
-        finally:
-            conn.close()
 
     def _init_db(self) -> None:
         """Create tables and indexes if they don't exist."""
         with self._connect() as conn:
             cursor = conn.cursor()
             try:
+                cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.executescript("""
                     CREATE TABLE IF NOT EXISTS memories (
                         id TEXT PRIMARY KEY,
@@ -139,6 +186,7 @@ class MemoryStore:
                     CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
                     CREATE INDEX IF NOT EXISTS idx_memories_score ON memories(score);
                     CREATE INDEX IF NOT EXISTS idx_memories_project_created ON memories(project_id, created_at);
+                    CREATE INDEX IF NOT EXISTS idx_tags_count ON tags(memory_count DESC);
 
                     CREATE TABLE IF NOT EXISTS tag_memories (
                         tag_name TEXT NOT NULL,
@@ -148,7 +196,6 @@ class MemoryStore:
                         FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
                     );
 
-                    CREATE INDEX IF NOT EXISTS idx_tag_memories_tag ON tag_memories(tag_name);
                     CREATE INDEX IF NOT EXISTS idx_tag_memories_memory ON tag_memories(memory_id);
                 """)
             finally:
@@ -187,11 +234,13 @@ class MemoryStore:
                 if len(tag) > 255:
                     raise ValueError(f"Tag '{tag[:20]}...' exceeds maximum length of 255 characters")
 
-        if embedding is not None and not isinstance(embedding, np.ndarray):
-            raise ValueError("Embedding must be a numpy array or None")
+        if embedding is not None:
+            import numpy as np
 
-        if embedding is not None and embedding.size > 10000:
-            raise ValueError("Embedding vector too large (max 10000 dimensions)")
+            if not isinstance(embedding, np.ndarray):
+                raise ValueError("Embedding must be a numpy array or None")
+            if embedding.size > 10000:
+                raise ValueError("Embedding vector too large (max 10000 dimensions)")
 
         try:
             now = datetime.now().isoformat()
@@ -264,8 +313,35 @@ class MemoryStore:
         except Exception as save_error:
             raise RuntimeError(f"Failed to save memory: {save_error!s}") from save_error
 
+    def _resolve_memory_id(self, memory_id: str, conn: sqlite3.Connection | None = None) -> str | None:
+        """Resolve an exact or unique-prefix memory ID to the full ID using PK B-tree range scan."""
+        if not memory_id or not isinstance(memory_id, str):
+            return None
+
+        def _query(active_conn: sqlite3.Connection) -> str | None:
+            if active_conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is not None:
+                return memory_id
+            upper_bound = _prefix_upper_bound(memory_id)
+            if upper_bound is not None:
+                rows = active_conn.execute(
+                    "SELECT id FROM memories WHERE id >= ? AND id < ? LIMIT 2",
+                    (memory_id, upper_bound),
+                ).fetchall()
+            else:
+                pattern = _escape_like_prefix(memory_id) + "%"
+                rows = active_conn.execute(
+                    "SELECT id FROM memories WHERE id LIKE ? ESCAPE '\\' LIMIT 2",
+                    (pattern,),
+                ).fetchall()
+            return rows[0]["id"] if len(rows) == 1 else None
+
+        if conn is not None:
+            return _query(conn)
+        with self._connect() as local_conn:
+            return _query(local_conn)
+
     def get_memory(self, memory_id: str) -> MemoryEntry | None:
-        """Retrieve a memory by ID."""
+        """Retrieve a memory by ID, accepting a unique ID prefix."""
         if not memory_id or not isinstance(memory_id, str):
             raise ValueError("memory_id must be a non-empty string")
 
@@ -274,6 +350,10 @@ class MemoryStore:
                 cursor = conn.cursor()
                 try:
                     row = cursor.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                    if row is None:
+                        resolved_id = self._resolve_memory_id(memory_id, conn=conn)
+                        if resolved_id is not None:
+                            row = cursor.execute("SELECT * FROM memories WHERE id = ?", (resolved_id,)).fetchone()
                 except sqlite3.Error as db_error:
                     raise RuntimeError(f"Database query failed: {db_error!s}") from db_error
                 finally:
@@ -302,10 +382,18 @@ class MemoryStore:
         if "content" in fields and "embedding" not in fields and isinstance(fields["content"], str):
             recomputed = self.compute_embedding(fields["content"])
             fields["embedding"] = _vector_to_blob(recomputed) if recomputed is not None else None
-        elif "embedding" in fields and isinstance(fields["embedding"], np.ndarray):
-            fields["embedding"] = _vector_to_blob(fields["embedding"])
+        elif "embedding" in fields and fields["embedding"] is not None:
+            import numpy as np
+
+            if isinstance(fields["embedding"], np.ndarray):
+                fields["embedding"] = _vector_to_blob(fields["embedding"])
 
         with self._lock, self._connect() as conn:
+            resolved_id = self._resolve_memory_id(memory_id, conn=conn)
+            if resolved_id is None:
+                return None
+            memory_id = resolved_id
+
             cursor = conn.cursor()
             try:
                 if "tags" in fields:
@@ -337,25 +425,27 @@ class MemoryStore:
                         updates.append(f"{column_name} = ?")
                     params.append(column_value)
 
-                if not updates:
-                    return self.get_memory(memory_id)
+                if updates:
+                    updates.append("updated_at = ?")
+                    params.append(now)
+                    params.append(memory_id)
+                    cursor.execute(
+                        f"UPDATE memories SET {', '.join(updates)} WHERE id = ?",
+                        params,
+                    )
 
-                updates.append("updated_at = ?")
-                params.append(now)
-                params.append(memory_id)
-
-                cursor.execute(
-                    f"UPDATE memories SET {', '.join(updates)} WHERE id = ?",
-                    params,
-                )
+                updated_row = cursor.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                return self._row_to_entry(updated_row) if updated_row is not None else None
             finally:
                 cursor.close()
 
-        return self.get_memory(memory_id)
-
     def delete_memory(self, memory_id: str) -> bool:
-        """Delete a memory. Returns True if it existed."""
+        """Delete a memory by exact or unique-prefix ID. Returns True if it existed."""
         with self._lock, self._connect() as conn:
+            resolved_id = self._resolve_memory_id(memory_id, conn=conn)
+            if resolved_id is None:
+                return False
+            memory_id = resolved_id
             cursor = conn.cursor()
             try:
                 cursor.execute("SELECT tags FROM memories WHERE id = ?", (memory_id,))
@@ -364,7 +454,6 @@ class MemoryStore:
                     return False
                 tags = json.loads(row["tags"])
                 cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-                cursor.execute("DELETE FROM tag_memories WHERE memory_id = ?", (memory_id,))
                 for tag in tags:
                     self._decrement_tag_count(tag, conn=conn)
             finally:
@@ -379,6 +468,8 @@ class MemoryStore:
         limit: int = 50,
         offset: int = 0,
         project_ids: list[str] | None = None,
+        *,
+        include_embeddings: bool = True,
     ) -> list[MemoryEntry]:
         """List memories with optional filters."""
         conditions: list[str] = []
@@ -403,13 +494,14 @@ class MemoryStore:
             params.append(tag)
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        selected_columns = "*" if include_embeddings else _COLUMNS_NO_EMBEDDING
 
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM memories {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT {selected_columns} FROM memories {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
-            return [self._row_to_entry(row) for row in rows]
+            return [self._row_to_entry(row, has_embedding=include_embeddings) for row in rows]
 
     def get_stats(self) -> MemoryStats:
         """Return aggregate memory statistics."""
@@ -507,7 +599,7 @@ class MemoryStore:
     # Row -> Entry conversion
     # ------------------------------------------------------------------
 
-    def _row_to_entry(self, row: sqlite3.Row) -> MemoryEntry:
+    def _row_to_entry(self, row: sqlite3.Row, *, has_embedding: bool = True) -> MemoryEntry:
         return MemoryEntry(
             id=row["id"],
             content=row["content"],
@@ -519,7 +611,7 @@ class MemoryStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             score=row["score"],
-            embedding_blob=row["embedding"],
+            embedding_blob=row["embedding"] if has_embedding else None,
         )
 
     # ------------------------------------------------------------------
@@ -532,6 +624,8 @@ class MemoryStore:
 
     def cosine_similarity(self, vector_a: np.ndarray, vector_b: np.ndarray) -> float:
         """Compute cosine similarity between two vectors, returning 0.0 on shape mismatch or zero norm."""
+        import numpy as np
+
         if vector_a.shape != vector_b.shape:
             return 0.0
         norm_a = np.linalg.norm(vector_a)

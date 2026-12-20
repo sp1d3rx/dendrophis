@@ -82,7 +82,7 @@ def supports_tools_by_id(model_id: str) -> bool:
         return False
     if any(family in low for family in _TOOL_FAMILIES):
         return True
-    if "instruct" in low or "chat" in low or "claude" in low:
+    if "instruct" in low or "chat" in low or "claude" in low or "glimmer" in low:
         return "llama-2" not in low and "mistral-7b" not in low
     return False
 

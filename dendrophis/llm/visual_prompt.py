@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
 import os
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from dendrophis.llm.calibration import ModelOverrideStore
 
@@ -18,7 +21,37 @@ logger = logging.getLogger(__name__)
 SCRATCH_DIR = Path.home() / ".config" / "dendrophis" / "scratch"
 
 _MAX_RENDER_CACHE_ENTRIES = 128
-_VISUAL_RENDER_CACHE: dict[str, str] = {}
+_VISUAL_RENDER_CACHE: OrderedDict[str, str] = OrderedDict()
+
+
+@functools.lru_cache(maxsize=16)
+def _load_cached_font(font_name: str, font_size: int) -> tuple[Any, float, int]:
+    """Load and cache the PIL font along with its monospace char width and line height."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    font_object = None
+    for candidate_font in (font_name, "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "Helvetica.ttc"):
+        try:
+            font_object = ImageFont.truetype(candidate_font, font_size)
+            break
+        except Exception:
+            continue
+    if font_object is None:
+        try:
+            font_object = ImageFont.load_default(size=font_size)
+        except TypeError:
+            font_object = ImageFont.load_default()
+
+    dummy_image = Image.new("L", (1, 1))
+    dummy_draw = ImageDraw.Draw(dummy_image)
+    single_line_box = dummy_draw.textbbox((0, 0), "Ag", font=font_object)
+    line_height = max(font_size + 4, int((single_line_box[3] - single_line_box[1]) * 1.35))
+    try:
+        char_width = float(font_object.getlength("M"))
+    except AttributeError:
+        sample_box = dummy_draw.textbbox((0, 0), "M", font=font_object)
+        char_width = float(max(1, sample_box[2] - sample_box[0]))
+    return font_object, max(char_width, 1.0), line_height
 
 
 def is_vlm_model(model_name: str) -> bool:
@@ -115,70 +148,80 @@ def render_text_to_1bit_data_uri(
     if not text_content.strip():
         return None
 
+    # Key the LRU cache on raw content BEFORE JSON formatting so cache hits skip json.loads().
+    raw_hash = hashlib.sha256(text_content.encode("utf-8")).hexdigest()[:16]
+    cache_key = f"{font_name}:{font_size}:{padding}:{max_target_width}:{raw_hash}"
+    cached_uri = _VISUAL_RENDER_CACHE.get(cache_key)
+    if cached_uri is not None:
+        _VISUAL_RENDER_CACHE.move_to_end(cache_key)
+        return cached_uri
+
     text_to_render = format_tool_output_for_visual_rendering(text_content)
 
-    cache_signature = f"{font_name}:{font_size}:{padding}:{max_target_width}:{text_to_render}"
-    hash_key_digest = hashlib.sha256(cache_signature.encode("utf-8")).hexdigest()[:16]
-
-    if hash_key_digest in _VISUAL_RENDER_CACHE:
-        return _VISUAL_RENDER_CACHE[hash_key_digest]
-
     try:
-        from PIL import Image, ImageDraw, ImageFont
+        from PIL import Image, ImageDraw
     except ImportError:
         return None
 
     try:
-        font_object = None
-        for candidate_font in (font_name, "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "Helvetica.ttc"):
-            try:
-                font_object = ImageFont.truetype(candidate_font, font_size)
-                break
-            except Exception:
-                continue
-        if font_object is None:
-            try:
-                font_object = ImageFont.load_default(size=font_size)
-            except TypeError:
-                font_object = ImageFont.load_default()
+        font_object, char_width, line_height = _load_cached_font(font_name, font_size)
+        max_columns = max(1, int(max_target_width // char_width))
 
-        dummy_image = Image.new("L", (1, 1))
-        dummy_draw = ImageDraw.Draw(dummy_image)
-
+        # O(N) word wrapping using monospace column capacity instead of O(W^2) textbbox() per word.
         lines = text_to_render.splitlines()
         wrapped_lines: list[str] = []
+        max_char_len = 0
 
         for line in lines:
             if not line:
                 wrapped_lines.append("")
                 continue
+            if len(line) <= max_columns:
+                wrapped_lines.append(line)
+                if len(line) > max_char_len:
+                    max_char_len = len(line)
+                continue
+
             words = line.split(" ")
-            current_line_words: list[str] = []
-
+            current_words: list[str] = []
+            current_len = 0
             for word in words:
-                test_line = " ".join([*current_line_words, word])
-                text_box = dummy_draw.textbbox((0, 0), test_line, font=font_object)
-                line_width = text_box[2] - text_box[0]
-
-                if line_width > max_target_width and current_line_words:
-                    wrapped_lines.append(" ".join(current_line_words))
-                    current_line_words = [word]
+                added_len = len(word) if not current_words else len(word) + 1
+                if current_words and current_len + added_len > max_columns:
+                    joined_line = " ".join(current_words)
+                    wrapped_lines.append(joined_line)
+                    if len(joined_line) > max_char_len:
+                        max_char_len = len(joined_line)
+                    current_words = [word]
+                    current_len = len(word)
                 else:
-                    current_line_words.append(word)
+                    current_words.append(word)
+                    current_len += added_len
+            if current_words:
+                joined_line = " ".join(current_words)
+                wrapped_lines.append(joined_line)
+                if len(joined_line) > max_char_len:
+                    max_char_len = len(joined_line)
 
-            if current_line_words:
-                wrapped_lines.append(" ".join(current_line_words))
-
-        max_measured_width = 0
-        for wrapped_line in wrapped_lines:
-            if wrapped_line:
-                bbox = dummy_draw.textbbox((0, 0), wrapped_line, font=font_object)
-                width = bbox[2] - bbox[0]
-                if width > max_measured_width:
-                    max_measured_width = width
-
-        single_line_box = dummy_draw.textbbox((0, 0), "Ag", font=font_object)
-        line_height = max(font_size + 4, int((single_line_box[3] - single_line_box[1]) * 1.35))
+        # Measure only lines close to the widest line to avoid per-line textbbox overhead.
+        max_measured_width = int(max_char_len * char_width)
+        measure_threshold = max(1, max_char_len - 4)
+        get_length = getattr(font_object, "getlength", None)
+        if get_length is not None:
+            for wrapped_line in wrapped_lines:
+                if len(wrapped_line) >= measure_threshold:
+                    measured_width = int(get_length(wrapped_line)) + 1
+                    if measured_width > max_measured_width:
+                        max_measured_width = measured_width
+        else:
+            dummy_image = Image.new("L", (1, 1))
+            dummy_draw = ImageDraw.Draw(dummy_image)
+            for wrapped_line in wrapped_lines:
+                if len(wrapped_line) >= measure_threshold:
+                    bbox = dummy_draw.textbbox((0, 0), wrapped_line, font=font_object)
+                    measured_width = bbox[2] - bbox[0]
+                    if measured_width > max_measured_width:
+                        max_measured_width = measured_width
 
         image_width = max_measured_width + padding * 2
         image_height = len(wrapped_lines) * line_height + padding * 2
@@ -188,13 +231,14 @@ def render_text_to_1bit_data_uri(
 
         current_y = padding
         for line_text in wrapped_lines:
-            draw_context.text((padding, current_y), line_text, font=font_object, fill=255)
+            if line_text:
+                draw_context.text((padding, current_y), line_text, font=font_object, fill=255)
             current_y += line_height
 
         if os.environ.get("DENDROPHIS_DEBUG"):
             try:
                 SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-                scratch_file_path = SCRATCH_DIR / f"{save_prefix}_{hash_key_digest}.png"
+                scratch_file_path = SCRATCH_DIR / f"{save_prefix}_{raw_hash}.png"
                 if not scratch_file_path.exists():
                     canvas_image.save(scratch_file_path, format="PNG")
             except OSError as scratch_error:
@@ -206,10 +250,9 @@ def render_text_to_1bit_data_uri(
         encoded_base64 = base64.b64encode(raw_bytes).decode("utf-8")
         data_uri = f"data:image/png;base64,{encoded_base64}"
 
-        if len(_VISUAL_RENDER_CACHE) >= _MAX_RENDER_CACHE_ENTRIES:
-            oldest_key = next(iter(_VISUAL_RENDER_CACHE))
-            _VISUAL_RENDER_CACHE.pop(oldest_key, None)
-        _VISUAL_RENDER_CACHE[hash_key_digest] = data_uri
+        _VISUAL_RENDER_CACHE[cache_key] = data_uri
+        if len(_VISUAL_RENDER_CACHE) > _MAX_RENDER_CACHE_ENTRIES:
+            _VISUAL_RENDER_CACHE.popitem(last=False)
         return data_uri
 
     except Exception as render_error:

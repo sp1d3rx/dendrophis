@@ -292,7 +292,7 @@ async def test_send_message_surfaces_and_verdicts(tmp_path) -> None:
     await asyncio.gather(*list(orchestrator._memory_verdict_tasks))
 
     assert generator.calls == 1
-    assert any(message.startswith("[Memory surfaced (ID: a1b2c3d4)") for message in stub_context.system_messages)
+    assert any(message.startswith(f"[Memory surfaced (ID: {MEMORY_ID_A})") for message in stub_context.system_messages)
     assert fake_llm.complete_calls == 1
     records = _read_records(tmp_path)
     assert [record["type"] for record in records] == ["surface", "verdict"]

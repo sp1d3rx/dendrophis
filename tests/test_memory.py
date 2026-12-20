@@ -162,6 +162,33 @@ class TestMemoryStoreCRUDAndListing:
         assert store.get_memory(entry.id) is None
         assert store.delete_memory("nonexistent") is False
 
+    def test_shortened_id_resolves_uniquely(self, store):
+        """get/update/delete accept a unique ID prefix (shortened ID)."""
+        entry = store.save_memory(content="prefix target", source="manual", project_id="proj1")
+        prefix = entry.id[:8]
+
+        assert store.get_memory(prefix) is not None
+        assert store.get_memory(prefix).id == entry.id  # type: ignore[union-attr]
+
+        updated = store.update_memory(prefix, content="prefix updated")
+        assert updated is not None
+        assert updated.content == "prefix updated"
+
+        assert store.delete_memory(prefix) is True
+        assert store.get_memory(entry.id) is None
+
+    def test_ambiguous_prefix_does_not_resolve(self, store):
+        """A prefix matching multiple memories resolves to nothing, never a guess."""
+        first = store.save_memory(content="first", source="manual", project_id="proj1")
+        second = store.save_memory(content="second", source="manual", project_id="proj1")
+        # Force a shared 4-char prefix; the resolver must refuse both.
+        with store._connect() as conn:
+            conn.execute("UPDATE memories SET id = ? WHERE id = ?", ("aaaa1111bbbb2222", first.id))
+            conn.execute("UPDATE memories SET id = ? WHERE id = ?", ("aaaa3333dddd4444", second.id))
+        assert store.get_memory("aaaa") is None
+        assert store.delete_memory("aaaa") is False
+        assert store.get_memory("aaaa1111") is not None
+
     def test_list_memories_and_filtering(self, store):
         """Verify list_memories and its filter parameters."""
         assert store.list_memories() == []
