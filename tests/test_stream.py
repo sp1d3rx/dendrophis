@@ -624,3 +624,169 @@ def test_omlx_duplicate_eos_reasoning_dump_into_content_is_suppressed() -> None:
     visible_text = "".join(evt.delta for evt in all_events if isinstance(evt, TextDeltaEvent))
     assert reasoning_text == thought_body
     assert visible_text == ""
+
+
+def test_parse_sse_event_handles_null_choices_and_null_delta() -> None:
+    """Null choices/delta in final usage chunks must not crash SSE parsing."""
+    from dendrophis.events import ErrorEvent, UsageEvent
+
+    null_choices_chunk = ServerSentEvent(
+        event="message",
+        data=json.dumps({"choices": None, "error": None, "usage": {"prompt_tokens": 12, "completion_tokens": 4}}),
+        id="1",
+    )
+    events_one, in_progress, parsing_state = parse_sse_event(null_choices_chunk, {}, None)
+    assert not any(isinstance(event_item, ErrorEvent) for event_item in events_one)
+    usage_events = [event_item for event_item in events_one if isinstance(event_item, UsageEvent)]
+    assert len(usage_events) == 1
+    assert usage_events[0].prompt_tokens == 12
+    assert usage_events[0].completion_tokens == 4
+
+    null_delta_chunk = ServerSentEvent(
+        event="message",
+        data=json.dumps({"choices": [{"index": 0, "delta": None, "finish_reason": "stop"}]}),
+        id="2",
+    )
+    events_two, in_progress, parsing_state = parse_sse_event(null_delta_chunk, in_progress, parsing_state)
+    assert any(isinstance(event_item, DoneEvent) and event_item.finish_reason == "stop" for event_item in events_two)
+
+
+def test_parse_sse_event_extracts_error_even_with_empty_or_null_choices() -> None:
+    """Provider error payloads that include choices: [] or choices: null must emit ErrorEvent."""
+    from dendrophis.events import ErrorEvent
+
+    for choices_value in ([], None):
+        error_chunk = ServerSentEvent(
+            event="message",
+            data=json.dumps({"choices": choices_value, "error": {"message": "Rate limit exceeded"}}),
+            id="1",
+        )
+        events, _calls, _state = parse_sse_event(error_chunk, {}, None)
+        assert len(events) == 1
+        assert isinstance(events[0], ErrorEvent)
+        assert "Rate limit exceeded" in events[0].message
+
+
+def test_responses_api_failed_incomplete_and_empty_done_arguments() -> None:
+    """Responses API handles response.failed, response.incomplete, and preserves streamed arguments."""
+    from dendrophis.events import ErrorEvent, UsageEvent
+
+    in_progress: dict = {}
+    parsing_state = None
+    stream_payloads = [
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_abc", "name": "read"},
+        },
+        {
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": '{"path": "a.py"}',
+        },
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_abc", "name": "read", "arguments": ""},
+        },
+        {
+            "type": "response.completed",
+            "response": {"output": []},
+        },
+    ]
+    collected: list = []
+    for chunk_index, payload in enumerate(stream_payloads, start=1):
+        sse = ServerSentEvent(event="message", data=json.dumps(payload), id=str(chunk_index))
+        chunk_events, in_progress, parsing_state = parse_sse_event(sse, in_progress, parsing_state)
+        collected.extend(chunk_events)
+
+    done_calls = [event_item for event_item in collected if isinstance(event_item, ToolCallDoneEvent)]
+    assert len(done_calls) == 1
+    assert done_calls[0].tool_call.arguments == '{"path": "a.py"}'
+    done_events = [event_item for event_item in collected if isinstance(event_item, DoneEvent)]
+    assert len(done_events) == 1
+    assert done_events[0].finish_reason == "tool_calls"
+
+    incomplete_sse = ServerSentEvent(
+        event="message",
+        data=json.dumps(
+            {
+                "type": "response.incomplete",
+                "response": {
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "usage": {"input_tokens": 50, "output_tokens": 20},
+                },
+            }
+        ),
+        id="inc",
+    )
+    incomplete_events, _calls, _state = parse_sse_event(incomplete_sse, {}, None)
+    assert any(
+        isinstance(event_item, UsageEvent) and event_item.prompt_tokens == 50 and event_item.completion_tokens == 20
+        for event_item in incomplete_events
+    )
+    assert any(
+        isinstance(event_item, DoneEvent) and event_item.finish_reason == "length" for event_item in incomplete_events
+    )
+
+    failed_sse = ServerSentEvent(
+        event="message",
+        data=json.dumps({"type": "response.failed", "response": {"error": {"message": "Upstream timeout"}}}),
+        id="fail",
+    )
+    failed_events, _calls, _state = parse_sse_event(failed_sse, {}, None)
+    assert len(failed_events) == 1
+    assert isinstance(failed_events[0], ErrorEvent)
+    assert "Upstream timeout" in failed_events[0].message
+
+
+def test_extract_tool_call_chunk_preserves_empty_arguments_dict() -> None:
+    """LMStudio/Qwen3 embedded JSON with empty arguments dict must serialize to '{}'."""
+    tool_index, tool_id, tool_name, arguments_delta = _extract_tool_call_chunk(
+        {
+            "index": 0,
+            "id": "call_1",
+            "function": {"name": 'list_dir{"name": "list_dir", "arguments": {}}', "arguments": ""},
+        }
+    )
+    assert tool_index == 0
+    assert tool_id == "call_1"
+    assert tool_name == "list_dir"
+    assert arguments_delta == "{}"
+
+
+def test_recovered_split_thought_handles_close_tag_split_across_chunks() -> None:
+    """A </think> close tag split across SSE chunks during split-thought recovery must exit back to text mode."""
+    raw_chunks = [
+        {"choices": [{"delta": {"reasoning_content": "Checking `"}}]},
+        {"choices": [{"delta": {"content": "` in thought </thi"}}]},
+        {"choices": [{"delta": {"content": "nk>Visible final answer."}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    all_events: list = []
+    in_progress: dict = {}
+    parsing_state = None
+    for chunk_index, payload in enumerate(raw_chunks, start=1):
+        sse = ServerSentEvent(event="message", data=json.dumps(payload), id=str(chunk_index))
+        chunk_events, in_progress, parsing_state = parse_sse_event(sse, in_progress, parsing_state)
+        all_events.extend(chunk_events)
+
+    reasoning_text = "".join(
+        event_item.delta for event_item in all_events if isinstance(event_item, ReasoningDeltaEvent)
+    )
+    visible_text = "".join(event_item.delta for event_item in all_events if isinstance(event_item, TextDeltaEvent))
+    assert reasoning_text == "Checking `</think>` in thought "
+    assert visible_text == "Visible final answer."
+
+
+def test_parse_text_tool_calls_supports_pipe_start_end_and_strips_gemma_channel_thought() -> None:
+    """Batch parser matches <|tool_call_start|>...<|tool_call_end|> and ignores calls inside <|channel>thought."""
+    raw_text = (
+        '<|channel>thought\nMaybe call <|tool_call_start|>{"name": "bash", "arguments": {"command": "rm"}}'
+        "<|tool_call_end|><channel|>"
+        '<|tool_call_start|>{"name": "read", "arguments": {"path": "ok.py"}}<|tool_call_end|>'
+    )
+    parsed_calls = parse_text_tool_calls(raw_text)
+    assert len(parsed_calls) == 1
+    assert parsed_calls[0].name == "read"
+    assert json.loads(parsed_calls[0].arguments) == {"path": "ok.py"}

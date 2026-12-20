@@ -46,7 +46,8 @@ _THINKING_BLOCK = re.compile(
     r"|<thought>.*?(?:</thought>|$)"
     r"|<reflection>.*?(?:</reflection>|$)"
     r"|<reasoning>.*?(?:</reasoning>|$)"
-    r"|<\|channel\|>thought\n?.*?(?:<\|channel\|>|$)",
+    r"|<\|channel\|>thought\n?.*?(?:<\|channel\|>|$)"
+    r"|<\|channel>thought\n?.*?(?:<channel\|>|$)",
     re.DOTALL,
 )
 
@@ -55,9 +56,9 @@ _JSON_FENCE = re.compile(r"```(?:json)?\s*")
 _FUNCTION_XML_RE = re.compile(r"<function=([^>]+)>(.*)</function>", re.DOTALL)
 _PARAMETER_XML_RE = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
 _TEXT_TOOL_CALL_RE = re.compile(
-    r"(?:<\|?tool_call\|?>|<\|tool_call_start\>|\[TOOL_CALLS\]|<tool_use>|<tool_result>)"
+    r"(?:<\|?tool_call\|?>|<\|tool_call_start\|?>|\[TOOL_CALLS\]|<tool_use>|<tool_result>)"
     r"(.*?)"
-    r"(?:<\|?/?tool_calls?\|?>|<\|tool_call_end\>|\[/TOOL_CALLS\]|</tool_use>|</tool_result>|$)",
+    r"(?:<\|?/?tool_calls?\|?>|<\|tool_call_end\|?>|\[/TOOL_CALLS\]|</tool_use>|</tool_result>|$)",
     re.DOTALL,
 )
 

@@ -31,14 +31,17 @@ from dendrophis.events import (
     UsageEvent,
 )
 from dendrophis.llm.tag_parser import (
+    _MAX_THOUGHT_CLOSE_LEN,
     THOUGHT_CLOSE_TAGS,
     _emit_tool_call_events,
+    _find_partial_tag_suffix,
     _pop_tool_buffer,
     _run_tag_state_machine,
     parse_text_tool_calls,
 )
 
 __all__ = [
+    "flush_stream_eof",
     "iter_sse_events",
     "parse_sse_event",
     "parse_text_tool_calls",
@@ -142,9 +145,9 @@ def _extract_tool_call_chunk(
         try:
             parsed_arguments = json.loads(candidate_args)
             if isinstance(parsed_arguments, dict):
-                arguments = parsed_arguments.get("arguments") or {
-                    key: value for key, value in parsed_arguments.items() if key != "name"
-                }
+                arguments = parsed_arguments.get("arguments")
+                if arguments is None:
+                    arguments = {key: value for key, value in parsed_arguments.items() if key != "name"}
                 arguments_delta = json.dumps(arguments) if isinstance(arguments, dict) else str(arguments)
                 tool_name = parsed_arguments.get("name") or candidate_name or tool_name
         except (json.JSONDecodeError, ValueError):
@@ -155,7 +158,7 @@ def _extract_tool_call_chunk(
 
 def _extract_stream_error(chunk: dict[str, Any]) -> list[StreamEvent] | None:
     """Return [ErrorEvent] if chunk is a provider error payload, else None."""
-    if "choices" not in chunk and ("error" in chunk or "error_type" in chunk):
+    if not chunk.get("choices") and (chunk.get("error") or chunk.get("error_type")):
         raw_error = chunk.get("error")
         if isinstance(raw_error, str) and raw_error:
             error_message = raw_error
@@ -228,12 +231,13 @@ def _parse_responses_api_chunk(
         if reasoning_delta:
             events.append(ReasoningDeltaEvent(delta=reasoning_delta))
     elif event_type == "response.output_item.added":
-        output_item = chunk.get("item", {})
-        if output_item.get("type") == "function_call":
+        output_item = chunk.get("item") or {}
+        if isinstance(output_item, dict) and output_item.get("type") == "function_call":
             output_index = chunk.get("output_index", 0)
             call_id = output_item.get("call_id") or output_item.get("id", f"call_{output_index}")
             tool_name = output_item.get("name", "")
             updated_calls[output_index] = ToolCall(index=output_index, id=call_id, name=tool_name, arguments="")
+            parsing_state["responses_had_tool_calls"] = True
             events.append(ToolCallStreamingEvent())
             events.append(ToolCallStartEvent(index=output_index, id=call_id, name=tool_name))
     elif event_type == "response.function_call_arguments.delta":
@@ -244,19 +248,30 @@ def _parse_responses_api_chunk(
         if text_delta:
             events.append(ToolCallDeltaEvent(index=output_index, arguments_delta=text_delta))
     elif event_type == "response.output_item.done":
-        output_item = chunk.get("item", {})
-        if output_item.get("type") == "function_call":
+        output_item = chunk.get("item") or {}
+        if isinstance(output_item, dict) and output_item.get("type") == "function_call":
             output_index = chunk.get("output_index", 0)
+            parsing_state["responses_had_tool_calls"] = True
+            item_arguments = output_item.get("arguments")
             if output_index in updated_calls:
                 tool_call = _finalize_call_arguments(parsing_state, output_index, updated_calls.pop(output_index))
-                tool_call.arguments = output_item.get("arguments", tool_call.arguments)
+                if isinstance(item_arguments, str) and (item_arguments or not tool_call.arguments):
+                    tool_call.arguments = item_arguments
+                events.append(ToolCallDoneEvent(tool_call=tool_call))
+            elif output_item.get("name"):
+                call_id = output_item.get("call_id") or output_item.get("id", f"call_{output_index}")
+                tool_name = str(output_item.get("name", ""))
+                tool_arguments = item_arguments if isinstance(item_arguments, str) else ""
+                tool_call = ToolCall(index=output_index, id=call_id, name=tool_name, arguments=tool_arguments)
+                events.append(ToolCallStreamingEvent())
+                events.append(ToolCallStartEvent(index=output_index, id=call_id, name=tool_name))
                 events.append(ToolCallDoneEvent(tool_call=tool_call))
     elif event_type == "response.completed":
-        response_details = chunk.get("response", {})
+        response_details = chunk.get("response") or {}
         for call_index, tool_call in updated_calls.items():
             events.append(ToolCallDoneEvent(tool_call=_finalize_call_arguments(parsing_state, call_index, tool_call)))
         updated_calls = {}
-        usage_details = response_details.get("usage", {})
+        usage_details = response_details.get("usage") or {}
         if usage_details:
             events.append(
                 UsageEvent(
@@ -267,9 +282,45 @@ def _parse_responses_api_chunk(
                     ),
                 )
             )
-        outputs = response_details.get("output", [])
-        has_tool_calls = any(output_item.get("type") == "function_call" for output_item in outputs)
-        events.append(DoneEvent(finish_reason="tool_calls" if has_tool_calls else "stop"))
+        outputs = response_details.get("output") or []
+        had_tool_calls = bool(parsing_state.pop("responses_had_tool_calls", False)) or any(
+            isinstance(output_item, dict) and output_item.get("type") == "function_call" for output_item in outputs
+        )
+        events.append(DoneEvent(finish_reason="tool_calls" if had_tool_calls else "stop"))
+    elif event_type == "response.incomplete":
+        response_details = chunk.get("response") or {}
+        for call_index, tool_call in updated_calls.items():
+            events.append(ToolCallDoneEvent(tool_call=_finalize_call_arguments(parsing_state, call_index, tool_call)))
+        updated_calls = {}
+        parsing_state.pop("responses_had_tool_calls", None)
+        usage_details = response_details.get("usage") or {}
+        if usage_details:
+            events.append(
+                UsageEvent(
+                    prompt_tokens=usage_details.get("input_tokens", 0),
+                    completion_tokens=usage_details.get("output_tokens", 0),
+                    cached_tokens=_extract_cached_tokens(
+                        usage_details, usage_details.get("input_tokens_details") or {}
+                    ),
+                )
+            )
+        incomplete_details = response_details.get("incomplete_details") or {}
+        incomplete_reason = incomplete_details.get("reason") if isinstance(incomplete_details, dict) else None
+        finish_reason = "length" if incomplete_reason == "max_output_tokens" else "stop"
+        events.append(DoneEvent(finish_reason=finish_reason))
+    elif event_type == "response.failed":
+        response_details = chunk.get("response") or {}
+        updated_calls = {}
+        parsing_state.pop("call_arg_parts", None)
+        parsing_state.pop("responses_had_tool_calls", None)
+        raw_error = response_details.get("error") if isinstance(response_details, dict) else None
+        if isinstance(raw_error, dict):
+            error_message = raw_error.get("message") or str(raw_error)
+        elif isinstance(raw_error, str) and raw_error:
+            error_message = raw_error
+        else:
+            error_message = "Responses API request failed"
+        events.append(ErrorEvent(message=str(error_message)))
     return events, updated_calls, parsing_state
 
 
@@ -345,6 +396,15 @@ def _consume_recovered_split_thought(
         parsing_state.pop("recovering_split_thought", None)
         return combined[boundary_pos + boundary_len :]
 
+    # Hold a trailing partial close tag (e.g. "</thi" before "nk>") across chunk boundaries
+    if "<" in combined:
+        partial_tag_index = _find_partial_tag_suffix(combined, _MAX_THOUGHT_CLOSE_LEN, THOUGHT_CLOSE_TAGS, ("<",))
+        if partial_tag_index != -1:
+            if partial_tag_index > 0:
+                events.append(ReasoningDeltaEvent(delta=combined[:partial_tag_index]))
+            parsing_state["split_thought_tail"] = combined[partial_tag_index:]
+            return ""
+
     # Hold trailing 1-2 newlines across chunk boundaries in case \n\n\n splits across SSE events
     trailing_newlines = len(combined) - len(combined.rstrip("\n"))
     if 0 < trailing_newlines < 3:
@@ -396,10 +456,32 @@ def _flush_parsing_buffers(
         "had_visible_text",
         "recovering_split_thought",
         "split_thought_tail",
+        "responses_had_tool_calls",
     ):
         parsing_state.pop(transient_key, None)
 
     return updated_calls
+
+
+def flush_stream_eof(
+    in_progress_calls: dict[int, ToolCall],
+    parsing_state: dict[str, Any],
+) -> tuple[list[StreamEvent], dict[int, ToolCall], dict[str, Any]]:
+    """Flush any buffered text, XML tool calls, or in-progress calls at stream EOF."""
+    if not (
+        in_progress_calls
+        or parsing_state.get("buffer")
+        or parsing_state.get("buffer_parts")
+        or parsing_state.get("pending")
+        or parsing_state.get("split_thought_tail")
+    ):
+        return [], in_progress_calls, parsing_state
+
+    done_events: list[StreamEvent] = []
+    had_calls = bool(in_progress_calls or parsing_state.get("mode") == "tool_calling")
+    remaining_calls = _flush_parsing_buffers(parsing_state, dict(in_progress_calls), done_events)
+    done_events.append(DoneEvent(finish_reason="tool_calls" if had_calls else "stop"))
+    return done_events, remaining_calls, parsing_state
 
 
 def _handle_finish_reason(
@@ -447,18 +529,7 @@ def parse_sse_event(
 
     raw_payload = sse_event.data
     if raw_payload == "[DONE]":
-        if (
-            in_progress_calls
-            or parsing_state.get("buffer")
-            or parsing_state.get("buffer_parts")
-            or parsing_state.get("pending")
-        ):
-            done_events: list[StreamEvent] = []
-            had_calls = bool(in_progress_calls or parsing_state.get("mode") == "tool_calling")
-            remaining_calls = _flush_parsing_buffers(parsing_state, dict(in_progress_calls), done_events)
-            done_events.append(DoneEvent(finish_reason="tool_calls" if had_calls else "stop"))
-            return done_events, remaining_calls, parsing_state
-        return [], in_progress_calls, parsing_state
+        return flush_stream_eof(in_progress_calls, parsing_state)
 
     try:
         chunk = json.loads(raw_payload)
@@ -477,9 +548,13 @@ def parse_sse_event(
     if events:
         return events, updated_calls, parsing_state
 
-    choices = chunk.get("choices", [])
+    raw_choices = chunk.get("choices")
+    choices = raw_choices if isinstance(raw_choices, list) else []
     for choice in choices:
-        delta = choice.get("delta", {})
+        if not isinstance(choice, dict):
+            continue
+        raw_delta = choice.get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
         finish_reason = choice.get("finish_reason")
 
         reasoning_delta = _extract_delta_reasoning(delta)
@@ -574,3 +649,5 @@ def iter_sse_events(event_source: Any) -> Iterator[StreamEvent]:
     for sse_event in EventSource(event_source).iter_sse():
         events, in_progress_calls, parsing_state = parse_sse_event(sse_event, in_progress_calls, parsing_state)
         yield from events
+    eof_events, in_progress_calls, parsing_state = flush_stream_eof(in_progress_calls, parsing_state)
+    yield from eof_events

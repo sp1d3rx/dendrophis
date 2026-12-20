@@ -112,3 +112,131 @@ async def test_client_prevents_silent_empty_completion() -> None:
         error_event = events[0]
         assert isinstance(error_event, ErrorEvent)
         assert "Server returned an empty response" in error_event.message
+
+
+@pytest.mark.anyio
+async def test_client_flushes_buffered_tool_call_and_pending_text_on_eof() -> None:
+    """SSE streams that close without finish_reason or [DONE] must flush buffered tool calls and pending text."""
+    import json
+
+    from dendrophis.events import TurnResult
+
+    config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
+    client = LLMClient(config=config)
+
+    sse_payload = (
+        "data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_eof",
+                                    "function": {"name": "read", "arguments": '{"path": "a.py"}'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+    with respx.mock:
+        respx.post("https://api.example.com/v1/chat/completions").respond(
+            status_code=200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_payload,
+        )
+
+        events = [event async for event in client.stream_chat(messages=[{"role": "user", "content": "Hello"}])]
+
+    turn_results = [event for event in events if isinstance(event, TurnResult)]
+    assert len(turn_results) == 1
+    assert len(turn_results[0].tool_calls) == 1
+    assert turn_results[0].tool_calls[0].name == "read"
+    assert turn_results[0].tool_calls[0].arguments == '{"path": "a.py"}'
+
+
+def test_coalesce_consecutive_messages_does_not_mutate_caller_tool_calls() -> None:
+    """Coalescing consecutive assistant turns must not mutate the input messages' tool_calls lists."""
+    config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
+    client = LLMClient(config=config)
+
+    first_calls = [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}]
+    second_calls = [{"id": "call_2", "type": "function", "function": {"name": "read", "arguments": '{"path": "b.py"}'}}]
+    input_messages = [
+        {"role": "assistant", "content": "one", "tool_calls": first_calls},
+        {"role": "assistant", "content": "two", "tool_calls": second_calls},
+    ]
+
+    coalesced = client._coalesce_consecutive_messages(input_messages)
+    assert len(coalesced) == 1
+    assert len(coalesced[0]["tool_calls"]) == 2
+    assert len(first_calls) == 1
+
+
+def test_build_payload_responses_api_with_xml_tools_injects_into_input() -> None:
+    """OpenRouter Responses API with tool_mode='xml' must inject tools into input, not a stray messages key."""
+    config = LLMConfig(
+        base_url="https://openrouter.ai/api/v1",
+        api_key="test-key",
+        model="openai/gpt-4o",
+        tool_mode="xml",
+        use_responses_api=True,
+    )
+    client = LLMClient(config=config)
+    provider_context = client._make_provider_context()
+    tools = [{"type": "function", "function": {"name": "read", "description": "Read a file", "parameters": {}}}]
+
+    payload = client._build_payload(
+        provider_context,
+        [{"role": "system", "content": "Sys"}, {"role": "user", "content": "Hi"}],
+        tools,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+
+    assert "messages" not in payload
+    assert "input" in payload
+    assert "<tools>" in payload["input"][0]["content"][0]["text"]
+
+
+def test_deepinfra_xml_tool_mode_does_not_leave_orphaned_tool_messages() -> None:
+    """When use_xml_tools strips tool_calls on DeepInfra, paired role='tool' messages must not be left orphaned."""
+    config = LLMConfig(
+        base_url="https://api.deepinfra.com/v1/openai",
+        api_key="test-key",
+        model="mistralai/Mistral-7B-Instruct-v0.2",
+        tool_mode="xml",
+    )
+    client = LLMClient(config=config)
+    provider_context = client._make_provider_context()
+    messages = [
+        {"role": "system", "content": "Sys"},
+        {"role": "user", "content": "Read file"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "read", "content": "contents"},
+        {"role": "assistant", "content": "Done"},
+    ]
+
+    sanitized = client._sanitize_messages(
+        messages,
+        is_local=provider_context.is_local,
+        is_direct_anthropic=provider_context.is_direct_anthropic,
+        is_openrouter=provider_context.is_openrouter,
+        is_deepinfra=provider_context.is_deepinfra,
+        use_responses_api=provider_context.use_responses_api,
+        use_xml_tools=provider_context.use_xml_tools,
+    )
+
+    assert all(message.get("role") != "tool" for message in sanitized)
+    assert [message["role"] for message in sanitized] == ["system", "user", "assistant"]

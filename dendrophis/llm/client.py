@@ -38,7 +38,7 @@ from dendrophis.llm.models import (
     supports_reasoning_effort_by_id,
     supports_tools_by_id,
 )
-from dendrophis.llm.stream import parse_sse_event, parse_text_tool_calls
+from dendrophis.llm.stream import flush_stream_eof, parse_sse_event, parse_text_tool_calls
 from dendrophis.llm.visual_prompt import is_vlm_model, render_text_to_1bit_data_uri
 
 __all__ = ["WELL_KNOWN_MODELS", "LLMClient", "ModelInfo"]
@@ -349,6 +349,8 @@ class LLMClient:
                         existing_signatures.add(signature_tuple)
             else:
                 new_message = {key: value for key, value in message_dict.items() if key != "content"}
+                if isinstance(new_message.get("tool_calls"), list):
+                    new_message["tool_calls"] = list(new_message["tool_calls"])
                 new_message["content"] = list(content) if current_has_media else _content_to_text(content)
                 coalesced_messages.append(new_message)
 
@@ -412,7 +414,7 @@ class LLMClient:
                         result_end += 1
                     actual = result_end - (msg_idx + 1)
 
-                    if has_structured_calls and expected > 0 and actual == expected:
+                    if has_structured_calls and not use_xml_tools and expected > 0 and actual == expected:
                         validated.append({key: value for key, value in msg.items() if key not in strip_keys})
                         validated.extend(
                             {key: value for key, value in pre_sanitized[tool_idx].items() if key not in strip_keys}
@@ -791,6 +793,28 @@ class LLMClient:
         if self._config.frequency_penalty != 0.0:
             payload["frequency_penalty"] = self._config.frequency_penalty
 
+        if tools and provider_context.use_xml_tools:
+            tool_defs = "\n".join(json.dumps(tool_schema) for tool_schema in tools)
+            tool_section = (
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                f"<tools>\n{tool_defs}\n</tools>\n\n"
+                "To call a function, you must output a tool call using the following format:\n"
+                "<tool_call>\n"
+                '{"name": "function_name", "arguments": {"arg1": "value1"}}\n'
+                "</tool_call>"
+            )
+            payload_messages = list(payload.get("messages", []))
+            injected = False
+            for msg_idx, msg in enumerate(payload_messages):
+                if msg.get("role") == "system" and isinstance(msg.get("content"), str):
+                    payload_messages[msg_idx] = {**msg, "content": msg["content"] + tool_section}
+                    injected = True
+                    break
+            if not injected:
+                payload_messages.insert(0, {"role": "system", "content": tool_section.lstrip()})
+            payload["messages"] = payload_messages
+
         if provider_context.is_openrouter and provider_context.use_responses_api:
             payload.pop("stream_options", None)
             payload["input"] = self._transform_messages_to_responses_input(payload.pop("messages"))
@@ -799,29 +823,8 @@ class LLMClient:
             if supports_reasoning_effort_by_id(self._config.model):
                 payload["include_reasoning"] = True
 
-        if tools:
-            if provider_context.use_xml_tools:
-                tool_defs = "\n".join(json.dumps(tool_schema) for tool_schema in tools)
-                tool_section = (
-                    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n"
-                    "You are provided with function signatures within <tools></tools> XML tags:\n"
-                    f"<tools>\n{tool_defs}\n</tools>\n\n"
-                    "To call a function, you must output a tool call using the following format:\n"
-                    "<tool_call>\n"
-                    '{"name": "function_name", "arguments": {"arg1": "value1"}}\n'
-                    "</tool_call>"
-                )
-                payload_messages = payload.get("messages", [])
-                injected = False
-                for msg_idx, msg in enumerate(payload_messages):
-                    if msg.get("role") == "system" and isinstance(msg.get("content"), str):
-                        payload_messages[msg_idx] = {**msg, "content": msg["content"] + tool_section}
-                        injected = True
-                        break
-                if not injected:
-                    payload_messages.insert(0, {"role": "system", "content": tool_section.lstrip()})
-                payload["messages"] = payload_messages
-            elif provider_context.is_openrouter and provider_context.use_responses_api:
+        if tools and not provider_context.use_xml_tools:
+            if provider_context.is_openrouter and provider_context.use_responses_api:
                 transformed_tools = []
                 for tool in tools:
                     if tool.get("type") == "function":
@@ -1052,6 +1055,9 @@ class LLMClient:
                             if not stream_started:
                                 yield ErrorEvent(message="Server returned an empty response")
                                 return
+                            eof_events, in_progress, parsing_state = flush_stream_eof(in_progress, parsing_state)
+                            for event in eof_events:
+                                yield event
                             return
                         except Exception as sse_error:
                             yield ErrorEvent(message=f"SSE streaming failed: {sse_error!s}")
