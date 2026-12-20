@@ -97,6 +97,7 @@ class MCPManager:
         # tests; session UI consumers get the event via SessionFactory.
         self._event_bus = event_bus
         self._sessions: dict[str, MiniMCPClient] = {}
+        self._connecting_servers: set[str] = set()
         self._tasks: list[asyncio.Task[None]] = []
         # Per-server connect failures from the current sync pass, so
         # initialize_servers can report an aggregate outcome without changing
@@ -183,51 +184,60 @@ class MCPManager:
         self._sync_reporter_task = asyncio.create_task(_report())
 
     async def _connect_server(self, name: str, cfg: Any) -> None:
-        if cfg.url:
-            self.log(f"Connecting to MCP server '{name}' via HTTP: {cfg.url}")
-        else:
-            self.log(f"Connecting to MCP server '{name}' via command: {cfg.command} {' '.join(cfg.args)}")
-
-        # The server's own env block may carry the TLS override (as the old SDK
-        # path did via env.update); check it before falling back to process env.
-        effective_env = {**os.environ, **(cfg.env or {})}
-        verify_ssl = effective_env.get("NODE_TLS_REJECT_UNAUTHORIZED") != "0"
+        self._connecting_servers.add(name)
         try:
-            client = await connect_server(
-                command=cfg.command,
-                args=list(cfg.args),
-                env=dict(cfg.env) if cfg.env else None,
-                url=cfg.url,
-                verify_ssl=verify_ssl,
-            )
-        except Exception as error:
-            self.log(f"Failed to connect to MCP server '{name}': {error}")
-            self._connect_errors[name] = str(error)
-            return
+            if cfg.url:
+                self.log(f"Connecting to MCP server '{name}' via HTTP: {cfg.url}")
+            else:
+                self.log(f"Connecting to MCP server '{name}' via command: {cfg.command} {' '.join(cfg.args)}")
 
-        self._sessions[name] = client
-        env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
-        self._launch_configs[name] = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+            # The server's own env block may carry the TLS override (as the old SDK
+            # path did via env.update); check it before falling back to process env.
+            effective_env = {**os.environ, **(cfg.env or {})}
+            verify_ssl = effective_env.get("NODE_TLS_REJECT_UNAUTHORIZED") != "0"
+            try:
+                client = await connect_server(
+                    command=cfg.command,
+                    args=list(cfg.args),
+                    env=dict(cfg.env) if cfg.env else None,
+                    url=cfg.url,
+                    verify_ssl=verify_ssl,
+                )
+            except Exception as error:
+                self.log(f"Failed to connect to MCP server '{name}': {error}")
+                self._connect_errors[name] = str(error)
+                return
 
-        try:
-            tools = await client.list_tools()
-        except Exception as error:
-            self.log(f"Failed to list tools from MCP server '{name}': {error}")
-            self._connect_errors[name] = str(error)
-            await self._cleanup_server(name)
-            return
+            previous_client = self._sessions.get(name)
+            if previous_client is not None and previous_client is not client:
+                with contextlib.suppress(BaseException):
+                    await previous_client._connection.close()
 
-        self.log(f"Discovered tools from '{name}': {[tool['name'] for tool in tools]}")
-        for mcp_tool in tools:
-            tool = MCPTool(
-                name=mcp_tool["name"],
-                description=mcp_tool.get("description") or "",
-                parameters=mcp_tool.get("inputSchema") or {"type": "object", "properties": {}},
-                server_name=name,
-                manager=self,
-            )
-            self.tool_registry.add(tool)
-            self.log(f"Registered MCP tool '{mcp_tool['name']}' from '{name}'")
+            self._sessions[name] = client
+            env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
+            self._launch_configs[name] = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+
+            try:
+                tools = await client.list_tools()
+            except Exception as error:
+                self.log(f"Failed to list tools from MCP server '{name}': {error}")
+                self._connect_errors[name] = str(error)
+                await self._cleanup_server(name)
+                return
+
+            self.log(f"Discovered tools from '{name}': {[tool['name'] for tool in tools]}")
+            for mcp_tool in tools:
+                tool = MCPTool(
+                    name=mcp_tool["name"],
+                    description=mcp_tool.get("description") or "",
+                    parameters=mcp_tool.get("inputSchema") or {"type": "object", "properties": {}},
+                    server_name=name,
+                    manager=self,
+                )
+                self.tool_registry.add(tool)
+                self.log(f"Registered MCP tool '{mcp_tool['name']}' from '{name}'")
+        finally:
+            self._connecting_servers.discard(name)
 
     # Upper bound on a single MCP tool call; servers can hang without failing.
     _EXECUTE_TIMEOUT_SECONDS = 60.0
@@ -263,8 +273,11 @@ class MCPManager:
 
         self._launch_configs.pop(name, None)
 
-        for tool_name in list(self.tool_registry._tools.keys()):
-            tool = self.tool_registry.get(tool_name)
+        all_registered_tools = {
+            **self.tool_registry._disabled_tools,
+            **self.tool_registry._tools,
+        }
+        for tool_name, tool in all_registered_tools.items():
             if isinstance(tool, MCPTool) and tool._server_name == name:
                 self.tool_registry.purge(tool_name)
                 self.log(f"Removed MCP tool '{tool_name}' associated with server '{name}'")
@@ -295,7 +308,7 @@ class MCPManager:
             await asyncio.gather(*(self._cleanup_server(name) for name in to_stop), return_exceptions=True)
 
         for name, cfg in self.config.mcp_servers.items():
-            if cfg.enabled and name not in self._sessions:
+            if cfg.enabled and name not in self._sessions and name not in self._connecting_servers:
                 task = asyncio.create_task(self._connect_server(name, cfg))
                 self._tasks.append(task)
 

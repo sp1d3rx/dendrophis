@@ -141,3 +141,172 @@ async def test_wedged_connect_does_not_block_initialize_servers() -> None:
     assert not [event for event in published if isinstance(event, McpSyncCompletedEvent)]
 
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stdio_connection_handles_responses_over_64kib() -> None:
+    """StdioConnection must not crash readline() on JSON-RPC payloads > 64 KiB."""
+    from dendrophis.tools.mini_mcp import StdioConnection
+
+    server_script = (
+        "import json, sys\n"
+        "for raw_line in sys.stdin:\n"
+        "    req = json.loads(raw_line)\n"
+        "    reply = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'blob': 'A' * 100000}}\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    connection = StdioConnection(sys.executable, ["-c", server_script])
+    await connection.start()
+    try:
+        response = await asyncio.wait_for(connection.request("test/big"), timeout=5.0)
+        assert len(response["blob"]) == 100000
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_connection_survives_timed_out_request_and_late_reply() -> None:
+    """Cancelling a timed-out request must not crash _read_loop on the late reply."""
+    from dendrophis.tools.mini_mcp import StdioConnection
+
+    server_script = (
+        "import json, sys, time\n"
+        "for raw_line in sys.stdin:\n"
+        "    req = json.loads(raw_line)\n"
+        "    if req['method'] == 'slow':\n"
+        "        time.sleep(0.15)\n"
+        "    reply = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'method': req['method']}}\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    connection = StdioConnection(sys.executable, ["-c", server_script])
+    await connection.start()
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(connection.request("slow"), timeout=0.03)
+        assert not connection._pending
+        # Wait for the late reply from 'slow' to be processed by _read_loop
+        await asyncio.sleep(0.2)
+        follow_up = await asyncio.wait_for(connection.request("fast"), timeout=5.0)
+        assert follow_up == {"method": "fast"}
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_server_closes_connection_when_cancelled_mid_handshake() -> None:
+    """Cancelling connect_server() mid-handshake must still close the spawned connection."""
+    from dendrophis.tools.mini_mcp import StdioConnection, connect_server
+
+    closed_called = False
+    started_event = asyncio.Event()
+
+    async def _fake_start(self) -> None:
+        started_event.set()
+
+    async def _hanging_request(self, method: str, params=None):
+        await asyncio.Event().wait()
+
+    async def _fake_close(self) -> None:
+        nonlocal closed_called
+        closed_called = True
+
+    with (
+        patch.object(StdioConnection, "start", _fake_start),
+        patch.object(StdioConnection, "request", _hanging_request),
+        patch.object(StdioConnection, "close", _fake_close),
+    ):
+        connect_task = asyncio.create_task(connect_server(command="python", args=[]))
+        await started_event.wait()
+        await asyncio.sleep(0)
+        connect_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connect_task
+
+    assert closed_called is True
+
+
+@pytest.mark.asyncio
+async def test_http_connection_flushes_sse_without_trailing_blank_line_and_forwards_session_id() -> None:
+    """HTTPConnection parses final SSE events without trailing blank lines and sends Mcp-Session-Id."""
+    from dendrophis.tools.mini_mcp import HTTPConnection
+
+    captured_headers: list[dict[str, str]] = []
+
+    class _FakeResponse:
+        def __init__(self, text: str, headers: dict[str, str]) -> None:
+            self.text = text
+            self.content = text.encode()
+            self.headers = headers
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._call_count = 0
+
+        async def post(self, url: str, json: dict, headers: dict[str, str]):
+            self._call_count += 1
+            captured_headers.append(dict(headers))
+            if self._call_count == 1:
+                return _FakeResponse(
+                    'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}',
+                    {"content-type": "text/event-stream", "mcp-session-id": "sess-42"},
+                )
+            return _FakeResponse(
+                '{"jsonrpc":"2.0","id":2,"result":{"step":2}}',
+                {"content-type": "application/json"},
+            )
+
+    connection = HTTPConnection("http://127.0.0.1:9999/mcp")
+    connection._session = _FakeSession()
+
+    first_result = await connection.request("initialize")
+    second_result = await connection.request("tools/list")
+
+    assert first_result == {"ok": True}
+    assert second_result == {"step": 2}
+    assert "Mcp-Session-Id" not in captured_headers[0]
+    assert captured_headers[1].get("Mcp-Session-Id") == "sess-42"
+
+
+@pytest.mark.asyncio
+async def test_sync_servers_skips_in_flight_connect_and_cleanup_purges_disabled_tools() -> None:
+    """sync_servers must not start a duplicate connect while one is already in flight,
+    and _cleanup_server must also purge disabled MCP tools."""
+    manager = _make_manager({"slow-srv": {"command": "python", "args": []}})
+    connect_calls = 0
+    release_connect = asyncio.Event()
+
+    mock_client = AsyncMock()
+    mock_client.list_tools.return_value = [
+        {"name": "slow_tool", "description": "Slow tool", "inputSchema": {"type": "object", "properties": {}}}
+    ]
+    mock_client._connection.close = AsyncMock()
+
+    async def _gated_connect(**kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        await release_connect.wait()
+        return mock_client
+
+    with patch("dendrophis.tools.mcp.connect_server", _gated_connect):
+        await manager.initialize_servers()
+        await asyncio.sleep(0)
+        # Calling sync_servers while slow-srv is mid-connect must not launch a second connect.
+        await manager.sync_servers()
+        assert connect_calls == 1
+
+        release_connect.set()
+        await asyncio.gather(*manager._tasks)
+
+    assert "slow_tool" in manager.tool_registry.names()
+    # Disable the tool, then clean up the server: the disabled entry must be purged too.
+    manager.tool_registry.remove("slow_tool")
+    assert manager.tool_registry.is_disabled("slow_tool") is True
+
+    await manager._cleanup_server("slow-srv")
+    assert manager.tool_registry.is_disabled("slow_tool") is False
+    await manager.aclose()

@@ -48,6 +48,11 @@ def _rpc_notification(method: str, params: dict[str, Any] | None = None) -> dict
     return message
 
 
+# Allow large JSON-RPC responses (tool outputs, large schemas) over stdio
+# instead of asyncio's 64 KiB StreamReader default, which crashes readline().
+_STDIO_STREAM_LIMIT = 16 * 1024 * 1024
+
+
 class StdioConnection:
     """JSON-RPC peer over a subprocess's stdin/stdout (newline-delimited)."""
 
@@ -71,6 +76,7 @@ class StdioConnection:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
+            limit=_STDIO_STREAM_LIMIT,
         )
         self._reader_task = asyncio.create_task(self._read_loop())
 
@@ -105,6 +111,8 @@ class StdioConnection:
             return  # Server-initiated notification; client-only mode ignores it.
         if request_id in self._pending:
             future = self._pending.pop(request_id)
+            if future.done():
+                return
             if "error" in message:
                 error = message["error"] or {}
                 future.set_exception(MCPError(f"{error.get('message', 'unknown error')}"))
@@ -118,10 +126,13 @@ class StdioConnection:
         request_id = self._next_id
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
-        payload = json.dumps(_rpc_request(request_id, method, params)) + "\n"
-        self._process.stdin.write(payload.encode())
-        await self._process.stdin.drain()
-        return await future
+        try:
+            payload = json.dumps(_rpc_request(request_id, method, params)) + "\n"
+            self._process.stdin.write(payload.encode())
+            await self._process.stdin.drain()
+            return await future
+        finally:
+            self._pending.pop(request_id, None)
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._process is None or self._process.stdin is None:
@@ -155,6 +166,7 @@ class HTTPConnection:
         self._verify_ssl = verify_ssl
         self._session: Any = None
         self._next_id = 0
+        self._mcp_session_id: str | None = None
 
     # The Streamable HTTP transport requires this Accept header on every POST;
     # servers reject requests that omit either media type (HTTP 406).
@@ -167,8 +179,14 @@ class HTTPConnection:
 
     async def _post(self, payload: dict[str, Any]) -> Any:
         assert self._session is not None
-        response = await self._session.post(self._url, json=payload, headers=self._ACCEPT_HEADER)
+        headers = dict(self._ACCEPT_HEADER)
+        if self._mcp_session_id:
+            headers["Mcp-Session-Id"] = self._mcp_session_id
+        response = await self._session.post(self._url, json=payload, headers=headers)
         response.raise_for_status()
+        session_id = response.headers.get("mcp-session-id")
+        if session_id:
+            self._mcp_session_id = session_id
         content_type = response.headers.get("content-type", "")
         if content_type.startswith("text/event-stream"):
             return await self._read_sse_response(response)
@@ -188,6 +206,10 @@ class HTTPConnection:
                 data_lines = []
                 if "result" in message or "error" in message:
                     result = message
+        if data_lines:
+            message = json.loads("\n".join(data_lines))
+            if "result" in message or "error" in message:
+                result = message
         return result
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
@@ -282,7 +304,7 @@ async def connect_server(
     client = MiniMCPClient(connection)
     try:
         await client.connect()
-    except Exception:
+    except BaseException:
         with contextlib.suppress(Exception):
             await connection.close()
         raise
