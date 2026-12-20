@@ -141,6 +141,94 @@ def test_kill_operations(tmp_path: Path) -> None:
 def test_eof_on_empty_line(tmp_path: Path) -> None:
     editor = _editor(tmp_path)
     assert editor._handle_key("\x04", None) is False
+    assert editor._eof_seen is True
+
+
+def test_kill_word_mid_line_preserves_suffix(tmp_path: Path) -> None:
+    editor = _editor(tmp_path)
+    _type(editor, "alpha beta gamma")
+    # Move cursor just after "beta" (index 10)
+    for _step in range(6):
+        editor._handle_key("\x1b", "[D")
+    assert editor._cursor == 10
+    editor._handle_key("\x17", None)  # Ctrl+W
+    assert "".join(editor._buffer) == "alpha  gamma"
+    assert editor._cursor == 6
+
+
+def test_mid_line_tab_and_ghost_insert_at_cursor(tmp_path: Path) -> None:
+    editor = _editor(tmp_path)
+    _type(editor, "/he tail")
+    # Place cursor right after "/he" (index 3)
+    for _step in range(5):
+        editor._handle_key("\x1b", "[D")
+    editor._refresh_matches()
+    editor._handle_key("\t", None)
+    assert "".join(editor._buffer) == "/help tail"
+    assert editor._cursor == 5
+
+    editor2 = _editor(tmp_path)
+    _type(editor2, "/he tail")
+    for _step in range(5):
+        editor2._handle_key("\x1b", "[D")
+    editor2._refresh_matches()
+    editor2._handle_key("\x1b", "[C")  # Right arrow accepts ghost
+    assert "".join(editor2._buffer) == "/help tail"
+    assert editor2._cursor == 5
+
+
+def test_read_key_byte_decodes_multibyte_utf8() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, "é—🚀".encode())
+        assert LineEditor._read_key_byte(read_fd, io.StringIO()) == "é"
+        assert LineEditor._read_key_byte(read_fd, io.StringIO()) == "—"
+        assert LineEditor._read_key_byte(read_fd, io.StringIO()) == "🚀"
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_read_line_raises_eof_on_ctrl_d_pty(tmp_path: Path) -> None:
+    child_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from dendrophis.ui.ansi.line_editor import LineEditor\n"
+        "editor = LineEditor(history_path=Path(sys.argv[2]))\n"
+        "try:\n"
+        "    editor.read_line('> ')\n"
+        "    sys.stdout.write('RETURNED\\n')\n"
+        "except EOFError:\n"
+        "    sys.stdout.write('GOT_EOF\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        os.execvp(sys.executable, [sys.executable, "-c", child_code, repo_root, str(tmp_path / "hist")])
+
+    time.sleep(0.4)
+    with contextlib.suppress(OSError):
+        os.write(master_fd, b"\x04")
+    collected = b""
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        ready, _, _ = select.select([master_fd], [], [], 0.1)
+        if ready:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            collected += chunk
+            if b"GOT_EOF" in collected:
+                break
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    assert "GOT_EOF" in collected.decode(errors="replace")
 
 
 def test_typing_redraws_in_place_without_newline(tmp_path: Path) -> None:

@@ -243,11 +243,12 @@ class LineEditor:
         self._redraw()
 
     def _kill_word(self) -> None:
+        end_cursor = self._cursor
         while self._cursor > 0 and self._buffer[self._cursor - 1] == " ":
             self._cursor -= 1
         while self._cursor > 0 and self._buffer[self._cursor - 1] not in " ":
             self._cursor -= 1
-        del self._buffer[self._cursor :]
+        del self._buffer[self._cursor : end_cursor]
         self._erase_list_line()
         self._tab_count = 0
         self._refresh_matches()
@@ -291,8 +292,9 @@ class LineEditor:
                 while not match.startswith(common):
                     common = common[:-1]
             if len(common) > len(token):
-                self._buffer.extend(list(common[len(token) :]))
-                self._cursor = len(self._buffer)
+                insertion = list(common[len(token) :])
+                self._buffer[self._cursor : self._cursor] = insertion
+                self._cursor += len(insertion)
                 self._erase_list_line()
                 self._refresh_matches()
                 self._redraw()
@@ -314,8 +316,9 @@ class LineEditor:
         if not ghost:
             return False
         self._erase_list_line()
-        self._buffer.extend(list(ghost))
-        self._cursor = len(self._buffer)
+        insertion = list(ghost)
+        self._buffer[self._cursor : self._cursor] = insertion
+        self._cursor += len(insertion)
         self._tab_count = 0
         self._refresh_matches()
         self._redraw()
@@ -330,6 +333,7 @@ class LineEditor:
             return False
         if char == "\x04":  # Ctrl+D
             if not self._buffer:
+                self._eof_seen = True
                 self._write("\n")
                 return False
             self._delete()
@@ -431,7 +435,27 @@ class LineEditor:
             return stdin.read(1)
         if not raw:
             return None
-        return raw.decode("utf-8", errors="replace")
+        first_byte = raw[0]
+        if first_byte < 0x80:
+            return raw.decode("ascii")
+        if (first_byte & 0xE0) == 0xC0:
+            expected_len = 2
+        elif (first_byte & 0xF0) == 0xE0:
+            expected_len = 3
+        elif (first_byte & 0xF8) == 0xF0:
+            expected_len = 4
+        else:
+            return raw.decode("utf-8", errors="replace")
+        utf8_bytes = bytearray(raw)
+        while len(utf8_bytes) < expected_len:
+            try:
+                continuation = os.read(fd, 1)
+            except OSError:
+                break
+            if not continuation:
+                break
+            utf8_bytes.extend(continuation)
+        return utf8_bytes.decode("utf-8", errors="replace")
 
     def read_choice(
         self,
@@ -572,6 +596,7 @@ class LineEditor:
         self._prompt = prompt
         self._buffer = []
         self._cursor = 0
+        self._eof_seen = False
         self._tab_count = 0
         self._last_tab_root = ""
         self._list_active = False
@@ -594,6 +619,8 @@ class LineEditor:
                 char = self._read_key_byte(fd, stdin)
                 if not char:
                     self._write("\n")
+                    if not self._buffer:
+                        raise EOFError
                     return "".join(self._buffer)
                 if escape_sequence:
                     escape_sequence.append(char)
@@ -611,12 +638,16 @@ class LineEditor:
                         continue
                     escape_sequence = []
                     if not self._handle_key(sequence[-1], sequence[1:]):
+                        if self._eof_seen:
+                            raise EOFError
                         return "".join(self._buffer)
                     continue
                 if char == "\x1b":
                     escape_sequence = [char]
                     continue
                 if not self._handle_key(char, None):
+                    if self._eof_seen:
+                        raise EOFError
                     return "".join(self._buffer)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)

@@ -701,3 +701,22 @@ def test_ansi_tool_result_without_call_id_falls_back_to_string_match(tmp_path: P
     ansi_app._on_tool_execution_started(ToolExecutionStartedEvent(tool_name="bash", arguments='{"command": "ls"}'))
     ansi_app._on_tool_result(ToolResultEvent(tool_call_id="", name="bash", content="ok", arguments='{"command": "ls"}'))
     assert ansi_app._in_flight_tools == []
+
+
+def test_ansi_markdown_streamer_handles_bold_after_math_star_and_nested_code() -> None:
+    """Streaming bold after a single '*' or wrapping inline `code` must not emit raw '**'."""
+    streamer = AnsiMarkdownStreamer(enabled=True)
+    streamed_chunks = [
+        "Compute 2 * 3 and ",
+        "**bold ",
+        "label**",
+        " plus ",
+        "**outer `code` ",
+        "inner**",
+        "\n",
+    ]
+    rendered = "".join(streamer.feed(chunk) for chunk in streamed_chunks) + streamer.flush()
+    assert "2 * 3" in rendered
+    assert f"{BOLD}bold label{RESET}" in rendered
+    assert f"{BOLD}outer {CYAN}code{RESET} inner{RESET}" in rendered
+    assert "**" not in rendered

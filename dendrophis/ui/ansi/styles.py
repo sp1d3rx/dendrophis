@@ -370,13 +370,14 @@ class AnsiMarkdownStreamer:
             self._line_prefix_resolved = True
             self._consecutive_blank_lines = 0
 
-        # Once line prefix is resolved, stream everything up to any unclosed ` or *
+        # Once line prefix is resolved, stream everything up to any unclosed ` or **
         buf = self._line_buf
         open_tick = buf.find("`")
-        open_star = buf.find("*")
+        open_bold = buf.find("**")
+        trailing_star = len(buf) - 1 if buf.endswith("*") and not buf.endswith("**") else -1
 
         cut_index = len(buf)
-        if open_tick != -1:
+        if open_tick != -1 and (open_bold == -1 or open_tick < open_bold):
             second_tick = buf.find("`", open_tick + 1)
             if second_tick != -1:
                 styled = _style_inline_markdown(buf[: second_tick + 1])
@@ -384,17 +385,18 @@ class AnsiMarkdownStreamer:
                 return styled
             cut_index = min(cut_index, open_tick)
 
-        if open_star != -1:
-            if buf.startswith("**", open_star):
-                closing_bold = buf.find("**", open_star + 2)
-                if closing_bold != -1 and (open_tick == -1 or closing_bold < open_tick):
-                    styled = _style_inline_markdown(buf[: closing_bold + 2])
-                    self._line_buf = buf[closing_bold + 2 :]
-                    return styled
-                cut_index = min(cut_index, open_star)
-            elif open_star == len(buf) - 1:
-                # Trailing single '*' might become '**' on next token
-                cut_index = min(cut_index, open_star)
+        if open_bold != -1 and (open_tick == -1 or open_bold < open_tick):
+            closing_bold = buf.find("**", open_bold + 2)
+            if closing_bold != -1:
+                styled = _style_inline_markdown(buf[: closing_bold + 2])
+                self._line_buf = buf[closing_bold + 2 :]
+                return styled
+            cut_index = min(cut_index, open_bold)
+        elif open_bold != -1:
+            cut_index = min(cut_index, open_bold)
+
+        if trailing_star != -1:
+            cut_index = min(cut_index, trailing_star)
 
         if cut_index > 0:
             safe_prefix = buf[:cut_index]
