@@ -172,13 +172,8 @@ class DendrophisApp(App):
         else:
             self._push_main_screen()
 
-        # Load session AFTER main screen is mounted so its event handlers
-        # (e.g. ContextUpdatedEvent with full_chat_restored) are active.
-        if self._session_path:
-            self.call_later(self._load_session_deferred)
-
-    def _load_session_deferred(self) -> None:
-        loaded = self._session.load_session(self._session_path, fork=self._as_fork)
+    def _load_session_deferred(self, session_path: str) -> None:
+        loaded = self._session.load_session(session_path, fork=self._as_fork)
         if loaded:
             self._update_title()
             if self._as_fork:
@@ -186,8 +181,8 @@ class DendrophisApp(App):
             self.debug_log(f"[NOTIFY] SESSION LOADED: {loaded}")
             self.notify(f"Loaded session with {loaded['message_count']} messages", severity="information")
         else:
-            self.debug_log(f"[NOTIFY ERROR] SESSION LOAD ERROR: Failed to load {self._session_path}")
-            self.notify(f"Failed to load session: {self._session_path}", severity="error")
+            self.debug_log(f"[NOTIFY ERROR] SESSION LOAD ERROR: Failed to load {session_path}")
+            self.notify(f"Failed to load session: {session_path}", severity="error")
 
     def _setup_event_handlers(self) -> None:
         """Subscribe UI components to event bus events."""
@@ -227,6 +222,14 @@ class DendrophisApp(App):
         self.push_screen(self._main_screen)
         # Get reference to debug widget for logging
         self._debug_widget = self._main_screen._debug_widget
+
+        # Load session AFTER main screen is pushed so its event handlers
+        # (e.g. ContextUpdatedEvent with full_chat_restored) are active even
+        # when startup paused on ApiKeyPromptScreen first.
+        if self._session_path:
+            pending_session_path = self._session_path
+            self._session_path = None
+            self.call_later(self._load_session_deferred, pending_session_path)
 
         # Check calibration for initial model
         self.call_later(self._check_and_prompt_calibration, self._session.config.llm.model)

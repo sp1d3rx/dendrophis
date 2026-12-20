@@ -175,7 +175,12 @@ class MainScreenCommands:
 
         # Inject @file contents into context
         for file_path in event.file_paths:
-            self._session.context.append_file(str(file_path), file_path.read_text(errors="replace"))
+            try:
+                file_text = file_path.read_text(errors="replace")
+            except OSError as read_error:
+                chat.add_error(f"Could not read @{file_path}: {read_error}")
+                continue
+            self._session.context.append_file(str(file_path), file_text)
 
         if not event.text:
             return
@@ -358,8 +363,9 @@ class MainScreenCommands:
                     f"Command [code]/{command_name}[/code] queued."
                 )
 
-        chat = self.query_one(ChatView)
-        chat.add_system_message(feedback_message)
+        if feedback_message:
+            chat = self.query_one(ChatView)
+            chat.add_system_message(feedback_message)
 
     def _recall_command(self, argument_text: str) -> bool | None:
         """/recall [hint] \u2014 surface a memory association immediately.

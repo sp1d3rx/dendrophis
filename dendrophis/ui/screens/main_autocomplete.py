@@ -119,9 +119,10 @@ class MainScreenAutocomplete:
 
         if selected_item:
             row_index, column_index = input_bar.cursor_location
-            line_collection = input_bar.text.splitlines()
-            if not line_collection:
-                line_collection = [""]
+            line_collection = input_bar.text.split("\n")
+            if row_index < 0 or row_index >= len(line_collection):
+                input_bar.focus()
+                return
             current_line = line_collection[row_index]
 
             # Check if this is a command selection (contains em dash)

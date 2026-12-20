@@ -405,7 +405,8 @@ class MemoryViewerScreen(ModalScreen[None]):
             status_message, scored_memories = await asyncio.to_thread(self._gather_memories, cleaned_query, offset)
         except Exception as error:
             logger.exception("Memory gather failed for query=%r offset=%d", cleaned_query, offset)
-            self._show_search_error(error)
+            if self.is_mounted:
+                self._show_search_error(error)
             return
         if not self.is_mounted:
             return
@@ -577,9 +578,13 @@ class MemoryViewerScreen(ModalScreen[None]):
         await asyncio.to_thread(memory_store.update_memory, memory_id, content=new_content, tags=new_tags)
         # Tag edits can shift tag stats; keep bus consumers in sync off-loop.
         await self._publish_stats_updated_async()
+        if not self.is_mounted:
+            return
 
         self._update_list(self._effective_query())
         updated_memory = await asyncio.to_thread(memory_store.get_memory, memory_id)
+        if not self.is_mounted:
+            return
         if updated_memory is None:
             # Deleted elsewhere between edit and save: drop out of the panel
             # instead of stranding the user on stale content.
@@ -627,6 +632,8 @@ class MemoryViewerScreen(ModalScreen[None]):
         # The store changed outside the memory tools; publish fresh stats so
         # web bridge / stats consumers do not drift until the next tool save.
         await self._publish_stats_updated_async()
+        if not self.is_mounted:
+            return
 
         self._update_list("")
         self._clear_detail()

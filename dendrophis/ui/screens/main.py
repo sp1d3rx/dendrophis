@@ -277,6 +277,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         if self._streaming:
             self._session.cancel_streaming()
             self._streaming = False
+            self._stop_silence_watchdog()
+            self._reset_tool_call_progress_state()
             self.query_one(InputBar).set_streaming(False)
             chat = self.query_one(ChatView)
             chat.remove_retry_status()

@@ -126,14 +126,19 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         status = self.query_one("#switcher-status", Label)
         status.update("Fetching models from API...")
 
+        was_mounted = self.is_mounted
         try:
             await self._session.fetch_models()
+            if was_mounted and not self.is_mounted:
+                return
             self._all_models = [model_info for model_info in self._session.models if model_info.is_text_generation]
             status.update(f"Loaded {len(self._all_models)} text models.")
-            self._update_list(self.query_one("#model-search", Input).value)
+            raw_filter = self.query_one("#model-search", Input).value
+            self._update_list(raw_filter if isinstance(raw_filter, str) else "")
         except Exception as model_fetch_error:
             logger.error("Error loading models: %s", model_fetch_error, exc_info=True)
-            status.update(f"Error loading models: {model_fetch_error}")
+            if not was_mounted or self.is_mounted:
+                status.update(f"Error loading models: {escape(str(model_fetch_error))}")
         finally:
             self._is_loading = False
 

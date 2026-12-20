@@ -178,7 +178,7 @@ class RetryStatus(Static):
     """
 
     def __init__(self, message: str, delay: float) -> None:
-        super().__init__()
+        super().__init__(markup=False)
         self._message = message
         self._remaining = delay
 

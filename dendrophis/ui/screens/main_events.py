@@ -7,8 +7,11 @@ import json
 import time
 import traceback
 import uuid
+from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+
+from textual.css.query import NoMatches
 
 from dendrophis.events import (
     AppendProposalEvent,
@@ -91,8 +94,11 @@ class MainScreenEventHandler:
         )
 
     def on_unmount(self) -> None:
-        """Unsubscribe all event handlers to prevent memory leaks."""
-        self._events.unsubscribe_all()
+        """Unsubscribe all event handlers and stop timers to prevent leaks."""
+        self._stop_silence_watchdog(hide_status=False)
+        self._reset_tool_call_progress_state()
+        if hasattr(self, "_events"):
+            self._events.unsubscribe_all()
 
     def _get_chat_view(self) -> ChatView:
         """Return the mounted ChatView, caching the lookup to avoid DOM queries per token."""
@@ -167,7 +173,10 @@ class MainScreenEventHandler:
             if not self._streaming:
                 return
             silent_for = time.monotonic() - self._last_stream_activity
-            chat = self.query_one(ChatView)
+            try:
+                chat = self.query_one(ChatView)
+            except NoMatches:
+                return
             if silent_for >= self._SILENCE_THRESHOLD_SECONDS:
                 chat.show_generating_status(silent_for)
             else:
@@ -175,13 +184,14 @@ class MainScreenEventHandler:
 
         self._silence_watchdog = self.set_interval(1.0, _tick)
 
-    def _stop_silence_watchdog(self) -> None:
+    def _stop_silence_watchdog(self, *, hide_status: bool = True) -> None:
         if self._silence_watchdog is not None:
             with contextlib.suppress(Exception):
                 self._silence_watchdog.stop()
             self._silence_watchdog = None
-        chat = self.query_one(ChatView)
-        chat.hide_generating_status()
+        if hide_status:
+            with contextlib.suppress(NoMatches):
+                self.query_one(ChatView).hide_generating_status()
 
     def _note_stream_activity(self) -> None:
         """Record that a delta just arrived (resets the silence watchdog)."""
@@ -211,7 +221,8 @@ class MainScreenEventHandler:
         def _tick() -> None:
             if index in self._tool_call_generating_timers and not self._tool_call_saw_delta:
                 elapsed = time.monotonic() - self._tool_call_started_at.get(index, time.monotonic())
-                self.query_one(ChatView).update_tool_call_generating(index, elapsed)
+                with contextlib.suppress(NoMatches):
+                    self.query_one(ChatView).update_tool_call_generating(index, elapsed)
 
         timer = self.set_interval(1.0, _tick)
         self._tool_call_generating_timers[index] = timer
@@ -283,14 +294,33 @@ class MainScreenEventHandler:
         self._tool_call_stream_tokens[event.index] = token_estimate
         self._get_chat_view().update_tool_call_progress(event.index, token_estimate)
 
-    def _push_screen_later(self, screen_factory: Callable[[], Any]) -> None:
+    def _cancelled_request_ids(self) -> deque[str]:
+        """Return bounded deque of confirmation request IDs cancelled before push."""
+        cancelled = getattr(self, "_cancelled_confirmation_ids", None)
+        if cancelled is None:
+            cancelled = deque(maxlen=64)
+            self._cancelled_confirmation_ids = cancelled
+        return cancelled
+
+    def _push_screen_later(self, screen_factory: Callable[[], Any], *, request_id: str | None = None) -> None:
         """Schedule a screen push on the UI thread.
 
         ``screen_factory`` is invoked at push time (inside ``call_later``), so
         the screen is constructed in the app's UI context rather than on
-        whatever thread published the event.
+        whatever thread published the event. When ``request_id`` is provided,
+        a cancellation that arrived before the deferred callback ran skips the
+        push instead of stranding a zombie confirmation modal.
         """
-        self.call_later(lambda: self.app.push_screen(screen_factory()))
+
+        def _push_if_active() -> None:
+            if request_id is not None:
+                cancelled = self._cancelled_request_ids()
+                if request_id in cancelled:
+                    cancelled.remove(request_id)
+                    return
+            self.app.push_screen(screen_factory())
+
+        self.call_later(_push_if_active)
 
     @listen
     def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
@@ -301,7 +331,8 @@ class MainScreenEventHandler:
         self._push_screen_later(
             lambda: ToolConfirmationScreen(
                 event.request_id, event.tool_name, event.arguments, self._event_bus, reason=reason
-            )
+            ),
+            request_id=event.request_id,
         )
 
     @listen
@@ -309,7 +340,9 @@ class MainScreenEventHandler:
         """Dismiss the confirmation modal when its request times out or is cancelled.
 
         Only the top screen is popped — popping a buried modal would dismiss
-        whatever screen is actually on top.
+        whatever screen is actually on top. If the modal has not been pushed yet
+        (still queued in ``call_later``), record its ID so the deferred push is
+        skipped instead of stranding a zombie modal.
         """
         screen = self.app.screen
         confirmation_screen_types = (
@@ -322,33 +355,41 @@ class MainScreenEventHandler:
         )
         if isinstance(screen, confirmation_screen_types) and screen.request_id == event.request_id:
             self.app.pop_screen()
+            return
+        cancelled = self._cancelled_request_ids()
+        if event.request_id not in cancelled:
+            cancelled.append(event.request_id)
 
     @listen
     def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
         """Handle human multiple choice question request."""
         self._push_screen_later(
-            lambda: MultipleChoiceScreen(event.request_id, event.question, event.options, self._event_bus)
+            lambda: MultipleChoiceScreen(event.request_id, event.question, event.options, self._event_bus),
+            request_id=event.request_id,
         )
 
     @listen
     def _on_edit_proposal(self, event: EditProposalEvent) -> None:
         """Handle request for file edit approval with diff."""
-        self._push_screen_later(lambda: EditConfirmationScreen(event, self._event_bus))
+        self._push_screen_later(lambda: EditConfirmationScreen(event, self._event_bus), request_id=event.request_id)
 
     @listen
     def _on_write_proposal(self, event: WriteProposalEvent) -> None:
         """Handle request for new file write approval with content preview."""
-        self._push_screen_later(lambda: WriteConfirmationScreen(event, self._event_bus))
+        self._push_screen_later(lambda: WriteConfirmationScreen(event, self._event_bus), request_id=event.request_id)
 
     @listen
     def _on_append_proposal(self, event: AppendProposalEvent) -> None:
         """Handle request for file append approval with content preview."""
-        self._push_screen_later(lambda: AppendConfirmationScreen(event, self._event_bus))
+        self._push_screen_later(lambda: AppendConfirmationScreen(event, self._event_bus), request_id=event.request_id)
 
     @listen
     def _on_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
         """Handle request for Python code execution approval with code preview."""
-        self._push_screen_later(lambda: PythonExecConfirmationScreen(event, self._event_bus))
+        self._push_screen_later(
+            lambda: PythonExecConfirmationScreen(event, self._event_bus),
+            request_id=event.request_id,
+        )
 
     @listen
     def _on_primer_screen_request(self, event: PrimerScreenRequest) -> None:
@@ -563,6 +604,8 @@ class MainScreenEventHandler:
         visibly disappear and reappear even when nothing layout-related was
         edited; theme-only or stats-only changes should be no-ops here.
         """
+        if not self.is_mounted:
+            return
         current_snapshot = MainScreenEventHandler._sidebar_layout_snapshot(self._session.config.ui.sidebar)
         previous_snapshot = getattr(self, "_sidebar_layout_snapshot_value", current_snapshot)
         if previous_snapshot == current_snapshot:

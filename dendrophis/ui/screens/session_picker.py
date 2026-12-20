@@ -94,6 +94,7 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
         status_label = self.query_one("#picker-status", Label)
         status_label.update("Scanning session files...")
 
+        was_mounted = self.is_mounted
         try:
             sessions_directory = Path.home() / ".config" / "dendrophis" / "sessions"
             if not sessions_directory.exists():
@@ -101,16 +102,20 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
                 return
 
             loaded_sessions = await asyncio.to_thread(_scan_session_files, sessions_directory)
+            if was_mounted and not self.is_mounted:
+                return
 
             self._all_sessions = loaded_sessions
             if self._all_sessions:
                 status_label.update(f"Loaded {len(self._all_sessions)} recent sessions.")
             else:
                 status_label.update("No saved sessions found.")
-            self._update_list("")
+            raw_filter = self.query_one("#session-search", Input).value
+            self._update_list(raw_filter if isinstance(raw_filter, str) else "")
 
         except Exception as loading_error:
-            status_label.update(f"Error loading sessions: {loading_error}")
+            if not was_mounted or self.is_mounted:
+                status_label.update(f"Error loading sessions: {escape(str(loading_error))}")
         finally:
             self._is_loading = False
 
@@ -248,6 +253,6 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
                 self._update_list(search_input.value)
 
             except Exception as delete_error:
-                status_label.update(f"Error deleting session: {delete_error}")
+                status_label.update(f"Error deleting session: {escape(str(delete_error))}")
         else:
             self.notify("Only sessions with 0 messages can be deleted", severity="warning")

@@ -112,18 +112,19 @@ class PrimerScreen(Screen):
     def _current_exclude_patterns_text(self) -> str:
         return ", ".join(self._session.config.caching.primer_exclude_patterns)
 
-    def _save_exclude_patterns(self) -> None:
+    def _save_exclude_patterns(self) -> bool:
         """Persist the exclude-patterns input to caching.primer_exclude_patterns.
 
         No-op when unchanged. On change: write the config, reload the session
         config (refreshing the primer manager's patterns live), and refresh the
-        file list so newly excluded entries prune immediately.
+        file list so newly excluded entries prune immediately. Returns False
+        only when saving failed so callers can keep the error visible.
         """
         status = self.query_one("#status-label", Label)
         patterns_text = self.query_one("#exclude-input", Input).value
         new_patterns = [pattern.strip() for pattern in patterns_text.split(",") if pattern.strip()]
         if new_patterns == list(self._session.config.caching.primer_exclude_patterns):
-            return
+            return True
         try:
             self._session.config_loader.set_config_value(["caching", "primer_exclude_patterns"], new_patterns)
             # Mirror the change onto the in-memory config too: the file-list
@@ -133,8 +134,9 @@ class PrimerScreen(Screen):
             self._session.reload_config()
         except Exception as save_error:
             status.update(f"[red]Could not save exclude patterns: {escape(str(save_error))}[/red]")
-            return
+            return False
         self._refresh_list()
+        return True
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -296,9 +298,9 @@ class PrimerScreen(Screen):
 
     def _save_and_close(self) -> None:
         # File removal is immediate (Untrack Selected / Del); Save only persists
-        # the exclude-patterns field.
-        self._save_exclude_patterns()
-        self.dismiss()
+        # the exclude-patterns field. Keep the screen open if saving failed.
+        if self._save_exclude_patterns():
+            self.dismiss()
 
     def _add_file(self) -> None:
         inp = self.query_one("#add-input", Input)
@@ -373,6 +375,8 @@ class PrimerScreen(Screen):
 
     @work(exclusive=True, group="primer_file_autocomplete")
     async def _autocomplete_job(self, cleaned_prefix: str) -> None:
+        if not self.is_mounted:
+            return
         add_input = self.query_one("#add-input", Input)
         prefix = add_input.value  # re-read: the user may have typed while walking
         matches = await asyncio.to_thread(
@@ -381,6 +385,8 @@ class PrimerScreen(Screen):
             10,
             list(self._session.config.caching.primer_exclude_patterns),
         )
+        if not self.is_mounted:
+            return
         if not matches or add_input.value.strip().lstrip("./") != prefix.strip().lstrip("./"):
             self._close_autocomplete()
             return
