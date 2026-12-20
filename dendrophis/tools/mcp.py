@@ -289,9 +289,10 @@ class MCPManager:
                     if self._launch_configs.get(name) != current_launch:
                         to_stop.append(name)
 
-        for name in to_stop:
-            self.log(f"Stopping MCP server '{name}' due to config reload.")
-            await self._cleanup_server(name)
+        if to_stop:
+            for name in to_stop:
+                self.log(f"Stopping MCP server '{name}' due to config reload.")
+            await asyncio.gather(*(self._cleanup_server(name) for name in to_stop), return_exceptions=True)
 
         for name, cfg in self.config.mcp_servers.items():
             if cfg.enabled and name not in self._sessions:
@@ -313,6 +314,7 @@ class MCPManager:
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-        for name in list(self._sessions.keys()):
-            await self._cleanup_server(name)
+        active_server_names = list(self._sessions.keys())
+        if active_server_names:
+            await asyncio.gather(*(self._cleanup_server(name) for name in active_server_names), return_exceptions=True)
         self.log("All MCP servers closed.")

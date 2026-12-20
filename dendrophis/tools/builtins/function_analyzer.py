@@ -8,8 +8,6 @@ import io
 from pathlib import Path
 from typing import Any
 
-import ruamel.yaml as yaml
-
 from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.utils import is_blocked_path
 
@@ -80,6 +78,8 @@ class FunctionAnalyzerTool(BaseTool):
             functions.sort(key=lambda function_info: function_info["start_line"])
 
             if output_format == "yaml":
+                import ruamel.yaml as yaml
+
                 yaml_instance = yaml.YAML()
                 yaml_instance.default_flow_style = False
                 stream = io.StringIO()

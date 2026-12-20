@@ -9,17 +9,17 @@ This module provides tools to:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
-from ruamel.yaml import YAML
-
-from dendrophis.config.loader import ConfigLoader
+if TYPE_CHECKING:
+    import httpx
+    from ruamel.yaml import YAML
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,11 @@ OVERRIDE_FILE = Path.home() / ".config" / "dendrophis" / "model_overrides.yaml"
 _OVERRIDE_FILE_CACHE: tuple[float | None, dict[str, ModelCapabilities]] | None = None
 
 
-def _new_yaml() -> YAML:
+def _new_yaml(*, safe: bool = False) -> YAML:
+    from ruamel.yaml import YAML
+
+    if safe:
+        return YAML(typ="safe")
     yaml_instance = YAML()
     yaml_instance.preserve_quotes = True
     return yaml_instance
@@ -218,7 +222,7 @@ class ModelOverrideStore:
             return self._overrides
 
         try:
-            yaml_parser = _new_yaml()
+            yaml_parser = _new_yaml(safe=True)
             with open(self.path, encoding="utf-8") as file_handle:
                 data = yaml_parser.load(file_handle) or {}
             self._overrides = {
@@ -239,7 +243,7 @@ class ModelOverrideStore:
         self._ensure_dir()
         data = {"models": {model_id: cap.to_dict() for model_id, cap in self._overrides.items()}}
         try:
-            yaml_parser = _new_yaml()
+            yaml_parser = _new_yaml(safe=True)
             buf = StringIO()
             yaml_parser.dump(data, buf)
             self.path.write_text(buf.getvalue(), encoding="utf-8")
@@ -317,6 +321,8 @@ def fetch_model_metadata(base_url: str, api_key: str, model_id: str) -> dict[str
     headers = {"Authorization": f"Bearer {api_key}"}
 
     try:
+        import httpx
+
         response = httpx.get(url, headers=headers, timeout=10.0)
         if response.status_code != 200:
             logger.debug("Failed to fetch models from %s: %s", url, response.status_code)
@@ -592,6 +598,8 @@ async def calibrate_model(
 
     if not api_key or not base_url:
         try:
+            from dendrophis.config.loader import ConfigLoader
+
             loader = ConfigLoader.load()
             if not api_key:
                 api_key = loader.config.llm.api_key
@@ -615,36 +623,48 @@ async def calibrate_model(
     provider = detect_provider(base_url)
     capabilities = ModelCapabilities(model_id=model_id, provider=provider)
 
+    import httpx
+
     async with httpx.AsyncClient() as client:
         metadata = await _fetch_model_metadata_async(client, base_url, api_key, model_id)
         if metadata:
             capabilities = extract_capabilities_from_metadata(metadata)
             capabilities.provider = provider
 
+        # Run independent parameter probes concurrently rather than sequentially.
+        probe_tasks: dict[str, asyncio.Task[tuple[bool, int | None, str | None]]] = {}
         if capabilities.supports_reasoning_effort:
-            supported, status_code, error = await _probe_param_status(
-                client, base_url, model_id, "reasoning_effort", "low", api_key, provider
+            probe_tasks["reasoning_effort"] = asyncio.create_task(
+                _probe_param_status(client, base_url, model_id, "reasoning_effort", "low", api_key, provider)
             )
+        probe_tasks["cache_control"] = asyncio.create_task(
+            _probe_param_status(client, base_url, model_id, "cache_control", {"type": "ephemeral"}, api_key, provider)
+        )
+        probe_tasks["prompt_cache_key"] = asyncio.create_task(
+            _probe_param_status(client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider)
+        )
+        if not capabilities.supports_vlm:
+            probe_tasks["vlm"] = asyncio.create_task(_probe_vlm_status(client, base_url, model_id, api_key, provider))
+
+        probe_keys = list(probe_tasks.keys())
+        probe_values = await asyncio.gather(*(probe_tasks[key] for key in probe_keys))
+        probe_results = dict(zip(probe_keys, probe_values, strict=True))
+
+        if "reasoning_effort" in probe_results:
+            supported, status_code, error = probe_results["reasoning_effort"]
             if supported:
                 capabilities.supports_reasoning_effort = True
             elif status_code in (400, 422):
-                # The server explicitly rejected the parameter: cache that.
                 capabilities.supports_reasoning_effort = False
                 capabilities.rejected_params.append("reasoning_effort")
                 capabilities.test_errors["reasoning_effort"] = error or "Unknown error"
             else:
-                # Server error, model load failure, or timeout: inconclusive.
-                # Do not cache a negative that would suppress the param forever.
                 capabilities.test_errors["reasoning_effort"] = (
                     f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
                 )
 
-        supported, status_code, error = await _probe_param_status(
-            client, base_url, model_id, "cache_control", {"type": "ephemeral"}, api_key, provider
-        )
+        supported, status_code, error = probe_results["cache_control"]
         if supported:
-            # Server accepted an explicit cache breakpoint (e.g. oMLX, which also
-            # does automatic prefix caching): record prompt-cache support.
             capabilities.supports_caching = True
         elif status_code in (400, 422):
             capabilities.rejected_params.append("cache_control")
@@ -652,9 +672,7 @@ async def calibrate_model(
         else:
             capabilities.test_errors["cache_control"] = f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
 
-        supported, status_code, error = await _probe_param_status(
-            client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider
-        )
+        supported, status_code, error = probe_results["prompt_cache_key"]
         if supported:
             capabilities.supports_prompt_cache_key = True
         elif status_code in (400, 422):
@@ -666,15 +684,13 @@ async def calibrate_model(
                 f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
             )
 
-        if not capabilities.supports_vlm:
-            vlm_ok, vlm_status, vlm_error = await _probe_vlm_status(client, base_url, model_id, api_key, provider)
+        if "vlm" in probe_results:
+            vlm_ok, vlm_status, vlm_error = probe_results["vlm"]
             if vlm_ok:
                 capabilities.supports_vlm = True
             elif vlm_status in (400, 422):
-                # Vision explicitly rejected: record it, keep supports_vlm False.
                 capabilities.test_errors["vlm"] = vlm_error or "Unknown error"
             else:
-                # Server error / load failure / timeout: inconclusive, do not cache a negative.
                 capabilities.test_errors["vlm"] = f"inconclusive (HTTP {vlm_status}): {vlm_error or 'Unknown error'}"
 
     model_lower = model_id.lower()
@@ -722,6 +738,8 @@ async def list_available_models(
 
     if not api_key or not base_url:
         try:
+            from dendrophis.config.loader import ConfigLoader
+
             loader = ConfigLoader.load()
             if not api_key:
                 api_key = loader.config.llm.api_key
@@ -741,6 +759,8 @@ async def list_available_models(
     headers = {"Authorization": f"Bearer {api_key}"}
 
     try:
+        import httpx
+
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url, headers=headers)
         if response.status_code == 200:

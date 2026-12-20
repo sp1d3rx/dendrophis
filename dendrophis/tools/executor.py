@@ -94,17 +94,17 @@ class ToolExecutor:
             # error result is.
             if isinstance(raw_result, dict):
                 content = json.dumps(raw_result, indent=2)
-                success = not is_tool_error(content)
+                success = "error" not in raw_result
             elif isinstance(raw_result, str):
                 try:
-                    # Validate if it's already a JSON string
-                    json.loads(raw_result)
+                    # Validate if it's already a JSON string once (no duplicate json.loads).
+                    parsed_result = json.loads(raw_result)
                 except json.JSONDecodeError:
                     content = json.dumps({"result": raw_result})
                     success = True
                 else:
                     content = raw_result
-                    success = not is_tool_error(raw_result)
+                    success = not (isinstance(parsed_result, dict) and "error" in parsed_result)
             else:
                 content = json.dumps({"result": raw_result})
                 success = True

@@ -41,18 +41,20 @@ def create_builtin_registry(
     }
 
     # pkgutil.walk_packages recurses into dendrophis.tools.builtins.filesystem automatically.
-    discovered_classes = discover_tool_classes(
-        [
-            "dendrophis.tools.builtins",
-            "dendrophis.tools.interactive",
-        ]
+    package_list = (
+        ["dendrophis.tools.builtins", "dendrophis.tools.interactive"] if interactive else ["dendrophis.tools.builtins"]
     )
+    discovered_classes = discover_tool_classes(package_list)
 
     instantiated_tools = []
     for tool_class in discovered_classes:
         # Skip abstract bases and tools that declare themselves out of scope
         # for the main session (subagent-only tools set excluded_from_main_session).
         if inspect.isabstract(tool_class) or getattr(tool_class, "excluded_from_main_session", False):
+            continue
+        # Never instantiate interactive tools when interactive=False: their __init__
+        # subscribes permanently to event_bus, leaking dead listeners.
+        if not interactive and issubclass(tool_class, InteractiveBaseTool):
             continue
         tool_instance = resolve_dependencies_and_instantiate(tool_class, dependency_dictionary)
         if tool_instance is not None:

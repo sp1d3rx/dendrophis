@@ -12,9 +12,16 @@ from dendrophis.tools.base import BaseTool
 
 logger = logging.getLogger(__name__)
 
+_DISCOVERED_CLASSES_CACHE: dict[tuple[str, ...], list[type[BaseTool]]] = {}
+
 
 def discover_tool_classes(package_names: list[str]) -> list[type[BaseTool]]:
-    """Walk through package directories and find all subclasses of BaseTool."""
+    """Walk through package directories and find all subclasses of BaseTool (cached)."""
+    cache_key = tuple(package_names)
+    cached_classes = _DISCOVERED_CLASSES_CACHE.get(cache_key)
+    if cached_classes is not None:
+        return list(cached_classes)
+
     discovered_classes: list[type[BaseTool]] = []
 
     for package_name in package_names:
@@ -37,7 +44,8 @@ def discover_tool_classes(package_names: list[str]) -> list[type[BaseTool]]:
                 logger.debug("Failed to import tool module %s: %s", module_name, exception)
                 continue
 
-    return discovered_classes
+    _DISCOVERED_CLASSES_CACHE[cache_key] = discovered_classes
+    return list(discovered_classes)
 
 
 def _scan_module(module: Any, package_prefix: str, discovered_classes: list[type[BaseTool]]) -> None:

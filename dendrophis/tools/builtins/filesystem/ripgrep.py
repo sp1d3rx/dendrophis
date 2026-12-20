@@ -70,54 +70,72 @@ class RipgrepTool(BaseTool):
                 cmd.extend(["-g", include])
             cmd.extend(["-e", pattern, "--", str(search_path)])
 
-            result = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=30.0)
-
-            if result.returncode not in (0, 1):
-                return {
-                    "error": f"ripgrep failed (exit code {result.returncode})",
-                    "stderr": result.stderr[:500],
-                }
-
-            current_working_directory = Path.cwd().resolve()
-            matches_by_file: dict[str, list[dict[str, Any]]] = {}
-            for line in result.stdout.splitlines():
-                if not line:
-                    continue
-                try:
-                    event_payload = json.loads(line)
-                    if event_payload.get("type") == "match":
-                        match_payload = event_payload["data"]
-                        file_path = match_payload["path"]["text"]
-                        try:
-                            file_path_absolute = Path(file_path).resolve()
-                            if file_path_absolute.is_relative_to(current_working_directory):
-                                file_path = str(file_path_absolute.relative_to(current_working_directory))
-                        except OSError:
-                            pass
-                        line_num = match_payload["line_number"]
-                        lines_data = match_payload.get("lines", {})
-                        text = lines_data.get("text", "")
-
-                        if file_path not in matches_by_file:
-                            matches_by_file[file_path] = []
-                        matches_by_file[file_path].append(
-                            {
-                                "line": line_num,
-                                "content": text[:200],
-                            }
-                        )
-                except (json.JSONDecodeError, KeyError):
-                    continue
-
-            matches = [{"file": fpath, "matches": matches_by_file[fpath]} for fpath in matches_by_file]
-            return {
-                "pattern": pattern,
-                "matches": matches[:20],
-                "total_files_matched": len(matches),
-            }
+            return await asyncio.to_thread(self._run_and_parse, cmd, pattern)
         except subprocess.TimeoutExpired:
             return {"error": "ripgrep timed out after 30 seconds"}
         except FileNotFoundError:
             return {"error": "ripgrep (rg) not found. Install: https://github.com/BurntSushi/ripgrep#installation"}
         except Exception as exception_error:
             return {"error": str(exception_error)}
+
+    @staticmethod
+    def _run_and_parse(cmd: list[str], pattern: str) -> dict[str, Any]:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0)
+        if result.returncode not in (0, 1):
+            return {
+                "error": f"ripgrep failed (exit code {result.returncode})",
+                "stderr": result.stderr[:500],
+            }
+
+        current_working_directory = Path.cwd().resolve()
+        resolved_path_cache: dict[str, str] = {}
+        matches_by_file: dict[str, list[dict[str, Any]]] = {}
+        matched_raw_files: set[str] = set()
+        max_detailed_files = 20
+
+        for line in result.stdout.splitlines():
+            if not line or ('"type":"match"' not in line and '"type": "match"' not in line):
+                continue
+            try:
+                event_payload = json.loads(line)
+                if event_payload.get("type") != "match":
+                    continue
+                match_payload = event_payload["data"]
+                raw_file_path = match_payload["path"]["text"]
+                matched_raw_files.add(raw_file_path)
+
+                normalized_path = resolved_path_cache.get(raw_file_path)
+                if normalized_path is None:
+                    if len(matches_by_file) >= max_detailed_files:
+                        continue
+                    normalized_path = raw_file_path
+                    try:
+                        file_path_absolute = Path(raw_file_path).resolve()
+                        if file_path_absolute.is_relative_to(current_working_directory):
+                            normalized_path = str(file_path_absolute.relative_to(current_working_directory))
+                    except OSError:
+                        pass
+                    resolved_path_cache[raw_file_path] = normalized_path
+
+                file_matches = matches_by_file.get(normalized_path)
+                if file_matches is None:
+                    if len(matches_by_file) >= max_detailed_files:
+                        continue
+                    file_matches = []
+                    matches_by_file[normalized_path] = file_matches
+                lines_data = match_payload.get("lines", {})
+                file_matches.append(
+                    {
+                        "line": match_payload["line_number"],
+                        "content": lines_data.get("text", "")[:200],
+                    }
+                )
+            except (json.JSONDecodeError, KeyError):
+                continue
+
+        matches = [{"file": file_path, "matches": file_matches} for file_path, file_matches in matches_by_file.items()]
+        return {
+            "pattern": pattern,
+            "matches": matches,
+            "total_files_matched": len(matched_raw_files),
+        }

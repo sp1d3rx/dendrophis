@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -114,18 +115,32 @@ class ResearcherHandler:
         }
 
         try:
-            # 1. Search codebase / files if requested
-            if "codebase" in sources_list or "files" in sources_list:
+            # 1 & 2. Run codebase search and memory search concurrently when both are requested
+            want_codebase = "codebase" in sources_list or "files" in sources_list
+            want_memory = "memory" in sources_list
+
+            if want_codebase and want_memory:
+                (codebase_findings, codebase_meta), memory_findings = await asyncio.gather(
+                    self._search_codebase(query_text, context_data, sources_list),
+                    self._search_memories(query_text, context_data),
+                )
+            elif want_codebase:
                 codebase_findings, codebase_meta = await self._search_codebase(query_text, context_data, sources_list)
+                memory_findings = []
+            elif want_memory:
+                codebase_findings, codebase_meta = [], {}
+                memory_findings = await self._search_memories(query_text, context_data)
+            else:
+                codebase_findings, codebase_meta, memory_findings = [], {}, []
+
+            if want_codebase:
                 findings_list.extend(codebase_findings)
                 search_metadata["patterns_attempted"].extend(codebase_meta.get("patterns_attempted", []))
                 search_metadata["match_counts"].update(codebase_meta.get("match_counts", {}))
                 search_metadata["errors"].extend(codebase_meta.get("errors", []))
                 search_metadata["code_findings"] = len(codebase_findings)
 
-            # 2. Search memory if requested
-            if "memory" in sources_list:
-                memory_findings = await self._search_memories(query_text, context_data)
+            if want_memory:
                 findings_list.extend(memory_findings)
 
             # 3. Sort by relevance and limit based on depth
@@ -392,54 +407,66 @@ class ResearcherHandler:
                     except Exception as candidate_read_error:
                         self._logger.debug(f"File read failed for {discovered_path}: {candidate_read_error}")
 
-        # 2. Execute ripgrep for each derived content pattern (only if codebase in sources)
-        if self.ripgrep_tool is not None and "codebase" in active_sources:
-            for search_pattern in derived_content_patterns:
-                search_metadata["patterns_attempted"].append(search_pattern)
-                try:
-                    ripgrep_result = await self.ripgrep_tool.execute(
-                        pattern=search_pattern,
-                        path=search_path,
-                        include=include_filter,
-                    )
-                    if isinstance(ripgrep_result, dict):
-                        if "error" in ripgrep_result:
-                            search_metadata["errors"].append(
-                                f"ripgrep pattern '{search_pattern}': {ripgrep_result['error']}"
-                            )
-                            continue
+        # 2. Execute ripgrep for derived content patterns concurrently (only if codebase in sources)
+        if self.ripgrep_tool is not None and "codebase" in active_sources and derived_content_patterns:
+            search_metadata["patterns_attempted"].extend(derived_content_patterns)
+            ripgrep_semaphore = asyncio.Semaphore(4)
 
-                        file_match_entries = ripgrep_result.get("matches", [])
-                        total_pattern_matches = 0
-                        for file_match_entry in file_match_entries:
-                            matched_file_path = file_match_entry.get("file", "")
-                            individual_matches = file_match_entry.get("matches", [])
-                            total_pattern_matches += len(individual_matches)
+            async def _run_ripgrep_pattern(pattern_text: str) -> tuple[str, Any, Exception | None]:
+                async with ripgrep_semaphore:
+                    try:
+                        pattern_result = await self.ripgrep_tool.execute(
+                            pattern=pattern_text,
+                            path=search_path,
+                            include=include_filter,
+                        )
+                        return pattern_text, pattern_result, None
+                    except Exception as pattern_error:
+                        return pattern_text, None, pattern_error
 
-                            for line_match_item in individual_matches[:5]:
-                                line_number = line_match_item.get("line", 1)
-                                match_content = line_match_item.get("content", "").strip()
-                                line_relevance = 0.85
-                                if (
-                                    match_content.startswith(("def ", "async def ", "class "))
-                                    or "register_" in match_content
-                                    or " = " in match_content
-                                ):
-                                    line_relevance = 0.92
-
-                                codebase_findings.append(
-                                    {
-                                        "source": f"{matched_file_path}:{line_number}",
-                                        "relevance": line_relevance,
-                                        "summary": match_content[:400],
-                                        "type": "code",
-                                    }
-                                )
-                        search_metadata["match_counts"][search_pattern] = total_pattern_matches
-                except Exception as ripgrep_error:
+            pattern_outcomes = await asyncio.gather(
+                *(_run_ripgrep_pattern(search_pattern) for search_pattern in derived_content_patterns)
+            )
+            for search_pattern, ripgrep_result, ripgrep_error in pattern_outcomes:
+                if ripgrep_error is not None:
                     error_message = f"Ripgrep search failed for pattern '{search_pattern}': {ripgrep_error}"
                     self._logger.debug(error_message)
                     search_metadata["errors"].append(error_message)
+                    continue
+                if isinstance(ripgrep_result, dict):
+                    if "error" in ripgrep_result:
+                        search_metadata["errors"].append(
+                            f"ripgrep pattern '{search_pattern}': {ripgrep_result['error']}"
+                        )
+                        continue
+
+                    file_match_entries = ripgrep_result.get("matches", [])
+                    total_pattern_matches = 0
+                    for file_match_entry in file_match_entries:
+                        matched_file_path = file_match_entry.get("file", "")
+                        individual_matches = file_match_entry.get("matches", [])
+                        total_pattern_matches += len(individual_matches)
+
+                        for line_match_item in individual_matches[:5]:
+                            line_number = line_match_item.get("line", 1)
+                            match_content = line_match_item.get("content", "").strip()
+                            line_relevance = 0.85
+                            if (
+                                match_content.startswith(("def ", "async def ", "class "))
+                                or "register_" in match_content
+                                or " = " in match_content
+                            ):
+                                line_relevance = 0.92
+
+                            codebase_findings.append(
+                                {
+                                    "source": f"{matched_file_path}:{line_number}",
+                                    "relevance": line_relevance,
+                                    "summary": match_content[:400],
+                                    "type": "code",
+                                }
+                            )
+                    search_metadata["match_counts"][search_pattern] = total_pattern_matches
 
         # Check explicitly provided file paths
         specified_files = context.get("files") or context.get("file_paths") or []

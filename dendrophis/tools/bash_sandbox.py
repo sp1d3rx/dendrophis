@@ -786,8 +786,8 @@ class BashSandbox:
             if not in_single and char in ("$", "<", ">") and cursor + 1 < len(text) and text[cursor + 1] == "(":
                 inner, consumed = self._extract_parens(text, cursor + 1)
                 if inner is not None:
+                    # Only emit top-level substitutions; _simulate_str recurses into each inner command once.
                     results.append(inner)
-                    results.extend(self._extract_substitutions(inner))
                     cursor += consumed
                     continue
             cursor += 1

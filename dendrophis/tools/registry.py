@@ -19,22 +19,26 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, BaseTool] = {}
         self._disabled_tools: dict[str, BaseTool] = {}
+        self._schema_cache: list[dict[str, Any]] | None = None
 
     def add(self, tool: BaseTool) -> None:
         """Add a tool instance to the registry."""
         self._tools[tool.name] = tool
         self._disabled_tools.pop(tool.name, None)
+        self._schema_cache = None
 
     def remove(self, name: str) -> None:
         """Disable and remove a tool from active registration by name."""
         tool = self._tools.pop(name, None)
         if tool:
             self._disabled_tools[name] = tool
+            self._schema_cache = None
 
     def purge(self, name: str) -> None:
         """Completely remove a tool from both active and disabled sets."""
         self._tools.pop(name, None)
         self._disabled_tools.pop(name, None)
+        self._schema_cache = None
 
     def is_disabled(self, name: str) -> bool:
         """Return True if the tool is currently disabled."""
@@ -54,4 +58,6 @@ class ToolRegistry:
 
     def all_schema(self) -> list[dict[str, Any]]:
         """Return list of all tool schemas for OpenAI, ordered by preference."""
-        return [tool.schema for tool in self.all()]
+        if self._schema_cache is None:
+            self._schema_cache = [tool.schema for tool in self.all()]
+        return list(self._schema_cache)
