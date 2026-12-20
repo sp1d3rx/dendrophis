@@ -255,7 +255,8 @@ class ChatView(VerticalScroll):
     def snap_to_latest(self) -> None:
         """Hide the follow banner and jump to the bottom, resuming auto-follow.
 
-        Called when the banner is clicked or the user focuses the input line.
+        Called when the banner is clicked, the user focuses the input line, or
+        session replay finishes mounting messages.
         """
         self._user_scrolled_away = False
         self._is_following = True
@@ -263,6 +264,7 @@ class ChatView(VerticalScroll):
             self._hide_follow_prompt()
         if not self._at_bottom():
             self.scroll_end(animate=False)
+        self._schedule_follow_check()
 
     def _hide_follow_prompt(self) -> None:
         # Every caller resumes following (bottom reached, banner clicked,
@@ -344,6 +346,8 @@ class ChatView(VerticalScroll):
         if self._user_scrolled_away:
             self._new_output_while_away = True
         self._follow_scroll_end(force=force)
+        if force or self._is_following:
+            self._schedule_follow_check()
 
     def add_user_message(self, text: str) -> None:
         self._mount_message(UserMessage(text), force=True)
@@ -355,7 +359,10 @@ class ChatView(VerticalScroll):
         self._active_bubble = bubble
         self.mount(bubble)
         self._message_widgets.append(bubble)
+        self._flatten_old_messages()
         self.post_message(self.StreamingStarted())
+        if self._is_following and not self._user_scrolled_away:
+            self._schedule_follow_check()
 
     def append_text_delta(self, delta: str) -> None:
         if self._user_scrolled_away:

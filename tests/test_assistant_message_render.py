@@ -94,3 +94,51 @@ async def test_multi_segment_finalize_swaps_all() -> None:
         sources = [segment.source for segment in bubble._markdown_segments]
         assert "first chunk" in sources[0]
         assert "second chunk" in sources[1]
+
+
+@pytest.mark.asyncio
+async def test_replay_pre_mount_finalize_renders_latest_response_without_cancellation_race() -> None:
+    """Replaying start/deltas/finalize before on_mount must not cancel the swap worker mid-flight."""
+    from types import SimpleNamespace
+
+    from dendrophis.ui.screens.main_events import MainScreenEventHandler
+    from dendrophis.ui.widgets.chat_view import ChatView
+
+    class _ReplayApp(App):
+        def __init__(self, chat_view: ChatView) -> None:
+            super().__init__()
+            self._chat_view = chat_view
+
+        def on_mount(self) -> None:
+            self.mount(self._chat_view)
+
+    class _NullDebug:
+        def write(self, _line: str) -> None:
+            pass
+
+    messages = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "test"},
+        {
+            "role": "assistant",
+            "reasoning_content": "checking the user prompt",
+            "content": 'Noted - "test" received. What kind of test are you running?',
+        },
+    ]
+    chat_view = ChatView(max_scrollback=200)
+    app = _ReplayApp(chat_view)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        host = MainScreenEventHandler.__new__(MainScreenEventHandler)
+        host._session = SimpleNamespace(context=SimpleNamespace(messages=messages, transcript=messages))
+        host._debug_widget = _NullDebug()
+        host._replay_context(chat_view)
+        await _settle(pilot)
+
+        bubbles = list(chat_view.query(AssistantMessage))
+        assert len(bubbles) == 1
+        latest_bubble = bubbles[0]
+        assert isinstance(latest_bubble._markdown, CustomMarkdown)
+        assert all(isinstance(segment, CustomMarkdown) for segment in latest_bubble._markdown_segments)
+        assert 'Noted - "test" received.' in latest_bubble._markdown.source
+        assert chat_view._at_bottom()

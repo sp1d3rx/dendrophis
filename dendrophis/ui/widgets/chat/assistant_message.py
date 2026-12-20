@@ -112,6 +112,7 @@ class AssistantMessage(Vertical):
         self._tool_names_by_index: dict[int, str] = {}
         # Maps tool call ID → placeholder status widget, for placing results inline under tool calls
         self._tool_status_by_id: dict[str, InlineToolStatus] = {}
+        self._mounted: bool = False
         self._finalized: bool = False
 
     def compose(self) -> ComposeResult:
@@ -562,8 +563,11 @@ class AssistantMessage(Vertical):
 
     def on_mount(self) -> None:
         """Ensure markdown content and copy buttons are rendered when mounted."""
-        if self._finalized or self._clean_parts or self._all_parts:
+        self._mounted = True
+        if self._finalized:
             self._schedule_finalized_render()
+        elif self._clean_parts:
+            self._schedule_render()
 
     def _schedule_finalized_render(self) -> None:
         remaining_text = _clean_latex_shorthand("".join(self._clean_parts)).strip()
@@ -572,7 +576,7 @@ class AssistantMessage(Vertical):
             # Wait for pending segment mounts to settle so the swap anchors
             # exist (replay and streaming call start/deltas/finish
             # synchronously, so segment mounts can still be in flight here).
-            for _ in range(50):
+            for _wait_step in range(50):
                 if not any(
                     isinstance(segment, Static) and segment.parent is None for segment in self._markdown_segments
                 ):
@@ -600,13 +604,14 @@ class AssistantMessage(Vertical):
                         source = content
                     else:
                         source = ""
-                markdown_widget = CustomMarkdown("")
+                markdown_widget = CustomMarkdown(source)
                 await self.mount(markdown_widget, before=segment)
-                await segment.remove()
-                await markdown_widget.update(source)
                 self._markdown_segments[index] = markdown_widget
                 if segment is self._markdown:
                     self._markdown = markdown_widget
+                await segment.remove()
+                if markdown_widget.source != source:
+                    await markdown_widget.update(source)
             if remaining_text and not swapped_current and isinstance(self._markdown, CustomMarkdown):
                 await self._markdown.update(remaining_text)
             # Inject copy buttons into every markdown segment
@@ -673,4 +678,5 @@ class AssistantMessage(Vertical):
 
         # Full text across all segments (for copy-all via AssistantLabel)
         self._clean_text = _clean_latex_shorthand("".join(self._all_parts)).strip()
-        self._schedule_finalized_render()
+        if self._mounted:
+            self._schedule_finalized_render()

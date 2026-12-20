@@ -271,3 +271,48 @@ async def test_assistant_flatten_preserves_reasoning_body_and_tools() -> None:
         assert "assistant body text" in text
         assert "bash" in text
         assert "tool output text" in text
+
+
+def test_flatten_widget_hides_collapsed_json_tool_output() -> None:
+    """Collapsed non-bash tool results must not dump raw JSON into flattened history."""
+    raw_json = '{"path": "foo.py", "content": "secret raw json body"}'
+    collapsed_widget = ToolResultMessage("read", raw_json, arguments='{"path": "foo.py"}')
+    collapsed_flat = flatten_widget(collapsed_widget)
+    collapsed_text = _flattened_text(collapsed_flat)
+    assert "read" in collapsed_text
+    assert "foo.py" in collapsed_text
+    assert "secret raw json body" not in collapsed_text
+
+    expanded_widget = ToolResultMessage("read", raw_json, arguments='{"path": "foo.py"}')
+    expanded_widget._expanded = True
+    expanded_flat = flatten_widget(expanded_widget)
+    assert "secret raw json body" in _flattened_text(expanded_flat)
+
+
+@pytest.mark.asyncio
+async def test_flatten_on_new_prompt_stays_pinned_to_bottom() -> None:
+    """Flattening an older assistant turn with tool output must keep ChatView at the bottom."""
+    chat_view = ChatView(max_scrollback=50)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        chat_view.start_assistant_message(model_id="test-model", loading=False)
+        chat_view.append_reasoning_delta("\n".join(f"thought line {line_index}" for line_index in range(25)))
+        chat_view.append_text_delta("Done reading.")
+        large_json = '{"path": "big.py", "content": "' + ("x" * 2000) + '"}'
+        chat_view.add_tool_status("read", arguments='{"path": "big.py"}', index=0, tool_call_id="call_big")
+        chat_view.add_tool_result("read", large_json, arguments='{"path": "big.py"}', tool_call_id="call_big")
+        chat_view.finish_assistant_message()
+        for _pause_step in range(10):
+            await pilot.pause()
+
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW - 1)
+        chat_view.add_user_message("next prompt")
+        await pilot.pause()
+        await pilot.pause()
+
+        assert chat_view._at_bottom()
+        assert chat_view.scroll_offset.y == chat_view.max_scroll_y
+        flattened_messages = [widget for widget in chat_view._message_widgets if isinstance(widget, FlattenedMessage)]
+        assert len(flattened_messages) == 1
+        assert "xxxxxxxxxx" not in _flattened_text(flattened_messages[0])

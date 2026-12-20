@@ -66,8 +66,10 @@ def _tool_result_group(
     description: str,
     content: str,
     processed: ProcessedToolResult,
+    *,
+    show_output: bool = True,
 ) -> Group:
-    """Header + full output, mirroring ToolResultMessage's compose()."""
+    """Header + optional output, mirroring ToolResultMessage's visibility rules."""
     display_args = _format_tool_args(tool_name, arguments, content)
     exit_str = ""
     if isinstance(processed.parsed_bash, dict):
@@ -79,9 +81,16 @@ def _tool_result_group(
     header_style = "red" if processed.is_error else "green"
     header = Text.from_markup(f"[{header_style}]●[/{header_style}] {label}")
     renderables: list[Any] = [header]
-    if processed.full_output_content:
+    if show_output and processed.full_output_content:
         renderables.append(Text(processed.full_output_content))
     return Group(*renderables)
+
+
+def _should_show_tool_result_output(result_widget: ToolResultMessage) -> bool:
+    """Match ToolResultMessage visibility: always show bash output, hide collapsed JSON blobs."""
+    if result_widget._tool_name == "bash":
+        return True
+    return bool(result_widget._expanded or (result_widget._is_error and result_widget._show_detail))
 
 
 def _assistant_group_from_widget(widget: AssistantMessage) -> Group:
@@ -122,7 +131,14 @@ def _assistant_group_from_widget(widget: AssistantMessage) -> Group:
     for result in tool_results:
         processed = ProcessedToolResult(result._full_output_content, result._is_error, result._parsed_bash)
         renderables.append(
-            _tool_result_group(result._tool_name, result._arguments, result._description, result._content, processed)
+            _tool_result_group(
+                result._tool_name,
+                result._arguments,
+                result._description,
+                result._content,
+                processed,
+                show_output=_should_show_tool_result_output(result),
+            )
         )
 
     if not renderables:
@@ -141,7 +157,14 @@ def flatten_widget(widget: Any) -> FlattenedMessage:
     if isinstance(widget, ToolResultMessage):
         processed = ProcessedToolResult(widget._full_output_content, widget._is_error, widget._parsed_bash)
         return FlattenedMessage(
-            _tool_result_group(widget._tool_name, widget._arguments, widget._description, widget._content, processed)
+            _tool_result_group(
+                widget._tool_name,
+                widget._arguments,
+                widget._description,
+                widget._content,
+                processed,
+                show_output=_should_show_tool_result_output(widget),
+            )
         )
     if isinstance(widget, AssistantMessage):
         return FlattenedMessage(_assistant_group_from_widget(widget))
@@ -185,5 +208,8 @@ def flatten_message(message: dict[str, Any], tool_arguments: str = "") -> Flatte
         name = message.get("name") or "tool"
         content = _content_text(message)
         processed = process_tool_result(name, content)
-        return FlattenedMessage(_tool_result_group(name, tool_arguments, "", content, processed))
+        show_output = name == "bash" or processed.is_error
+        return FlattenedMessage(
+            _tool_result_group(name, tool_arguments, "", content, processed, show_output=show_output)
+        )
     return None
