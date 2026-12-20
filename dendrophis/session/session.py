@@ -238,6 +238,13 @@ class Session:
             return self._chat._surface_association(trigger)
         return None
 
+    async def recall_memory_async(self, trigger: str = "") -> MemoryAssociationEvent | None:
+        """Async variant of recall_memory that runs DB/embedding lookup off-loop
+        while recording context and emitting events on the event loop thread."""
+        if self._chat:
+            return await self._chat._surface_association_async(trigger)
+        return None
+
     def get_understanding_stats(self) -> dict[str, Any]:
         """Return understanding phase detection statistics."""
         return self._understanding_detector.get_stats()
@@ -364,14 +371,14 @@ class Session:
         Returns:
             The new session ID string.
         """
-        # First save current state so the base checkpoint is saved on disk
-        if name is not None:
-            self.fork_name = name
+        # First save current state so the base checkpoint keeps its own metadata
+        # (including its existing fork_name) untouched on disk.
         self.save_session()
 
         previous_session_id = self.session_id
         self.session_id = uuid.uuid4().hex
         self.parent_session_id = previous_session_id
+        self.fork_name = name
         self._session_file = None
         if self._chat:
             self._chat.session_id = self.session_id
@@ -566,8 +573,14 @@ class Session:
         self.context.reset()
         self.stats.reset()
         self._understanding_detector.reset()
-        self._chat.surfaced_memories.clear()
-        self._chat._verdict_cursor = 0
+        self.session_id = uuid.uuid4().hex
+        self._session_file = None
+        self.fork_name = None
+        self.parent_session_id = None
+        if self._chat is not None:
+            self._chat.session_id = self.session_id
+            self._chat.surfaced_memories.clear()
+            self._chat._verdict_cursor = 0
         if self._skill_manager is not None:
             self._skill_manager.clear_active()
         self.context.update_system_prompt_caching(
@@ -575,7 +588,7 @@ class Session:
         )
 
         if supports_prompt_cache_key_by_id(self.config.llm.model):
-            self.config.llm.prompt_cache_key = f"dendrophis-{uuid.uuid4().hex[:16]}"
+            self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
 
         self._emit(SessionResetEvent())
 
@@ -648,6 +661,8 @@ class Session:
         """Point the session at a different config file and reinitialise from it."""
         result = ConfigLoader.load(str(config_path))
         self.config_loader = result.loader
+        if self._event_handler is not None:
+            self._event_handler._config_loader = result.loader
         self._apply_loaded_config()
 
     def _apply_loaded_config(self, external: bool = False) -> None:
@@ -730,9 +745,11 @@ class Session:
             sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await sync_task
-        # Cancel any in-flight background scout refresh (primer summaries).
+        # Cancel any in-flight background scout refresh (primer summaries) and
+        # unsubscribe the primer auto-save bus listener.
         if self._primer_manager is not None:
             await self._primer_manager.cancel_scout_refresh()
+            self._primer_manager.close()
         if getattr(self, "mcp_manager", None):
             await self.mcp_manager.aclose()
         for retired_client in self._retired_llm_clients:

@@ -261,3 +261,66 @@ async def test_config_watcher_starts_and_stops_with_session(config_file: Path) -
     finally:
         await session.aclose()
     assert session._config_watcher_active is False
+
+
+async def test_switch_config_updates_event_handler_loader(tmp_path: Path, config_file: Path) -> None:
+    """Switching config files must retarget SessionEventHandler._config_loader to the new file."""
+    from dendrophis.events import EventBus, TemperatureChangeRequest
+    from dendrophis.session.factory import SessionFactory
+
+    second_config = tmp_path / "second.yaml"
+    _write_config(second_config, "model-second")
+
+    bus = EventBus()
+    bus.set_event_loop(asyncio.get_running_loop())
+    load_result = ConfigLoader.load(str(config_file))
+    session = SessionFactory.create_session(load_result.loader, event_bus=bus, no_interactive=True)
+    try:
+        session.switch_config(second_config)
+        assert session._event_handler is not None
+        assert session._event_handler._config_loader is session.config_loader
+
+        bus.publish(TemperatureChangeRequest(temperature=0.75))
+        await asyncio.sleep(0.05)
+        assert "0.75" in second_config.read_text(encoding="utf-8")
+        assert "0.75" not in config_file.read_text(encoding="utf-8")
+    finally:
+        await session.aclose()
+        if session.memory_store is not None:
+            session.memory_store.close()
+        bus.shutdown(wait=False)
+
+
+async def test_aclose_unsubscribes_primer_auto_save(config_file: Path) -> None:
+    """Session.aclose() must close PrimerManager so its EventBus subscription does not leak."""
+    from dendrophis.events import EventBus, ToolExecutionFinishedEvent
+    from dendrophis.session.primer import PrimerManager
+
+    bus = EventBus()
+    bus.set_event_loop(asyncio.get_running_loop())
+    save_calls: list[list[str] | None] = []
+    load_result = ConfigLoader.load(str(config_file))
+    session = Session(config_loader=load_result.loader, event_bus=bus)
+    primer_manager = PrimerManager(
+        context=session.context,
+        understanding_detector=session._understanding_detector,
+        event_bus=bus,
+        saver=lambda paths: save_calls.append(paths) or "proj",
+    )
+    session._primer_manager = primer_manager
+    try:
+        await session.aclose()
+        assert primer_manager._auto_save_subscription is None
+        bus.publish(
+            ToolExecutionFinishedEvent(
+                tool_name="write",
+                success=True,
+                tool_call_id="call_after_close",
+                duration_seconds=0.01,
+                mutates_files=True,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert save_calls == []
+    finally:
+        bus.shutdown(wait=False)

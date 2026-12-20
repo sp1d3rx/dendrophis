@@ -106,7 +106,11 @@ class SessionEventHandler:
     @listen
     async def _on_memory_recall_request(self, event: MemoryRecallRequestEvent) -> None:
         """Force a memory association right now (the /recall slash command) off the event loop."""
-        await asyncio.to_thread(self._session.recall_memory, event.trigger)
+        recall_async = getattr(self._session, "recall_memory_async", None)
+        if callable(recall_async):
+            await recall_async(event.trigger)
+        else:
+            await asyncio.to_thread(self._session.recall_memory, event.trigger)
 
     @listen
     def _on_temperature_change_request(self, event: TemperatureChangeRequest) -> None:

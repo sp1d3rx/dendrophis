@@ -57,13 +57,18 @@ class SessionFactory:
         stats = SessionStats()
 
         # 2. Memory & Embedding
-        embedder = create_embedder(
-            "openai",
-            base_url=config.memory.base_url,
-            api_key=config.memory.api_key or config.llm.api_key,
-            openai_model=config.memory.model,
-            dimension=config.memory.dimension,
-        )
+        memory_base_url = (config.memory.base_url or "").strip()
+        memory_model = (config.memory.model or "").strip()
+        if memory_base_url and memory_model:
+            embedder = create_embedder(
+                "openai",
+                base_url=memory_base_url,
+                api_key=config.memory.api_key or config.llm.api_key,
+                openai_model=memory_model,
+                dimension=config.memory.dimension,
+            )
+        else:
+            embedder = create_embedder("none")
         memory_store = MemoryStore(config.memory_db, embedder=embedder)
 
         # 2b. Memory Association Generator

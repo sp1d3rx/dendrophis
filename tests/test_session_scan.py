@@ -105,4 +105,70 @@ def test_scan_skips_unreadable_files(tmp_path: Path) -> None:
 
     sessions = scan_session_files(tmp_path)
 
-    assert [s["session_id"] for s in sessions] == ["good"]
+    assert [session["session_id"] for session in sessions] == ["good"]
+
+
+def test_scan_ignores_temp_files(tmp_path: Path) -> None:
+    _write_session(tmp_path, "good", "prompt")
+    (tmp_path / "session-temp.json.xz.tmp").write_text("partial", encoding="utf-8")
+
+    sessions = scan_session_files(tmp_path)
+
+    assert [session["session_id"] for session in sessions] == ["good"]
+
+
+def test_resave_plain_json_session_keeps_json_format(tmp_path: Path) -> None:
+    """Re-saving a loaded uncompressed .json session must keep valid JSON, not LZMA bytes."""
+    from dendrophis.config.schema import DendrophisConfig
+    from dendrophis.context.manager import ContextManager
+    from dendrophis.session.chat_stats import SessionStats
+    from dendrophis.session.persister import SessionPersister
+
+    plain_path = _write_session(tmp_path, "plain01", "initial prompt", compress=False)
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    stats = SessionStats()
+    persister = SessionPersister(context=context, stats=stats, config=config)
+    persister.DEFAULT_SESSIONS_DIR = tmp_path
+
+    summary, loaded_id, loaded_file = persister.load(str(plain_path))
+    assert summary is not None
+    assert loaded_file == plain_path
+
+    context.append_user("follow up prompt")
+    resaved_path = persister.save(loaded_id, session_file=loaded_file)
+    assert resaved_path == plain_path
+
+    # Must still be readable as plain UTF-8 JSON and reload cleanly.
+    raw_payload = json.loads(plain_path.read_text(encoding="utf-8"))
+    assert raw_payload["session_id"] == "plain01"
+    reloaded_summary, _reloaded_id, _reloaded_file = persister.load(str(plain_path))
+    assert reloaded_summary is not None
+    assert reloaded_summary["message_count"] >= 2
+
+
+def test_atomic_save_preserves_existing_file_on_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure during save must not truncate or corrupt an existing session file."""
+    from dendrophis.config.schema import DendrophisConfig
+    from dendrophis.context.manager import ContextManager
+    from dendrophis.session.chat_stats import SessionStats
+    from dendrophis.session.persister import SessionPersister
+
+    existing_path = _write_session(tmp_path, "keepme", "precious prompt", compress=True)
+    original_bytes = existing_path.read_bytes()
+
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    context.append_user("new message")
+    persister = SessionPersister(context=context, stats=SessionStats(), config=config)
+    persister.DEFAULT_SESSIONS_DIR = tmp_path
+
+    def _failing_lzma_open(*_args, **_kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(lzma, "open", _failing_lzma_open)
+
+    result = persister.save("keepme", session_file=existing_path)
+    assert result is None
+    assert existing_path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("*.tmp")) == []

@@ -806,3 +806,98 @@ async def test_patch_tool_path_extraction_uses_declared_file_path_params() -> No
     assert mutation_paths_from_tool_call(patch_tool, patch_arguments) == ["main.py", "other.py", "third.py"]
     # Non-mutating tools extract nothing.
     assert mutation_paths_from_tool_call(MockTool("read"), patch_arguments) is None
+
+
+@pytest.mark.anyio
+async def test_cancel_cleans_all_pending_confirmations_and_skips_parallel_approved() -> None:
+    """Cancelling during multi-tool confirmation must cancel every pending confirmation
+    and must NOT execute auto-approved sibling tools in the parallel batch."""
+    executed_tool_ids: list[str] = []
+
+    class TrackingExecutor:
+        async def execute(self, tool_call: Any) -> MockToolResult:
+            executed_tool_ids.append(tool_call.id)
+            return MockToolResult(tool_call_id=tool_call.id, name=tool_call.name, content='{"ok": true}')
+
+    tool_registry = MockToolRegistry(
+        {
+            "read": MockTool("read"),
+            "write": MockTool("write"),
+            "edit": MockTool("edit"),
+        }
+    )
+    events_list: list[Any] = []
+    pending_confirmations: dict[str, bool] = {}
+    cancel_flag = threading.Event()
+
+    config = DendrophisConfig()
+    config.tools.parallel_tools = True
+    config.permissions.auto_approve_tools = ["read"]
+    config.permissions.require_confirmation = ["write", "edit"]
+
+    executor = SessionToolExecutor(
+        tool_registry=tool_registry,
+        tool_executor=TrackingExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations=pending_confirmations,
+        confirmation_results={},
+        cancel_flag=cancel_flag,
+        emit=events_list.append,
+    )
+
+    tool_calls = [
+        MockToolCall(id="call_read", name="read", arguments="{}", index=0),
+        MockToolCall(id="call_write", name="write", arguments="{}", index=1),
+        MockToolCall(id="call_edit", name="edit", arguments="{}", index=2),
+    ]
+    execute_task = asyncio.create_task(executor.execute(tool_calls))
+
+    while len([event for event in events_list if isinstance(event, ToolConfirmationRequestEvent)]) < 2:
+        await asyncio.sleep(0.01)
+
+    requested_ids = {event.request_id for event in events_list if isinstance(event, ToolConfirmationRequestEvent)}
+    assert len(requested_ids) == 2
+
+    cancel_flag.set()
+    await asyncio.wait_for(execute_task, timeout=5.0)
+
+    cancelled_ids = {event.request_id for event in events_list if isinstance(event, ToolConfirmationCancelledEvent)}
+    assert cancelled_ids == requested_ids
+    assert pending_confirmations == {}
+    assert executor._confirmation_futures == {}
+    assert executed_tool_ids == []
+
+
+@pytest.mark.anyio
+async def test_task_cancellation_during_confirmation_stops_watcher_and_cleans_pending() -> None:
+    """Task-level asyncio.CancelledError must stop the cancel watcher and clear pending confirmations."""
+    tool_registry = MockToolRegistry({"write": MockTool("write")})
+    events_list: list[Any] = []
+    pending_confirmations: dict[str, bool] = {}
+    config = DendrophisConfig()
+    config.permissions.require_confirmation = ["write"]
+
+    executor = SessionToolExecutor(
+        tool_registry=tool_registry,
+        tool_executor=MockToolExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations=pending_confirmations,
+        confirmation_results={},
+        cancel_flag=threading.Event(),
+        emit=events_list.append,
+    )
+
+    execute_task = asyncio.create_task(executor.execute([MockToolCall(id="call_w", name="write", arguments="{}")]))
+    while not any(isinstance(event, ToolConfirmationRequestEvent) for event in events_list):
+        await asyncio.sleep(0.01)
+
+    execute_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await execute_task
+
+    assert executor._cancel_watcher_task is None
+    assert pending_confirmations == {}
+    assert executor._confirmation_futures == {}
+    assert any(isinstance(event, ToolConfirmationCancelledEvent) for event in events_list)

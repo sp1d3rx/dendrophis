@@ -201,6 +201,24 @@ class ChatOrchestrator:
         self._record_surfaced_association(association)
         return association
 
+    async def _surface_association_async(self, trigger: str) -> MemoryAssociationEvent | None:
+        """Async variant of _surface_association: run SQLite/embedding off-loop,
+        then mutate context and emit events on the event loop thread."""
+        if self.association_generator is None:
+            self._log("Memory recall requested but no association generator is configured")
+            return None
+        effective_trigger = trigger.strip() or self._last_user_message_text()
+        try:
+            association = await asyncio.to_thread(self.association_generator._generate_association, effective_trigger)
+        except Exception as association_error:
+            self._log(f"Memory recall failed: {association_error}")
+            return None
+        if association is None:
+            self._log("Memory recall found no memories to surface")
+            return None
+        self._record_surfaced_association(association)
+        return association
+
     def _last_user_message_text(self) -> str:
         """Most recent user message content, for empty /recall triggers."""
         for message in reversed(getattr(self.context, "messages", []) or []):
@@ -716,8 +734,21 @@ class ChatOrchestrator:
                         )
                     )
                 elif isinstance(event, (AuthFailedEvent, ErrorEvent)):
-                    if nudge_pending and self.context.messages and self.context.messages[-1].get("role") == "user":
-                        self.context.messages.pop()
+                    if nudge_pending:
+                        nudge_pending = False
+                        if self.context.messages and self.context.messages[-1].get("role") == "user":
+                            popped_nudge = self.context.messages.pop()
+                            transcript = getattr(self.context, "transcript", None)
+                            if (
+                                isinstance(transcript, list)
+                                and transcript
+                                and transcript[-1].get("role") == "user"
+                                and transcript[-1].get("content") == popped_nudge.get("content")
+                            ):
+                                transcript.pop()
+                            recalculate = getattr(self.context, "recalculate_tokens", None)
+                            if callable(recalculate):
+                                recalculate()
                     self._emit(event)
                     if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
                         truncated_tool_call_error = event.message

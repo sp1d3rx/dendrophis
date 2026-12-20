@@ -183,3 +183,84 @@ def test_go_to_origin_missing_parent_file_returns_none(
     session = _build_session(mock_config, mock_context, tmp_path)
     session.parent_session_id = "deadbeefdeadbeef"
     assert session.go_to_origin() is None
+
+
+def test_fork_preserves_parent_fork_name(
+    tmp_path: Path,
+    mock_config: DendrophisConfig,
+    mock_context: ContextManager,
+) -> None:
+    """Forking with a name must not overwrite the parent session's saved fork_name."""
+    session = _build_session(mock_config, mock_context, tmp_path)
+    base_session_id = session.session_id
+    assert session.fork_name is None
+
+    fork_session_id = session.fork(name="experiment-branch")
+    assert fork_session_id != base_session_id
+    assert session.fork_name == "experiment-branch"
+
+    parent_file = session._persister.find_saved_session_file(base_session_id)
+    assert parent_file is not None
+    with lzma.open(parent_file, "rb") as file_handle:
+        parent_payload = json.loads(file_handle.read().decode("utf-8"))
+    assert parent_payload.get("fork_name") is None
+
+    loaded_origin = session.go_to_origin()
+    assert loaded_origin is not None
+    assert session.fork_name is None
+
+
+def test_reset_detaches_previous_session_file(
+    tmp_path: Path,
+    mock_config: DendrophisConfig,
+    mock_context: ContextManager,
+) -> None:
+    """Session.reset() must start a fresh session ID and detach _session_file."""
+    session = _build_session(mock_config, mock_context, tmp_path)
+    original_id = session.session_id
+    original_path = session.save_session(fork_name="saved-before-clear")
+    assert original_path is not None
+
+    session.reset()
+    assert session.session_id != original_id
+    assert session._session_file is None
+    assert session.fork_name is None
+    assert session.parent_session_id is None
+    assert session._chat.session_id == session.session_id
+
+    session.context.append_user("brand new conversation after clear")
+    new_path = session.save_session()
+    assert new_path is not None
+    assert new_path != original_path
+
+    # Original session file remains untouched with its original messages.
+    with lzma.open(original_path, "rb") as file_handle:
+        original_payload = json.loads(file_handle.read().decode("utf-8"))
+    assert original_payload["session_id"] == original_id
+    assert any("Hello from user" in str(msg.get("content", "")) for msg in original_payload["messages"])
+
+
+def test_session_factory_uses_null_embedder_when_embeddings_unconfigured(tmp_path: Path) -> None:
+    """Blank memory.base_url or memory.model must fall back to NullEmbedder instead of crashing."""
+    from dendrophis.config.loader import ConfigLoader
+    from dendrophis.memory.embedder import NullEmbedder
+    from dendrophis.session.factory import SessionFactory
+
+    config_file = tmp_path / "dendrophis.yaml"
+    config_file.write_text(
+        "llm:\n"
+        "  model: test-model\n"
+        "  api_key: test-key\n"
+        "  base_url: http://127.0.0.1:9/v1\n"
+        "memory:\n"
+        "  base_url: ''\n"
+        "  model: ''\n"
+        "  dimension: 0\n"
+        f"memory_db: {tmp_path / 'memory.db'}\n",
+        encoding="utf-8",
+    )
+    load_result = ConfigLoader.load(str(config_file))
+    created_session = SessionFactory.create_session(load_result.loader, no_interactive=True)
+    assert created_session.memory_store is not None
+    assert isinstance(created_session.memory_store.embedder, NullEmbedder)
+    created_session.memory_store.close()

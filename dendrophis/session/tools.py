@@ -191,55 +191,74 @@ class SessionToolExecutor:
         # Wait for confirmation responses (woken by respond_to_confirmation, no polling)
         if pending_approvals:
             self._ensure_cancel_watcher()
-        for call_index, tool_call, request_identifier in pending_approvals:
-            if self._cancel_flag.is_set():
-                break
+        try:
+            for approval_index, (call_index, tool_call, request_identifier) in enumerate(pending_approvals):
+                if self._cancel_flag.is_set():
+                    for _remaining_call_index, _remaining_call, remaining_request_id in pending_approvals[
+                        approval_index:
+                    ]:
+                        self._cancel_pending_confirmation(remaining_request_id)
+                    break
 
-            approved = await self._wait_for_confirmation(request_identifier)
+                approved = await self._wait_for_confirmation(request_identifier)
 
-            if approved is None:
-                # Timeout
-                self._pending_confirmations.pop(request_identifier, None)
-                # Plain message: _make_error_result performs the JSON encoding.
-                # (Passing a pre-encoded '{"error": ...}' string here used to
-                # double-encode it into {"error": "{\\"error\\": ...}"}.)
-                single_result = self._make_error_result(tool_call, "Tool execution timed out waiting for approval")
-                results_by_index[call_index] = single_result
-            elif not approved:
-                single_result = self._make_error_result(tool_call, "Tool execution rejected by user")
-                results_by_index[call_index] = single_result
-            else:
-                approved_tools.append((call_index, tool_call, False))
-
-        # No more confirmation waits this turn — stop the cancel watcher.
-        await self._stop_cancel_watcher()
+                if approved is None:
+                    # Timeout or cancellation
+                    self._pending_confirmations.pop(request_identifier, None)
+                    # Plain message: _make_error_result performs the JSON encoding.
+                    # (Passing a pre-encoded '{"error": ...}' string here used to
+                    # double-encode it into {"error": "{\\"error\\": ...}"}.)
+                    error_text = (
+                        "Tool execution cancelled"
+                        if self._cancel_flag.is_set()
+                        else "Tool execution timed out waiting for approval"
+                    )
+                    single_result = self._make_error_result(tool_call, error_text)
+                    results_by_index[call_index] = single_result
+                elif not approved:
+                    single_result = self._make_error_result(tool_call, "Tool execution rejected by user")
+                    results_by_index[call_index] = single_result
+                else:
+                    approved_tools.append((call_index, tool_call, False))
+        except asyncio.CancelledError:
+            for _remaining_call_index, _remaining_call, remaining_request_id in pending_approvals:
+                if (
+                    remaining_request_id in self._confirmation_futures
+                    or remaining_request_id in self._pending_confirmations
+                ):
+                    self._cancel_pending_confirmation(remaining_request_id)
+            raise
+        finally:
+            # No more confirmation waits this turn — stop the cancel watcher.
+            await self._stop_cancel_watcher()
 
         # Sort approved tools by original call index to preserve tool call order
         approved_tools.sort(key=lambda approved_item: approved_item[0])
 
-        # Execute all approved tools
-        if self._parallel_tools_enabled() and not self._batch_has_self_confirming(approved_tools):
-            # Run the batch concurrently; gather preserves input order so each result
-            # maps back to its original call index.
-            outcomes = await asyncio.gather(
-                *(self._run_approved_tool(item) for item in approved_tools),
-                return_exceptions=True,
-            )
-            for (call_index, tool_call, _silent), outcome in zip(approved_tools, outcomes, strict=True):
-                if isinstance(outcome, asyncio.CancelledError):
-                    raise outcome
-                if isinstance(outcome, BaseException):
-                    single_result = self._make_error_result(tool_call, f"Tool execution crashed: {outcome}")
-                else:
-                    single_result = outcome
-                results_by_index[call_index] = single_result
-        else:
-            for call_index, tool_call, silent in approved_tools:
-                if self._cancel_flag.is_set():
-                    break
+        # Execute all approved tools (unless streaming was cancelled during confirmations)
+        if not self._cancel_flag.is_set():
+            if self._parallel_tools_enabled() and not self._batch_has_self_confirming(approved_tools):
+                # Run the batch concurrently; gather preserves input order so each result
+                # maps back to its original call index.
+                outcomes = await asyncio.gather(
+                    *(self._run_approved_tool(item) for item in approved_tools),
+                    return_exceptions=True,
+                )
+                for (call_index, tool_call, _silent), outcome in zip(approved_tools, outcomes, strict=True):
+                    if isinstance(outcome, asyncio.CancelledError):
+                        raise outcome
+                    if isinstance(outcome, BaseException):
+                        single_result = self._make_error_result(tool_call, f"Tool execution crashed: {outcome}")
+                    else:
+                        single_result = outcome
+                    results_by_index[call_index] = single_result
+            else:
+                for call_index, tool_call, silent in approved_tools:
+                    if self._cancel_flag.is_set():
+                        break
 
-                single_result = await self._execute_single_tool(tool_call, silent)
-                results_by_index[call_index] = single_result
+                    single_result = await self._execute_single_tool(tool_call, silent)
+                    results_by_index[call_index] = single_result
 
         return [results_by_index[call_index] for call_index in range(len(tool_calls)) if call_index in results_by_index]
 
@@ -379,6 +398,9 @@ class SessionToolExecutor:
             result = await asyncio.wait_for(future, timeout=CONFIRMATION_TIMEOUT)
         except TimeoutError:
             result = None
+        except asyncio.CancelledError:
+            self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="cancelled"))
+            raise
         finally:
             self._confirmation_futures.pop(request_identifier, None)
             self._pending_confirmations.pop(request_identifier, None)
@@ -386,6 +408,15 @@ class SessionToolExecutor:
             reason = "cancelled" if self._cancel_flag.is_set() else "timeout"
             self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason=reason))
         return result
+
+    def _cancel_pending_confirmation(self, request_identifier: str) -> None:
+        """Clean up one unawaited confirmation request and notify UI listeners."""
+        future = self._confirmation_futures.pop(request_identifier, None)
+        self._pending_confirmations.pop(request_identifier, None)
+        self._confirmation_results.pop(request_identifier, None)
+        if future is not None and not future.done():
+            future.set_result(None)
+        self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="cancelled"))
 
     def _ensure_cancel_watcher(self) -> None:
         """Start the single task that resolves pending confirmations when streaming is cancelled."""

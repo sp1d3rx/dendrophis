@@ -110,7 +110,7 @@ def _load_disk_session_index(target_dir: Path) -> dict[str, dict[str, Any]]:
 def _save_disk_session_index(target_dir: Path, index_data: dict[str, dict[str, Any]]) -> None:
     """Atomically persist the lightweight session summary index."""
     index_path = target_dir / _INDEX_FILENAME
-    tmp_path = target_dir / f"{_INDEX_FILENAME}.tmp"
+    tmp_path = target_dir / f"{_INDEX_FILENAME}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         tmp_path.write_text(json.dumps(index_data, ensure_ascii=False), encoding="utf-8")
         ensure_secure_file(tmp_path)
@@ -188,7 +188,7 @@ def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) 
         with os.scandir(target_dir) as dir_entries:
             for dir_entry in dir_entries:
                 name = dir_entry.name
-                if not name.startswith("session-") or ".json" not in name:
+                if not name.startswith("session-") or not name.endswith((".json", ".json.xz")):
                     continue
                 try:
                     entry_stat = dir_entry.stat()
@@ -322,14 +322,21 @@ class SessionPersister:
         if self._config.llm.prompt_cache_key is not None:
             session_data["prompt_cache_key"] = self._config.llm.prompt_cache_key
 
+        tmp_path = filepath.parent / f".{filepath.name}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            data = json.dumps(session_data, ensure_ascii=False).encode()
-            with lzma.open(filepath, "wb", preset=0) as file_handle:
-                file_handle.write(data)
-            ensure_secure_file(filepath)
+            data = json.dumps(session_data, ensure_ascii=False).encode("utf-8")
+            if filepath.suffix == ".xz":
+                with lzma.open(tmp_path, "wb", preset=0) as file_handle:
+                    file_handle.write(data)
+            else:
+                tmp_path.write_bytes(data)
+            ensure_secure_file(tmp_path)
+            tmp_path.replace(filepath)
         except Exception as save_error:
             # A failed save means the session did not persist — record why instead
             # of dropping the error silently (the caller only sees None).
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             self._log(f"save_session failed for {filepath}: {save_error!s}")
             return None
 
