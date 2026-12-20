@@ -876,3 +876,95 @@ class TestOpenAIEmbedderFailureSignal:
             assert embedder.embed("d") is None
         warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
         assert len(warnings) == 2
+
+
+class TestMemoryStoreStabilityRegressions:
+    """Regression tests for memory summaries, thread-safe close, prefix score, and search hygiene."""
+
+    def test_summary_preserved_across_update_get_list_and_search(self, store):
+        entry = store.save_memory(content="Detailed architecture note about SQLite WAL locking.", project_id="proj1")
+        updated = store.update_memory(entry.id, summary="SQLite WAL locking summary")
+        assert updated is not None
+        assert updated.summary == "SQLite WAL locking summary"
+
+        fetched = store.get_memory(entry.id)
+        assert fetched is not None
+        assert fetched.summary == "SQLite WAL locking summary"
+
+        listed = store.list_memories(project_id="proj1", include_embeddings=False)
+        assert len(listed) == 1
+        assert listed[0].summary == "SQLite WAL locking summary"
+
+        searcher = MemorySearcher(store)
+        results = searcher.search("WAL locking", project_id="proj1")
+        assert len(results) == 1
+        assert results[0].memory.summary == "SQLite WAL locking summary"
+
+    def test_close_invalidates_other_thread_cached_connection(self, tmp_path):
+        import threading
+
+        store = MemoryStore(str(tmp_path / "threaded_close.db"), nlp=None)
+        store.save_memory(content="initial memory")
+
+        worker_errors: list[Exception] = []
+        ready_event = threading.Event()
+        continue_event = threading.Event()
+
+        def worker_task() -> None:
+            try:
+                assert len(store.list_memories()) == 1
+                ready_event.set()
+                continue_event.wait(timeout=5.0)
+                # After main thread calls close(), this worker must transparently
+                # open a fresh connection instead of reusing the closed one.
+                assert len(store.list_memories()) == 1
+            except Exception as worker_error:
+                worker_errors.append(worker_error)
+
+        worker_thread = threading.Thread(target=worker_task)
+        worker_thread.start()
+        assert ready_event.wait(timeout=5.0)
+        store.close()
+        continue_event.set()
+        worker_thread.join(timeout=5.0)
+        store.close()
+
+        assert worker_errors == []
+
+    def test_increment_score_resolves_unique_prefix(self, store):
+        entry = store.save_memory(content="prefix score target")
+        store.increment_score(entry.id[:8], amount=2.5)
+        refreshed = store.get_memory(entry.id)
+        assert refreshed is not None
+        assert refreshed.score == 2.5
+
+    def test_search_skips_corrupt_and_non_finite_embedding_blobs(self, tmp_path):
+        embedder = StaticEmbedder({"alpha": [1.0, 0.0, 0.0], "alpha valid entry": [1.0, 0.0, 0.0]})
+        store = MemoryStore(str(tmp_path / "corrupt_blob.db"), embedder=embedder)
+        good_entry = store.save_memory(content="alpha valid entry")
+        corrupt_entry = store.save_memory(content="corrupt blob entry")
+        nan_entry = store.save_memory(content="nan blob entry")
+
+        with store._connect() as conn:
+            # 3 bytes is not a multiple of float32 (4 bytes)
+            conn.execute("UPDATE memories SET embedding = ? WHERE id = ?", (b"abc", corrupt_entry.id))
+            nan_blob = np.array([float("nan"), 0.0, 0.0], dtype=np.float32).tobytes()
+            conn.execute("UPDATE memories SET embedding = ? WHERE id = ?", (nan_blob, nan_entry.id))
+
+        searcher = MemorySearcher(store)
+        hybrid_results = searcher.search("alpha")
+        assert any(result.memory.id == good_entry.id for result in hybrid_results)
+
+        semantic_results = searcher.search_semantic("alpha")
+        assert semantic_results is not None
+        assert [result.memory.id for result in semantic_results] == [good_entry.id]
+
+    def test_autocomplete_tags_escapes_like_wildcards(self, store):
+        store.save_memory(content="memory one", tags=["foo_bar", "fooXbar", "percent%tag", "plain"])
+        searcher = MemorySearcher(store)
+
+        underscore_matches = [tag_name for tag_name, _count in searcher.autocomplete_tags("foo_")]
+        assert underscore_matches == ["foo_bar"]
+
+        percent_matches = [tag_name for tag_name, _count in searcher.autocomplete_tags("percent%")]
+        assert percent_matches == ["percent%tag"]

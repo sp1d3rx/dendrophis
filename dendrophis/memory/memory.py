@@ -83,6 +83,7 @@ class MemoryStore:
         self._conn_lock = threading.Lock()
         self._local = threading.local()
         self._open_connections: set[sqlite3.Connection] = set()
+        self._conn_generation: int = 0
         self._write_version: int = 0
         self._init_db()
         ensure_secure_file(self._db_path)
@@ -90,6 +91,7 @@ class MemoryStore:
     def close(self) -> None:
         """Close all thread-local SQLite connections opened by this store."""
         with self._conn_lock:
+            self._conn_generation += 1
             connections = list(self._open_connections)
             self._open_connections.clear()
         for connection in connections:
@@ -97,6 +99,12 @@ class MemoryStore:
                 connection.close()
         if hasattr(self._local, "conn"):
             delattr(self._local, "conn")
+        if hasattr(self._local, "conn_generation"):
+            delattr(self._local, "conn_generation")
+        embedder_closer = getattr(self._embedder, "close", None)
+        if callable(embedder_closer):
+            with contextlib.suppress(Exception):
+                embedder_closer()
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
@@ -125,15 +133,17 @@ class MemoryStore:
 
     def _get_thread_connection(self) -> sqlite3.Connection:
         """Return a persistent thread-local SQLite connection, creating it on first use."""
+        current_generation = self._conn_generation
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
+        if conn is not None and getattr(self._local, "conn_generation", None) == current_generation:
             return conn
         conn = sqlite3.connect(str(self._db_path), timeout=3.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
-        self._local.conn = conn
         with self._conn_lock:
+            self._local.conn = conn
+            self._local.conn_generation = self._conn_generation
             self._open_connections.add(conn)
         return conn
 
@@ -589,9 +599,12 @@ class MemoryStore:
     def increment_score(self, memory_id: str, amount: float = 1.0) -> None:
         """Increment the usage score of a memory (boosts it in search results)."""
         with self._lock, self._connect() as conn:
+            resolved_id = self._resolve_memory_id(memory_id, conn=conn)
+            if resolved_id is None:
+                return
             cursor = conn.cursor()
             try:
-                cursor.execute("UPDATE memories SET score = score + ? WHERE id = ?", (amount, memory_id))
+                cursor.execute("UPDATE memories SET score = score + ? WHERE id = ?", (amount, resolved_id))
             finally:
                 cursor.close()
 
@@ -600,10 +613,11 @@ class MemoryStore:
     # ------------------------------------------------------------------
 
     def _row_to_entry(self, row: sqlite3.Row, *, has_embedding: bool = True) -> MemoryEntry:
+        row_columns = row.keys()
         return MemoryEntry(
             id=row["id"],
             content=row["content"],
-            summary=row["summary"] if "summary" in row else "",  # noqa: SIM401
+            summary=(row["summary"] or "") if "summary" in row_columns else "",
             tags=json.loads(row["tags"]),
             source=row["source"],
             project_id=row["project_id"] or "",

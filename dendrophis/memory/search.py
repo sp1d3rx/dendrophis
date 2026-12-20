@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from dendrophis.memory.memory import MemoryStore, _blob_to_vector
+from dendrophis.memory.memory import MemoryStore, _blob_to_vector, _escape_like_prefix
 from dendrophis.memory.models import MemorySearchResult
 
 if TYPE_CHECKING:
@@ -77,8 +77,11 @@ class MemorySearcher:
             for candidate_index, entry in enumerate(candidates):
                 if entry.embedding_blob is None:
                     continue
-                vector = _blob_to_vector(entry.embedding_blob)
-                if vector.ndim != 1 or vector.size == 0:
+                try:
+                    vector = _blob_to_vector(entry.embedding_blob)
+                except ValueError:
+                    continue
+                if vector.ndim != 1 or vector.size == 0 or not np.all(np.isfinite(vector)):
                     continue
                 dim = int(vector.shape[0])
                 grouped_indices.setdefault(dim, []).append(candidate_index)
@@ -123,10 +126,11 @@ class MemorySearcher:
         if query_vec is not None:
             import numpy as np
 
-            query_norm = float(np.linalg.norm(query_vec))
-            if query_norm > 0 and query_vec.ndim == 1:
-                query_unit = (query_vec / query_norm).astype(np.float32, copy=False)
-                query_dim = int(query_unit.shape[0])
+            if query_vec.ndim == 1 and query_vec.size > 0 and np.all(np.isfinite(query_vec)):
+                query_norm = float(np.linalg.norm(query_vec))
+                if query_norm > 0:
+                    query_unit = (query_vec / query_norm).astype(np.float32, copy=False)
+                    query_dim = int(query_unit.shape[0])
 
         candidates, lower_contents, matrices_by_dim = self._get_cached_candidates(
             project_id=project_id,
@@ -217,8 +221,11 @@ class MemorySearcher:
 
         import numpy as np
 
+        if query_vec.ndim != 1 or query_vec.size == 0 or not np.all(np.isfinite(query_vec)):
+            return None
+
         query_norm = float(np.linalg.norm(query_vec))
-        if query_norm == 0 or query_vec.ndim != 1:
+        if query_norm == 0:
             return None
 
         query_unit = (query_vec / query_norm).astype(np.float32, copy=False)
@@ -369,12 +376,14 @@ class MemorySearcher:
         """Get tag suggestions matching a prefix, sorted by usage count."""
         if not prefix:
             return self._store.get_stats().top_tags[:limit]
+        escaped_prefix = _escape_like_prefix(prefix)
         with self._store._connect() as conn:
             cursor = conn.cursor()
             try:
                 rows = cursor.execute(
-                    "SELECT name, memory_count FROM tags WHERE name LIKE ? ORDER BY memory_count DESC LIMIT ?",
-                    (f"{prefix}%", limit),
+                    "SELECT name, memory_count FROM tags WHERE name LIKE ? ESCAPE '\\' "
+                    "ORDER BY memory_count DESC LIMIT ?",
+                    (f"{escaped_prefix}%", limit),
                 ).fetchall()
                 return [(row["name"], row["memory_count"]) for row in rows]
             finally:
