@@ -168,10 +168,12 @@ class SimResult:
 # Constants
 # ---------------------------------------------------------------------------
 
-_FORK_BOMB = re.compile(r":\(\)\{")
+_FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{")
 _DEVICE_REDIRECT = re.compile(r">\s*/dev/(sda\w*|mem|kmem|hd\w+|nvme\w+)", re.IGNORECASE)
 _RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/"}
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_VALUE_FLAGS = {"-u", "--unset", "-C", "--chdir"}
+_XARGS_VALUE_FLAGS = {"-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-R", "-J"}
 
 # Passthrough wrappers and the flags on each wrapper that consume the following argument.
 _DELEGATION_CMDS: dict[str, set[str]] = {
@@ -274,12 +276,20 @@ class BashSandbox:
         if not segment:
             return
 
-        # Unwrap plain subshells (...) and brace groups { ...; }
-        if (segment.startswith("(") and segment.endswith(")")) or (segment.startswith("{") and segment.endswith("}")):
-            inner_body = segment[1:-1].strip()
-            if inner_body:
-                self._simulate_str(inner_body, result)
-            return
+        # Unwrap plain subshells (...) and brace groups { ...; }, including trailing redirections
+        if segment.startswith(("(", "{")):
+            close_char = ")" if segment[0] == "(" else "}"
+            inner_body, consumed = self._extract_balanced_group(segment, segment[0], close_char)
+            if inner_body is not None:
+                trailing = segment[consumed:].strip()
+                if trailing:
+                    for redirect_target, is_truncate in self._extract_output_redirections(trailing):
+                        if redirect_target != "/dev/null" and not redirect_target.startswith("&"):
+                            result.add(FileWriteEffect(command=segment, path=redirect_target, truncate=is_truncate))
+                inner_stripped = inner_body.strip()
+                if inner_stripped:
+                    self._simulate_str(inner_stripped, result)
+                return
 
         # Extract and recurse into all substitution forms before tokenising
         for inner_sub in self._extract_substitutions(segment):
@@ -327,17 +337,19 @@ class BashSandbox:
                 self._simulate_segment(shlex.join(rest_tokens), result)
             return
 
-        # bash/sh/zsh -c "..."
-        if cmd in ("bash", "sh", "zsh", "fish", "dash", "ksh") and "-c" in tokens:
-            flag_index = tokens.index("-c")
-            if flag_index + 1 < len(tokens):
-                inner_result = SimResult()
-                self._simulate_str(tokens[flag_index + 1], inner_result)
-                result.add(ShellExecutionEffect(command=segment, inner_effects=inner_result.effects))
-                if inner_result.dangerous:
-                    result.flag(f"dangerous shell -c: {inner_result.reason}")
-                result.effects.extend(inner_result.effects)
-            return
+        # bash/sh/zsh -c "..." (including combined short flags like -lc, -ec, -xc)
+        if cmd in ("bash", "sh", "zsh", "fish", "dash", "ksh"):
+            c_flag_index = self._find_shell_c_flag(tokens[1:])
+            if c_flag_index is not None:
+                script_index = c_flag_index + 2
+                if script_index < len(tokens):
+                    inner_result = SimResult()
+                    self._simulate_str(tokens[script_index], inner_result)
+                    result.add(ShellExecutionEffect(command=segment, inner_effects=inner_result.effects))
+                    if inner_result.dangerous:
+                        result.flag(f"dangerous shell -c: {inner_result.reason}")
+                    result.effects.extend(inner_result.effects)
+                return
 
         # eval / exec
         if cmd in ("eval", "exec"):
@@ -358,20 +370,43 @@ class BashSandbox:
         # env VAR=val cmd args
         if cmd == "env":
             env_vars: dict[str, str] = {}
-            rest_tokens = []
-            found_command = False
-            for token_item in tokens[1:]:
-                if not found_command and "=" in token_item and not token_item.startswith("-"):
+            rest_tokens: list[str] = []
+            split_string_arg: str | None = None
+            arg_cursor = 1
+            while arg_cursor < len(tokens):
+                token_item = tokens[arg_cursor]
+                if token_item == "--":
+                    rest_tokens = tokens[arg_cursor + 1 :]
+                    break
+                if token_item in ("-S", "--split-string") and arg_cursor + 1 < len(tokens):
+                    split_string_arg = tokens[arg_cursor + 1]
+                    rest_tokens = tokens[arg_cursor + 2 :]
+                    break
+                if token_item.startswith("--split-string="):
+                    split_string_arg = token_item.split("=", 1)[1]
+                    rest_tokens = tokens[arg_cursor + 1 :]
+                    break
+                if token_item in _ENV_VALUE_FLAGS:
+                    arg_cursor += 2
+                    continue
+                if token_item.startswith("-"):
+                    arg_cursor += 1
+                    continue
+                if "=" in token_item:
                     env_key, _, env_val = token_item.partition("=")
                     env_vars[env_key] = env_val
-                elif not found_command and token_item.startswith("-"):
+                    arg_cursor += 1
                     continue
-                else:
-                    found_command = True
-                    rest_tokens.append(token_item)
+                rest_tokens = tokens[arg_cursor:]
+                break
             if env_vars:
                 result.add(EnvironmentEffect(command=segment, variables=env_vars))
-            if rest_tokens:
+            if split_string_arg is not None:
+                combined_split = split_string_arg
+                if rest_tokens:
+                    combined_split = f"{split_string_arg} {shlex.join(rest_tokens)}"
+                self._simulate_str(combined_split, result)
+            elif rest_tokens:
                 self._simulate_segment(shlex.join(rest_tokens), result)
             else:
                 # Bare `env` prints the whole environment.
@@ -500,13 +535,8 @@ class BashSandbox:
                 result.add(FileReadEffect(command=raw, paths=targets))
 
         elif cmd in ("tar", "unzip", "zipinfo", "7z"):
-            # Archive *listing* flags only (-t / -l). Extraction flags are not
-            # modeled, so tar -xzf / unzip pkg.zip stay UNKNOWN on purpose.
-            has_list_flag = any(
-                token_item.startswith("-") and ("t" in token_item[1:] or "l" in token_item[1:])
-                for token_item in tokens[1:]
-            )
-            if has_list_flag:
+            # Archive *listing* modes only. Extraction/creation flags must stay UNKNOWN.
+            if self._is_archive_list_only(cmd, tokens[1:]):
                 targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
                 result.add(FileReadEffect(command=raw, paths=targets))
             else:
@@ -514,28 +544,28 @@ class BashSandbox:
 
         elif cmd in ("ls", "find", "stat", "file", "wc", "diff", "grep", "rg", "awk", "sed"):
             if cmd == "find":
+                has_mutating_or_exec = False
                 if "-delete" in tokens:
+                    has_mutating_or_exec = True
                     result.add(FileDeleteEffect(command=raw, paths=[], recursive=True, force=False))
-                for exec_flag in ("-exec", "-execdir"):
-                    if exec_flag in tokens:
-                        exec_index = tokens.index(exec_flag)
-                        exec_tokens = []
-                        for token_item in tokens[exec_index + 1 :]:
-                            if token_item in (";", r"\;", "+"):
+                token_cursor = 1
+                while token_cursor < len(tokens):
+                    if tokens[token_cursor] in ("-exec", "-execdir", "-ok", "-okdir"):
+                        has_mutating_or_exec = True
+                        exec_tokens: list[str] = []
+                        token_cursor += 1
+                        while token_cursor < len(tokens):
+                            if tokens[token_cursor] in (";", r"\;", "+"):
                                 break
-                            exec_tokens.append(token_item)
+                            exec_tokens.append(tokens[token_cursor])
+                            token_cursor += 1
                         if exec_tokens:
                             self._simulate_segment(shlex.join(exec_tokens), result)
-                if "-delete" not in tokens and "-exec" not in tokens and "-execdir" not in tokens:
+                    token_cursor += 1
+                if not has_mutating_or_exec:
                     targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
                     result.add(FileReadEffect(command=raw, paths=targets))
-            elif (
-                cmd == "sed"
-                and any(
-                    token_item == "-i" or token_item.startswith("-i") or token_item.startswith("--in-place")
-                    for token_item in tokens[1:]
-                )
-            ) or (
+            elif (cmd == "sed" and self._sed_has_in_place_flag(tokens[1:])) or (
                 cmd == "awk"
                 and any(token_item in ("-i", "--include") and "inplace" in tokens for token_item in tokens[1:])
             ):
@@ -547,7 +577,7 @@ class BashSandbox:
                 result.add(FileReadEffect(command=raw, paths=targets))
 
         elif cmd == "xargs":
-            rest_tokens = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
+            rest_tokens = self._skip_value_flags(tokens[1:], _XARGS_VALUE_FLAGS)
             if rest_tokens:
                 self._simulate_segment(shlex.join(rest_tokens), result)
 
@@ -573,8 +603,14 @@ class BashSandbox:
             )
             if output_file:
                 result.add(FileWriteEffect(command=raw, path=output_file))
-                if output_file.startswith("/dev/"):
+                if output_file.startswith("/dev/") and output_file != "/dev/null":
                     result.flag(f"dd writing to device: {output_file}")
+            else:
+                input_file = next(
+                    (token_item.split("=", 1)[1] for token_item in tokens if token_item.startswith("if=")),
+                    None,
+                )
+                result.add(FileReadEffect(command=raw, paths=[input_file] if input_file else []))
 
         elif cmd in ("fdisk", "parted", "gdisk", "sgdisk"):
             device = next((token_item for token_item in tokens[1:] if not token_item.startswith("-")), "unknown")
@@ -686,6 +722,106 @@ class BashSandbox:
             return
         # venv/lock/tree/--version etc. are not dependency mutations.
         result.add(UnknownCommandEffect(command=raw))
+
+    @staticmethod
+    def _find_shell_c_flag(args: list[str]) -> int | None:
+        """Return index of a -c (or combined short flag like -lc/-ec) in shell args, or None."""
+        cursor = 0
+        while cursor < len(args):
+            arg_token = args[cursor]
+            if arg_token == "--":
+                return None
+            if arg_token in ("-o", "+o"):
+                cursor += 2
+                continue
+            if arg_token.startswith("-") and not arg_token.startswith("--") and "c" in arg_token[1:]:
+                return cursor
+            if arg_token.startswith(("-", "+")):
+                cursor += 1
+                continue
+            return None
+        return None
+
+    @staticmethod
+    def _is_archive_list_only(cmd: str, args: list[str]) -> bool:
+        """Return True iff an archive command invocation is strictly read-only listing."""
+        if cmd == "zipinfo":
+            return True
+        if cmd == "7z":
+            return bool(args) and args[0] == "l"
+        if cmd == "unzip":
+            return any(
+                token_item.startswith("-")
+                and not token_item.startswith("--")
+                and ("l" in token_item[1:] or "Z" in token_item[1:])
+                for token_item in args
+            )
+        # tar: require explicit list flag and forbid create/extract/append/update/delete modes
+        has_list = False
+        has_mutating = False
+        mutating_long = ("--create", "--extract", "--get", "--append", "--update", "--delete")
+        for token_item in args:
+            if token_item == "--":
+                break
+            if token_item == "--list":
+                has_list = True
+            elif token_item in mutating_long:
+                has_mutating = True
+            elif token_item.startswith("-") and not token_item.startswith("--"):
+                short_chars = token_item[1:]
+                if "t" in short_chars:
+                    has_list = True
+                if any(flag_char in short_chars for flag_char in ("c", "x", "r", "u")):
+                    has_mutating = True
+        return has_list and not has_mutating
+
+    @staticmethod
+    def _sed_has_in_place_flag(args: list[str]) -> bool:
+        """Return True if sed arguments request in-place editing (-i, -Ei, --in-place)."""
+        cursor = 0
+        while cursor < len(args):
+            token_item = args[cursor]
+            if token_item == "--":
+                return False
+            if token_item in ("-e", "-f", "--expression", "--file"):
+                cursor += 2
+                continue
+            if token_item == "--in-place" or token_item.startswith("--in-place="):
+                return True
+            if token_item.startswith("-") and not token_item.startswith("--") and "i" in token_item[1:]:
+                # -i may appear standalone (-i, -i.bak) or combined (-Ei, -ni)
+                return True
+            cursor += 1
+        return False
+
+    @staticmethod
+    def _extract_balanced_group(text: str, open_char: str, close_char: str) -> tuple[str | None, int]:
+        """Extract balanced (...) or {...} group starting at index 0, respecting quotes."""
+        if not text or text[0] != open_char:
+            return None, 0
+        depth = 1
+        cursor = 1
+        in_single = False
+        in_double = False
+        text_len = len(text)
+        while cursor < text_len and depth > 0:
+            char = text[cursor]
+            if char == "\\" and not in_single and cursor + 1 < text_len:
+                cursor += 2
+                continue
+            if char == "'" and not in_double:
+                in_single = not in_single
+            elif char == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if char == open_char:
+                    depth += 1
+                elif char == close_char:
+                    depth -= 1
+            cursor += 1
+        if depth == 0:
+            return text[1 : cursor - 1], cursor
+        return None, 0
 
     @staticmethod
     def _skip_value_flags(args: list[str], value_flags: set[str]) -> list[str]:

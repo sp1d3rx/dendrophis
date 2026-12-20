@@ -183,3 +183,112 @@ class TestReadonlyCommandCoverage:
         for command in ("python script.py", "node app.js", "make build", "cargo build"):
             result = BashSandbox().simulate(command)
             assert CommandCategory.UNKNOWN in result.categories, command
+
+
+class TestSandboxBypassRegressions:
+    """Regressions for real sandbox classification and danger-detection bypasses."""
+
+    def test_tar_long_flags_do_not_classify_extract_or_create_as_read(self) -> None:
+        for command in (
+            "tar -xf evil.tar --directory /etc",
+            "tar -xf archive.tar --strip-components=1",
+            "tar -czf out.tar.gz --exclude=.git .",
+            "tar -xvf archive.tar --totals",
+            "tar -xvf archive.tar -t",
+            "7z x archive.7z -slt",
+        ):
+            result = BashSandbox().simulate(command)
+            assert CommandCategory.FILESYSTEM_READ not in result.categories, command
+            assert CommandCategory.UNKNOWN in result.categories, command
+
+    def test_archive_list_only_modes_remain_read(self) -> None:
+        for command in (
+            "tar -tzf archive.tgz",
+            "tar --list -f archive.tar",
+            "unzip -l pkg.zip",
+            "zipinfo pkg.zip",
+            "7z l archive.7z",
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.categories == {CommandCategory.FILESYSTEM_READ}, command
+
+    def test_xargs_preserves_delegated_flags_and_skips_xargs_value_flags(self) -> None:
+        for command in (
+            "echo / | xargs rm -rf /",
+            "xargs -I {} rm -rf /",
+            "xargs -n 1 rm -rf /",
+            "xargs -0 -P 4 rm -rf /",
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.dangerous, command
+
+    def test_sed_combined_short_flags_with_in_place_classify_as_write(self) -> None:
+        for command in (
+            "sed -Ei 's/old/new/' target.py",
+            "sed -ni 's/old/new/' target.py",
+            "sed -i.bak 's/old/new/' target.py",
+            "sed --in-place=.bak 's/old/new/' target.py",
+        ):
+            result = BashSandbox().simulate(command)
+            assert CommandCategory.FILESYSTEM_WRITE in result.categories, command
+            assert CommandCategory.FILESYSTEM_READ not in result.categories, command
+
+        read_only_sed = BashSandbox().simulate("sed -e '-i' target.py")
+        assert read_only_sed.categories == {CommandCategory.FILESYSTEM_READ}
+
+    def test_shell_combined_short_c_flags_simulate_inner_command(self) -> None:
+        for command in (
+            'bash -lc "rm -rf /"',
+            'sh -ec "rm -rf /"',
+            'zsh -xc "rm -rf /"',
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.dangerous, command
+
+    def test_find_multiple_exec_and_ok_clauses_are_all_simulated(self) -> None:
+        for command in (
+            r"find . -exec echo {} \; -exec rm -rf / \;",
+            r"find . -ok rm -rf / \;",
+            r"find . -okdir rm -rf / \;",
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.dangerous, command
+
+    def test_env_value_flags_do_not_hide_delegated_command(self) -> None:
+        for command in (
+            "env -u PATH rm -rf /",
+            "env -C /tmp rm -rf /",
+            'env -S "rm -rf /"',
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.dangerous, command
+
+    def test_subshell_and_brace_group_with_trailing_redirection(self) -> None:
+        for command in (
+            "(rm -rf /) >/dev/null",
+            "(rm -rf /) 2>/dev/null",
+            "{ rm -rf /; } >/dev/null",
+        ):
+            result = BashSandbox().simulate(command)
+            assert result.dangerous, command
+
+        redirected_subshell = BashSandbox().simulate("(echo hi) > out.txt")
+        assert CommandCategory.FILESYSTEM_WRITE in redirected_subshell.categories
+        assert CommandCategory.FILESYSTEM_READ in redirected_subshell.categories
+
+    def test_fork_bomb_with_spaces_flagged(self) -> None:
+        result = BashSandbox().simulate(": () { : | : & }; :")
+        assert result.dangerous
+        assert result.reason == "fork bomb"
+
+    def test_dd_to_dev_null_not_flagged_dangerous(self) -> None:
+        safe_dd = BashSandbox().simulate("dd if=input.bin of=/dev/null bs=1M")
+        assert not safe_dd.dangerous
+        assert CommandCategory.FILESYSTEM_WRITE in safe_dd.categories
+
+        dangerous_dd = BashSandbox().simulate("dd if=/dev/zero of=/dev/sda")
+        assert dangerous_dd.dangerous
+
+        read_only_dd = BashSandbox().simulate("dd if=input.bin bs=512 count=1")
+        assert not read_only_dd.dangerous
+        assert CommandCategory.FILESYSTEM_READ in read_only_dd.categories
