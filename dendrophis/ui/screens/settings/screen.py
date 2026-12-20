@@ -307,6 +307,8 @@ class SettingsScreen(Screen):
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id != "config-file-select":
             return
+        if event.value is Select.BLANK:
+            return
         new_path = str(event.value)
         if new_path == str(self._session.config_loader.path):
             return
@@ -524,7 +526,9 @@ class SettingsScreen(Screen):
                 return
             base_url = self._get_val("llm_base_url").strip() or self._cfg.llm.base_url
             api_key = self._get_val("llm_api_key").strip() or self._cfg.llm.api_key
-            self.query_one("#error-label", Label).update(f"[cyan]Calibrating {model_id} in background...[/cyan]")
+            self.query_one("#error-label", Label).update(
+                f"[cyan]Calibrating {escape(model_id)} in background...[/cyan]"
+            )
 
             async def _run_calibration():
                 from dendrophis.llm.calibration import calibrate_model
@@ -532,10 +536,16 @@ class SettingsScreen(Screen):
                 try:
                     await calibrate_model(model_id=model_id, base_url=base_url, api_key=api_key, force=True)
                     self.notify(f"Successfully calibrated {model_id}!", severity="success")
-                    self.query_one("#error-label", Label).update(f"[green]Successfully calibrated {model_id}![/green]")
+                    if self.is_mounted:
+                        self.query_one("#error-label", Label).update(
+                            f"[green]Successfully calibrated {escape(model_id)}![/green]"
+                        )
                 except Exception as exc:
                     self.notify(f"Calibration failed: {exc}", severity="error")
-                    self.query_one("#error-label", Label).update(f"[red]Calibration failed: {exc}[/red]")
+                    if self.is_mounted:
+                        self.query_one("#error-label", Label).update(
+                            f"[red]Calibration failed: {escape(str(exc))}[/red]"
+                        )
 
             self.run_worker(_run_calibration())
 
@@ -619,6 +629,13 @@ class SettingsScreen(Screen):
             "caching_tier2_project_understanding_min_turns", "5", "Project Context Min Turns"
         )
         max_consecutive_failures = parse_required_int("tools_max_consecutive_failures", "3", "Max Consecutive Failures")
+        session_retention_days = parse_required_int("sessions_session_retention_days", "0", "Session Retention")
+        association_min_interval = parse_required_int(
+            "memory_association_min_interval", "8", "Association Min Interval"
+        )
+        association_max_interval = parse_required_int(
+            "memory_association_max_interval", "15", "Association Max Interval"
+        )
 
         set_nested(raw, ["llm", "base_url"], self._get_val("llm_base_url"))
         set_nested(raw, ["llm", "api_key"], self._get_val("llm_api_key"))
@@ -672,9 +689,8 @@ class SettingsScreen(Screen):
         set_nested(raw, ["llm", "preserve_reasoning"], self._get_val("llm_preserve_reasoning", "always"))
         set_nested(raw, ["llm", "continuation_nudge"], self._get_val("llm_continuation_nudge", "True") == "True")
 
-        # Save UI Config Settings
+        # Save UI Config Settings (ui.theme is managed by /theme and raw YAML)
         set_nested(raw, ["ui", "mode"], self._get_val("ui_mode", "tui"))
-        set_nested(raw, ["ui", "theme"], self._get_val("ui_theme"))
         set_nested(raw, ["ui", "scrollback_limit"], scrollback_limit)
         set_nested(raw, ["ui", "sidebar", "position"], self._get_val("ui_sidebar_position", "right"))
         set_nested(raw, ["ui", "sidebar", "width"], sidebar_width)
@@ -715,11 +731,14 @@ class SettingsScreen(Screen):
         # Save General & Tools Settings
         set_nested(raw, ["memory_db"], self._get_val("memory_db"))
         set_nested(raw, ["debug_log"], self._get_val("debug_log"))
+        set_nested(raw, ["sessions", "session_retention_days"], session_retention_days)
         set_nested(raw, ["memory", "base_url"], self._get_val("memory_base_url"))
         set_nested(raw, ["memory", "api_key"], self._get_val("memory_api_key"))
         set_nested(raw, ["memory", "model"], self._get_val("memory_model"))
         memory_dimension = parse_nullable_int("memory_dimension", "Embedding Dimension")
         set_nested(raw, ["memory", "dimension"], memory_dimension)
+        set_nested(raw, ["memory", "association_min_interval"], association_min_interval)
+        set_nested(raw, ["memory", "association_max_interval"], association_max_interval)
         set_nested(raw, ["tools", "max_consecutive_failures"], max_consecutive_failures)
         set_nested(raw, ["tools", "parallel_tools"], self._get_bool("tools_parallel_tools"))
 
