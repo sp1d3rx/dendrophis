@@ -17,7 +17,7 @@ This skill provides patterns for creating sidebar panels in Dendrophis.
 
 ## 1. Quick Start — Minimal Panel
 
-Create a file in `dendrophis/ui/widgets/panels/` (e.g. `my_panel.py`):
+Create a file in `dendrophis/ui/widgets/panels/` (e.g. `my_panel.py`) or, for user-installed panels that persist across package updates, in `~/.config/dendrophis/panels/`:
 
 ```python
 """MyPanel — displays something useful."""
@@ -121,7 +121,7 @@ self._events.unsubscribe_all()
 
 ## 4. Registration & Config
 
-- Panels are auto-discovered by scanning `dendrophis/ui/widgets/panels/*.py`
+- Panels are auto-discovered by scanning `dendrophis/ui/widgets/panels/*.py` and `~/.config/dendrophis/panels/*.py`
 - The `panel_id` is auto-derived: `MyPanel` → `my`, `ContextPanel` → `context`
 - To show a panel, add its id to `ui.sidebar.panels` in the config YAML:
   ```yaml
