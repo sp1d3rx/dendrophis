@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from dendrophis.events import EventBus, ModelSwitchedEvent, StatsUpdatedEvent, listen
+from dendrophis.events import ConfigReloadedEvent, EventBus, ModelSwitchedEvent, StatsUpdatedEvent, listen
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 if TYPE_CHECKING:
@@ -56,13 +56,28 @@ class CostPanel(TextPanel):
             self._cache_rate = model.cache_read_cost_per_token
             self._output_rate = model.output_cost_per_token
             self._model_loaded = True
+        elif self._session.models:
+            self._input_rate = 0.0
+            self._cache_rate = 0.0
+            self._output_rate = 0.0
+            self._model_loaded = True
         else:
             self._model_loaded = False
         self.update_value()
 
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Refresh pricing cache when config reloads or switches."""
+        self._on_model_switched(
+            ModelSwitchedEvent(
+                model_id=self._session.config.llm.model,
+                context_window=self._session.config.llm.context_limit,
+            )
+        )
+
     def render_value(self) -> str:
         """Return the cost display string."""
-        if not self._model_loaded:
+        if not self._model_loaded and self._total_cost_usd <= 0:
             return "[panel-value]Loading model data...[/]"
 
         if self._input_rate <= 0 and self._output_rate <= 0:

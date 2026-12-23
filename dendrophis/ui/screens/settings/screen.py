@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import io
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -201,6 +203,17 @@ class SettingsScreen(Screen):
     #config-file-select {
         max-width: 60;
     }
+    .calibration-action-row {
+        height: auto;
+        width: 100%;
+        align: left middle;
+        margin-bottom: 1;
+    }
+    .calibration-hint {
+        color: $text-muted;
+        padding: 1 0 0 2;
+        width: 1fr;
+    }
     VerticalScroll {
         padding-bottom: 2;
     }
@@ -209,7 +222,7 @@ class SettingsScreen(Screen):
     def __init__(self, session: Session, initial_tab: str = "tab-llm") -> None:
         super().__init__()
         self._session = session
-        self._raw = session.config_loader._raw
+        self._raw = copy.deepcopy(session.config_loader._raw)
         self._cfg = session.config
         self._last_valid_yaml = session.config_loader.raw_yaml
         self._last_tab = initial_tab
@@ -235,6 +248,12 @@ class SettingsScreen(Screen):
             with TabbedContent(initial=self._initial_tab):
                 # LLM tab
                 with TabPane("LLM", id="tab-llm"), VerticalScroll():
+                    with Horizontal(classes="calibration-action-row"):
+                        yield Button("Recalibrate Model", id="recalibrate-btn", variant="primary")
+                        yield Label(
+                            "Probe thinking start mode, tool format, reasoning preservation, and stop tokens.",
+                            classes="calibration-hint",
+                        )
                     yield from self._compose_schema_groups("tab-llm", max_context)
 
                 # UI & Panels tab
@@ -317,6 +336,8 @@ class SettingsScreen(Screen):
         except Exception as switch_error:
             error_text = f"[red]Failed to load config: {escape(str(switch_error))}[/red]"
             self.query_one("#error-label", Label).update(error_text)
+            with contextlib.suppress(Exception):
+                event.select.value = str(self._session.config_loader.path)
             return
         self.app.switch_screen(SettingsScreen(self._session, initial_tab=self._initial_tab))
 
@@ -531,23 +552,102 @@ class SettingsScreen(Screen):
             )
 
             async def _run_calibration():
-                from dendrophis.llm.calibration import calibrate_model
+                from dendrophis.llm.calibration import (
+                    calibrate_model,
+                    diff_calibration_changes,
+                    format_calibration_changes,
+                    format_calibration_summary,
+                )
 
                 try:
-                    await calibrate_model(model_id=model_id, base_url=base_url, api_key=api_key, force=True)
-                    self.notify(f"Successfully calibrated {model_id}!", severity="success")
+                    capabilities = await calibrate_model(
+                        model_id=model_id,
+                        base_url=base_url,
+                        api_key=api_key,
+                        force=True,
+                    )
+                    summary_text = format_calibration_summary(capabilities)
+                    config_name = self._session.config_loader.path.name
+                    saved_llm = self._session.config_loader._raw.get("llm") or {}
+                    yaml_changes = diff_calibration_changes(capabilities, saved_llm)
+                    changes_text = format_calibration_changes(yaml_changes)
                     if self.is_mounted:
-                        self.query_one("#error-label", Label).update(
-                            f"[green]Successfully calibrated {escape(model_id)}![/green]"
+                        self._apply_calibrated_capabilities_to_form(capabilities)
+                        if changes_text:
+                            self.query_one("#error-label", Label).update(
+                                f"[green]Calibrated {escape(model_id)} — changes vs {escape(config_name)}: "
+                                f"{escape(changes_text)}. Review and Save (Ctrl+S).[/green]"
+                            )
+                        else:
+                            self.query_one("#error-label", Label).update(
+                                f"[green]Calibrated {escape(model_id)} — {escape(config_name)} already matches "
+                                f"({escape(summary_text)}).[/green]"
+                            )
+                    if changes_text:
+                        self.notify(
+                            f"Calibrated {model_id} — changes vs {config_name}: {changes_text} (Save to apply)",
+                            severity="success",
+                            timeout=8,
                         )
-                except Exception as exc:
-                    self.notify(f"Calibration failed: {exc}", severity="error")
+                    else:
+                        self.notify(
+                            f"Calibrated {model_id} — {config_name} already matches ({summary_text})",
+                            severity="success",
+                        )
+                except Exception as calibration_error:
+                    self.notify(f"Calibration failed: {calibration_error}", severity="error")
                     if self.is_mounted:
                         self.query_one("#error-label", Label).update(
-                            f"[red]Calibration failed: {escape(str(exc))}[/red]"
+                            f"[red]Calibration failed: {escape(str(calibration_error))}[/red]"
                         )
 
             self.run_worker(_run_calibration())
+
+    def _apply_calibrated_capabilities_to_form(self, capabilities: Any) -> None:
+        """Populate detected calibration recommendations into the Settings form widgets."""
+        applicable = capabilities.get_applicable_llm_settings()
+        if not applicable:
+            return
+
+        select_mappings: list[tuple[str, str]] = []
+        if "thinking_start_mode" in applicable:
+            select_mappings.append(("llm_thinking_start_mode", str(applicable["thinking_start_mode"])))
+        if "tool_mode" in applicable:
+            select_mappings.append(("llm_tool_mode", str(applicable["tool_mode"])))
+        if "preserve_reasoning" in applicable:
+            select_mappings.append(("llm_preserve_reasoning", str(applicable["preserve_reasoning"])))
+        if "use_responses_api" in applicable:
+            responses_value = applicable["use_responses_api"]
+            select_mappings.append(
+                ("llm_use_responses_api", "None" if responses_value is None else str(bool(responses_value)))
+            )
+        if "reasoning_effort" in applicable and applicable["reasoning_effort"] is None:
+            select_mappings.append(("llm_reasoning_effort", "None"))
+
+        for widget_id, option_value in select_mappings:
+            with contextlib.suppress(Exception):
+                self.query_one(f"#{widget_id}", Select).value = option_value
+
+        if "stop" in applicable:
+            stop_tokens = applicable["stop"]
+            stop_text = ", ".join(stop_tokens) if isinstance(stop_tokens, list) else ""
+            with contextlib.suppress(Exception):
+                self.query_one("#llm_stop", Input).value = stop_text
+
+        if "context_limit" in applicable:
+            detected_context = int(applicable["context_limit"])
+            with contextlib.suppress(Exception):
+                slider_widget = self.query_one("#llm_context_limit", Slider)
+                slider_widget.set_bounds_and_value(
+                    detected_context, max_value=max(slider_widget.max_value, detected_context)
+                )
+
+        with contextlib.suppress(Exception):
+            if self.query_one(TabbedContent).active == "tab-yaml":
+                serialized_yaml = self._apply_form_to_raw(self._raw)
+                editor = self.query_one("#config-editor", TextArea)
+                editor.text = serialized_yaml
+                self._last_valid_yaml = serialized_yaml
 
     def _get_val(self, id_str: str, default: str = "") -> str:
         try:
@@ -637,6 +737,21 @@ class SettingsScreen(Screen):
             "memory_association_max_interval", "15", "Association Max Interval"
         )
 
+        # Snapshot outgoing model's pre-edit settings if the user switched llm.model in the form.
+        from dendrophis.config.schema import PER_MODEL_LLM_KEYS
+
+        existing_llm_raw = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
+        previous_model_id = existing_llm_raw.get("model") if isinstance(existing_llm_raw, dict) else None
+        previous_model_snapshot = (
+            {
+                setting_key: copy.deepcopy(existing_llm_raw[setting_key])
+                for setting_key in PER_MODEL_LLM_KEYS
+                if setting_key in existing_llm_raw
+            }
+            if isinstance(previous_model_id, str) and previous_model_id
+            else {}
+        )
+
         set_nested(raw, ["llm", "base_url"], self._get_val("llm_base_url"))
         set_nested(raw, ["llm", "api_key"], self._get_val("llm_api_key"))
         set_nested(raw, ["llm", "model"], self._get_val("llm_model"))
@@ -688,6 +803,26 @@ class SettingsScreen(Screen):
 
         set_nested(raw, ["llm", "preserve_reasoning"], self._get_val("llm_preserve_reasoning", "always"))
         set_nested(raw, ["llm", "continuation_nudge"], self._get_val("llm_continuation_nudge", "True") == "True")
+
+        # Keep llm.model_settings synchronized for the active model (and preserve outgoing model on rename).
+        active_model_id = raw["llm"].get("model")
+        model_settings_map = raw["llm"].get("model_settings")
+        if not isinstance(model_settings_map, dict):
+            model_settings_map = {}
+            raw["llm"]["model_settings"] = model_settings_map
+        if (
+            isinstance(previous_model_id, str)
+            and previous_model_id
+            and previous_model_id != active_model_id
+            and previous_model_snapshot
+        ):
+            model_settings_map[previous_model_id] = previous_model_snapshot
+        if isinstance(active_model_id, str) and active_model_id:
+            model_settings_map[active_model_id] = {
+                setting_key: copy.deepcopy(raw["llm"][setting_key])
+                for setting_key in PER_MODEL_LLM_KEYS
+                if setting_key in raw["llm"]
+            }
 
         # Save UI Config Settings (ui.theme is managed by /theme and raw YAML)
         set_nested(raw, ["ui", "mode"], self._get_val("ui_mode", "tui"))
@@ -886,9 +1021,23 @@ class SettingsScreen(Screen):
             elif val == "auto":
                 auto_cats.append(category.value)
 
-        if "permissions" not in raw:
+        if "permissions" not in raw or not isinstance(raw["permissions"], dict):
             raw["permissions"] = {}
         permissions_dict = raw["permissions"]
+        registered_tool_set = set(tool_names)
+        for list_key, updated_list in (
+            ("denied_tools", denied_tools),
+            ("require_confirmation", require_confirmation),
+            ("auto_approve_tools", auto_approve_tools),
+        ):
+            existing_entries = permissions_dict.get(list_key)
+            if isinstance(existing_entries, list):
+                preserved_offline = [
+                    str(entry_name)
+                    for entry_name in existing_entries
+                    if isinstance(entry_name, str) and entry_name not in registered_tool_set
+                ]
+                updated_list.extend(entry_name for entry_name in preserved_offline if entry_name not in updated_list)
         permissions_dict["denied_tools"] = denied_tools
         permissions_dict["require_confirmation"] = require_confirmation
         permissions_dict["auto_approve_tools"] = auto_approve_tools

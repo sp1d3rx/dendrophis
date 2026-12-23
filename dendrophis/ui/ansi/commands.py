@@ -168,14 +168,39 @@ class AnsiCommands:
         state_str = "enabled" if self._debug_enabled else "disabled"
         self._info(f"Debug output {state_str}.")
 
+    def _emit_reset_telemetry(self) -> None:
+        """Publish updated context and stats snapshots so observers (e.g. WebBridge) stay synced."""
+        from dendrophis.events import ContextUpdatedEvent, StatsUpdatedEvent
+
+        self._event_bus.publish(
+            ContextUpdatedEvent(
+                token_count=self._session.context.token_count,
+                token_pct=self._session.context.token_pct,
+                turn_count=self._session.context.get_turn_count(),
+                full_chat_restored=False,
+            )
+        )
+        self._event_bus.publish(
+            StatsUpdatedEvent(
+                prompt_tokens=self._session.stats.prompt_tokens,
+                completion_tokens=self._session.stats.completion_tokens,
+                total_cost_usd=self._session.stats.total_cost_usd,
+                tokens_per_sec=0.0,
+                time_to_first_token=0.0,
+                cached_tokens=self._session.stats.cached_tokens,
+            )
+        )
+
     def _cmd_clear(self, _argument_text: str) -> None:
         self._session.reset()
         injection_result = self._session.inject_primer_files()
+        self._emit_reset_telemetry()
         suffix = " (primer manifest re-injected)" if injection_result.get("injected") else ""
         self._info(f"Context cleared{suffix}.")
 
     def _cmd_fresh(self, _argument_text: str) -> None:
         self._session.reset()
+        self._emit_reset_telemetry()
         self._info("Context reset (fresh start without primer).")
 
     async def _cmd_compact(self, _argument_text: str) -> None:
@@ -201,6 +226,18 @@ class AnsiCommands:
         if not loaded_info:
             self._error(f"Origin session {origin_short_id} not found on disk (may have been pruned).")
             return
+        self._session.load_project_primer()
+        self._session.inject_primer_files()
+        from dendrophis.events import ContextUpdatedEvent
+
+        self._event_bus.publish(
+            ContextUpdatedEvent(
+                token_count=self._session.context.token_count,
+                token_pct=self._session.context.token_pct,
+                turn_count=self._session.context.get_turn_count(),
+                full_chat_restored=False,
+            )
+        )
         message_count = loaded_info.get("message_count", 0)
         self._info(f"Switched to origin session {self._session.session_id[:8]} ({message_count} messages).")
 

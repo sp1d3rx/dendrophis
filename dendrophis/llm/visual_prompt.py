@@ -59,6 +59,14 @@ def is_vlm_model(model_name: str) -> bool:
     if not model_name:
         return False
 
+    try:
+        store = ModelOverrideStore()
+        capabilities = store.get(model_name)
+        if capabilities is not None:
+            return bool(capabilities.supports_vlm)
+    except Exception as store_error:
+        logger.debug("VLM calibration lookup failed for %s: %s", model_name, store_error)
+
     model_lower = model_name.lower()
 
     vlm_keywords = (
@@ -75,18 +83,7 @@ def is_vlm_model(model_name: str) -> bool:
         "vlm",
         "pixtral",
     )
-    if any(keyword in model_lower for keyword in vlm_keywords):
-        return True
-
-    try:
-        store = ModelOverrideStore()
-        capabilities = store.get(model_name)
-        if capabilities and capabilities.supports_vlm:
-            return True
-    except Exception as store_error:
-        logger.debug("VLM calibration lookup failed for %s: %s", model_name, store_error)
-
-    return False
+    return any(keyword in model_lower for keyword in vlm_keywords)
 
 
 def format_tool_output_for_visual_rendering(text_content: str) -> str:

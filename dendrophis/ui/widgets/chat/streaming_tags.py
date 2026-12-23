@@ -5,8 +5,12 @@ from __future__ import annotations
 # Tag configuration — order matters: longer/more-specific first.
 # Each entry is (open_tag, close_tag, tag_type).
 _TAG_CONFIG: list[tuple[str, str, str]] = [
+    ("<|channel|>thought\n", "<|channel|>", "think"),  # Gemma 4 variant
+    ("<|channel|>thought", "<|channel|>", "think"),  # Gemma 4 variant
     ("<|channel>thought\n", "<channel|>", "think"),  # Gemma 4
+    ("<|channel>thought", "<channel|>", "think"),  # Gemma 4
     ("<think>", "</think>", "think"),  # DeepSeek / generic
+    ("<thought>", "</thought>", "think"),  # Generic thought tag
     ("<tool_call>", "</tool_call>", "tool"),
     ("<tool_call|>", "</tool_call|>", "tool"),
 ]

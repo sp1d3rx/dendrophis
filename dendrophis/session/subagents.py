@@ -106,6 +106,8 @@ class SubagentBootstrapper:
                 handler._llm_client = llm_client
             if hasattr(handler, "_config"):
                 handler._config = config
+            if hasattr(handler, "_dedicated_llm_client"):
+                handler._dedicated_llm_client = None
 
     async def aclose(self) -> None:
         """Release LLM clients owned by handlers created in initialize().

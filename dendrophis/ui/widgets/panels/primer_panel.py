@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from rich.markup import escape
 
 from dendrophis.events import (
+    ConfigReloadedEvent,
     ContextUpdatedEvent,
     EventBus,
     PrimerLoadedEvent,
@@ -72,6 +73,12 @@ class PrimerPanel(TextPanel):
     @listen
     def _on_context_updated(self, event: ContextUpdatedEvent) -> None:
         """Refresh staleness view on turn boundaries (hashes are re-verified on load)."""
+        self.update_value()
+
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Refresh primer state when caching.pr_enabled or config changes."""
+        self._update_from_session()
         self.update_value()
 
     @listen

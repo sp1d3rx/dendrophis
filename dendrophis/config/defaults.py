@@ -28,7 +28,7 @@ llm:
 
   # --- Generation & Sampling ---
   # Maximum tokens the model is allowed to generate per response
-  max_tokens: 4096
+  max_tokens: 65536
   # Sampling temperature (lower is more deterministic, higher is more creative)
   temperature: 0.2
   # Limit sampling to the top K most likely tokens (null = disabled)

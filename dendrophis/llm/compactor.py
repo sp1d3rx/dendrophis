@@ -97,7 +97,7 @@ def _pinned_start(messages: list[dict[str, Any]]) -> int:
     )
     if (
         first_user is not None
-        and first_user >= start
+        and first_user == start
         and count_messages_tokens([messages[first_user]]) <= PINNED_OBJECTIVE_MAX_TOKENS
     ):
         return max(start, first_user + 1)

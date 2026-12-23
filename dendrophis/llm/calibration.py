@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     import httpx
     from ruamel.yaml import YAML
 
+    from dendrophis.config.loader import ConfigLoader
+
 logger = logging.getLogger(__name__)
 
 OVERRIDE_FILE = Path.home() / ".config" / "dendrophis" / "model_overrides.yaml"
@@ -61,6 +63,13 @@ class ModelCapabilities:
     supports_prompt_cache: bool = False
     supports_prompt_cache_key: bool = False
     supports_vlm: bool = False
+    supports_stop: bool = True
+
+    thinking_start_mode: str | None = None
+    tool_mode: str | None = None
+    preserve_reasoning: str | None = None
+    use_responses_api: bool | None = None
+    recommended_stop: list[str] = field(default_factory=list)
 
     rejected_params: list[str] = field(default_factory=list)
     requires_params: list[str] = field(default_factory=list)
@@ -98,6 +107,12 @@ class ModelCapabilities:
             "supports_prompt_cache": self.supports_prompt_cache,
             "supports_prompt_cache_key": self.supports_prompt_cache_key,
             "supports_vlm": self.supports_vlm,
+            "supports_stop": self.supports_stop,
+            "thinking_start_mode": self.thinking_start_mode,
+            "tool_mode": self.tool_mode,
+            "preserve_reasoning": self.preserve_reasoning,
+            "use_responses_api": self.use_responses_api,
+            "recommended_stop": self.recommended_stop,
             "rejected_params": self.rejected_params,
             "requires_params": self.requires_params,
             "test_results": self.test_results,
@@ -110,6 +125,7 @@ class ModelCapabilities:
         """Create from dictionary."""
         rejected_params = data.get("rejected_params")
         requires_params = data.get("requires_params")
+        recommended_stop = data.get("recommended_stop")
         test_results = data.get("test_results")
         test_errors = data.get("test_errors")
         raw_metadata = data.get("raw_metadata")
@@ -125,6 +141,14 @@ class ModelCapabilities:
             supports_prompt_cache=data.get("supports_prompt_cache", False),
             supports_prompt_cache_key=data.get("supports_prompt_cache_key", False),
             supports_vlm=data.get("supports_vlm", False),
+            supports_stop=data.get("supports_stop", True),
+            thinking_start_mode=data.get("thinking_start_mode"),
+            tool_mode=data.get("tool_mode"),
+            preserve_reasoning=data.get("preserve_reasoning"),
+            use_responses_api=data.get("use_responses_api"),
+            recommended_stop=[str(token) for token in recommended_stop if isinstance(token, str) and token]
+            if isinstance(recommended_stop, list)
+            else [],
             rejected_params=list(rejected_params) if isinstance(rejected_params, list) else [],
             requires_params=list(requires_params) if isinstance(requires_params, list) else [],
             test_results=dict(test_results) if isinstance(test_results, dict) else {},
@@ -132,18 +156,41 @@ class ModelCapabilities:
             raw_metadata=dict(raw_metadata) if isinstance(raw_metadata, dict) else {},
         )
 
-    def get_recommended_config(self) -> dict[str, Any]:
-        """Generate recommended config based on capabilities."""
-        config: dict[str, Any] = {}
+    def get_applicable_llm_settings(self) -> dict[str, Any]:
+        """Return concrete ``llm.*`` settings safe to apply directly to an active YAML config."""
+        settings: dict[str, Any] = {}
 
         if self.context_window > 0:
-            config["context_limit"] = self.context_window
+            settings["context_limit"] = self.context_window
+
+        if self.max_tokens is not None:
+            settings["max_tokens"] = self.max_tokens
 
         if not self.supports_reasoning_effort:
-            config["reasoning_effort"] = None
+            settings["reasoning_effort"] = None
 
-        if not self.supports_tools:
-            config["enable_tools"] = False
+        if self.thinking_start_mode in ("text", "thinking"):
+            settings["thinking_start_mode"] = self.thinking_start_mode
+
+        if self.tool_mode in ("native", "xml"):
+            settings["tool_mode"] = self.tool_mode
+
+        if self.preserve_reasoning in ("always", "current", "never"):
+            settings["preserve_reasoning"] = self.preserve_reasoning
+
+        if self.provider == "openrouter" and self.use_responses_api is not None:
+            settings["use_responses_api"] = bool(self.use_responses_api)
+
+        if not self.supports_stop:
+            settings["stop"] = None
+        elif self.recommended_stop:
+            settings["stop"] = list(self.recommended_stop)
+
+        return settings
+
+    def get_recommended_config(self) -> dict[str, Any]:
+        """Generate recommended config based on capabilities."""
+        config: dict[str, Any] = self.get_applicable_llm_settings()
 
         if self.supports_prompt_cache_key:
             config["prompt_cache_key"] = "# Set to a session-scoped key like 'dendrophis-{session_id}'"
@@ -168,11 +215,23 @@ class ModelCapabilities:
             ("Prompt cache", self.supports_prompt_cache, "✅"),
             ("Prompt cache key", self.supports_prompt_cache_key, "✅"),
             ("VLM Vision", self.supports_vlm, "✅"),
+            ("Stop tokens", self.supports_stop, "✅"),
         ]
 
         for name, supported, icon in features:
             status = icon if supported else "❌"
             lines.append(f"  {status} {name}: {'supported' if supported else 'NOT supported'}")
+
+        if self.thinking_start_mode is not None:
+            lines.append(f"  Thinking start mode: {self.thinking_start_mode}")
+        if self.tool_mode is not None:
+            lines.append(f"  Tool format mode: {self.tool_mode}")
+        if self.preserve_reasoning is not None:
+            lines.append(f"  Preserve reasoning: {self.preserve_reasoning}")
+        if self.provider == "openrouter" and self.use_responses_api is not None:
+            lines.append(f"  Use Responses API: {self.use_responses_api}")
+        if self.recommended_stop:
+            lines.append(f"  Recommended stop tokens: {', '.join(self.recommended_stop)}")
 
         if self.rejected_params:
             lines.append(f"  ⚠  Rejected params: {', '.join(self.rejected_params)}")
@@ -420,8 +479,10 @@ def extract_capabilities_from_metadata(metadata: dict[str, Any]) -> ModelCapabil
     tags = metadata.get("tags")
     if not isinstance(tags, list):
         tags = nested_meta.get("tags") or []
-    tags_lower = [str(t).lower() for t in tags] if isinstance(tags, list) else []
+    tags_lower = [str(tag_item).lower() for tag_item in tags] if isinstance(tags, list) else []
     supports_prompt_cache = "prompt_cache" in tags_lower
+
+    recommended_stop = _extract_metadata_stop_tokens(metadata) or _extract_metadata_stop_tokens(nested_meta)
 
     return ModelCapabilities(
         model_id=model_id,
@@ -429,8 +490,74 @@ def extract_capabilities_from_metadata(metadata: dict[str, Any]) -> ModelCapabil
         max_tokens=max_tokens,
         supports_vlm=supports_vlm,
         supports_prompt_cache=supports_prompt_cache,
+        recommended_stop=recommended_stop,
         raw_metadata=metadata,
     )
+
+
+_KNOWN_LEAKED_STOP_TOKENS: tuple[str, ...] = (
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "<|end|>",
+    "<|return|>",
+    "</s>",
+)
+
+
+def _extract_metadata_stop_tokens(metadata: dict[str, Any]) -> list[str]:
+    """Extract explicit stop tokens from provider metadata if present."""
+    for stop_key in ("stop", "stop_tokens"):
+        raw_stops = metadata.get(stop_key)
+        if isinstance(raw_stops, list):
+            cleaned_stops = [
+                stop_token for stop_token in raw_stops if isinstance(stop_token, str) and len(stop_token.strip()) >= 2
+            ]
+            if cleaned_stops:
+                return list(dict.fromkeys(cleaned_stops))
+    return []
+
+
+def extract_leaked_stop_tokens(text: str) -> list[str]:
+    """Detect raw turn-end control tokens leaked into model completion text."""
+    if not text:
+        return []
+    return [token for token in _KNOWN_LEAKED_STOP_TOKENS if token in text]
+
+
+def detect_thinking_start_mode(content: str, reasoning_content: str = "") -> str | None:
+    """Infer streaming parser start mode ('text' vs 'thinking') from a completion response.
+
+    - Separate ``reasoning_content`` field -> server already splits reasoning -> ``"text"``.
+    - A closing thought tag appears in ``content`` before any opening thought tag ->
+      the server's chat template pre-opened thinking -> ``"thinking"``.
+    - Non-empty ``content`` with explicit open+close tags or plain text -> ``"text"``.
+    - Empty response -> ``None`` (inconclusive).
+    """
+    from dendrophis.llm.tag_parser import THINK_START_TAGS, THOUGHT_CLOSE_TAGS
+
+    if reasoning_content and reasoning_content.strip():
+        return "text"
+    if not content or not content.strip():
+        return None
+
+    earliest_close = -1
+    for close_tag in THOUGHT_CLOSE_TAGS:
+        close_pos = content.find(close_tag)
+        if close_pos != -1 and (earliest_close == -1 or close_pos < earliest_close):
+            earliest_close = close_pos
+
+    if earliest_close != -1:
+        earliest_open = -1
+        for open_tag in THINK_START_TAGS:
+            open_pos = content.find(open_tag)
+            if open_pos != -1 and (earliest_open == -1 or open_pos < earliest_open):
+                earliest_open = open_pos
+        if earliest_open == -1 or earliest_close < earliest_open:
+            return "thinking"
+
+    return "text"
 
 
 def _metadata_indicates_vlm(metadata: dict[str, Any]) -> bool:
@@ -551,6 +678,256 @@ async def _probe_param_status(
 # 1x1 transparent PNG, used to probe vision support.
 _TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
+_CALIBRATION_PING_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "ping",
+        "description": "Echo a short token back to verify tool calling.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "value": {"type": "string", "description": "Short token to echo."},
+            },
+            "required": ["value"],
+        },
+    },
+}
+
+_XML_TOOL_PROBE_SYSTEM = (
+    "# Tools\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n"
+    '{"type": "function", "function": {"name": "ping", "description": "Echo a short token.", '
+    '"parameters": {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}}\n'
+    "</tools>\n\n"
+    "To call a function, output ONLY a tool call in this exact format:\n"
+    "<tool_call>\n"
+    '{"name": "ping", "arguments": {"value": "ok"}}\n'
+    "</tool_call>"
+)
+
+
+def _extract_choice_message(response_data: Any) -> tuple[str, str, list[Any]]:
+    """Return ``(content, reasoning_content, tool_calls)`` from a chat completion JSON body."""
+    if not isinstance(response_data, dict):
+        return "", "", []
+    choices = response_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", "", []
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return "", "", []
+    message = first_choice.get("message")
+    if not isinstance(message, dict):
+        return "", "", []
+
+    raw_content = message.get("content")
+    content_text = raw_content if isinstance(raw_content, str) else ""
+    raw_reasoning = message.get("reasoning_content") or message.get("reasoning")
+    reasoning_text = raw_reasoning if isinstance(raw_reasoning, str) else ""
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls_list = raw_tool_calls if isinstance(raw_tool_calls, list) else []
+    return content_text, reasoning_text, tool_calls_list
+
+
+async def _probe_thinking_mode(
+    client: httpx.AsyncClient,
+    base_url: str,
+    model_id: str,
+    api_key: str,
+    provider: str,
+) -> tuple[str | None, list[str], int | None, str | None]:
+    """Probe whether the model/server starts output inside an unclosed thinking block."""
+    url = _get_chat_completions_endpoint(base_url, provider)
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Think briefly about 2+2 and reply with just the number 4.",
+            }
+        ],
+        "max_tokens": 96,
+        "temperature": 0.0,
+        "stream": False,
+    }
+    if provider == "local":
+        payload["chat_template_kwargs"] = {"enable_thinking": True}
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        response = await client.post(url, json=payload, headers=headers, timeout=30.0)
+        if response.status_code in (400, 422) and "chat_template_kwargs" in payload:
+            fallback_payload = {key: val for key, val in payload.items() if key != "chat_template_kwargs"}
+            response = await client.post(url, json=fallback_payload, headers=headers, timeout=30.0)
+        if response.status_code not in (200, 201):
+            return None, [], response.status_code, _extract_http_error_message(response)
+        response_data = response.json()
+        content_text, reasoning_text, _tool_calls = _extract_choice_message(response_data)
+        detected_mode = detect_thinking_start_mode(content_text, reasoning_text)
+        leaked_stops = extract_leaked_stop_tokens(content_text)
+        return detected_mode, leaked_stops, response.status_code, None
+    except Exception as probe_error:
+        return None, [], None, str(probe_error)
+
+
+async def _probe_xml_tool_fallback(
+    client: httpx.AsyncClient,
+    url: str,
+    model_id: str,
+    headers: dict[str, str],
+) -> tuple[bool, list[str]]:
+    """Test whether the model emits parseable XML/text tool calls when injected into the system prompt."""
+    from dendrophis.llm.tag_parser import parse_text_tool_calls
+
+    xml_payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": _XML_TOOL_PROBE_SYSTEM},
+            {"role": "user", "content": "Call the ping tool now with value 'ok'."},
+        ],
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "stream": False,
+    }
+    try:
+        response = await client.post(url, json=xml_payload, headers=headers, timeout=30.0)
+        if response.status_code not in (200, 201):
+            return False, []
+        content_text, _reasoning_text, _tool_calls = _extract_choice_message(response.json())
+        leaked_stops = extract_leaked_stop_tokens(content_text)
+        parsed_calls = parse_text_tool_calls(content_text)
+        return bool(parsed_calls), leaked_stops
+    except Exception:
+        return False, []
+
+
+async def _probe_tool_calling(
+    client: httpx.AsyncClient,
+    base_url: str,
+    model_id: str,
+    api_key: str,
+    provider: str,
+) -> tuple[bool | None, str | None, bool, list[str], int | None, str | None]:
+    """Probe native OpenAI tool calling vs XML tool fallback.
+
+    Returns ``(supports_tools, tool_mode, native_rejected, leaked_stops, status_code, detail)``.
+    """
+    from dendrophis.llm.tag_parser import parse_text_tool_calls
+
+    url = _get_chat_completions_endpoint(base_url, provider)
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Call the ping tool with value 'ok'."}],
+        "tools": [_CALIBRATION_PING_TOOL],
+        "tool_choice": "auto",
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        response = await client.post(url, json=payload, headers=headers, timeout=30.0)
+    except Exception as probe_error:
+        return None, None, False, [], None, str(probe_error)
+
+    if response.status_code in (400, 422):
+        error_text = _extract_http_error_message(response)
+        xml_ok, xml_stops = await _probe_xml_tool_fallback(client, url, model_id, headers)
+        if xml_ok:
+            return True, "xml", True, xml_stops, response.status_code, "xml (native tools rejected)"
+        return False, None, True, xml_stops, response.status_code, error_text or "tools parameter rejected"
+
+    if response.status_code not in (200, 201):
+        return None, None, False, [], response.status_code, _extract_http_error_message(response)
+
+    try:
+        response_data = response.json()
+    except ValueError:
+        return None, None, False, [], response.status_code, "non-JSON tool probe response"
+
+    content_text, _reasoning_text, tool_calls_list = _extract_choice_message(response_data)
+    leaked_stops = extract_leaked_stop_tokens(content_text)
+
+    if tool_calls_list:
+        return True, "native", False, leaked_stops, response.status_code, "native"
+
+    if content_text and parse_text_tool_calls(content_text):
+        return True, "xml", False, leaked_stops, response.status_code, "xml (embedded in content)"
+
+    choices = response_data.get("choices") if isinstance(response_data, dict) else None
+    if not choices:
+        return None, None, False, leaked_stops, response.status_code, "inconclusive (empty choices)"
+
+    xml_ok, xml_stops = await _probe_xml_tool_fallback(client, url, model_id, headers)
+    combined_stops = list(dict.fromkeys([*leaked_stops, *xml_stops]))
+    if xml_ok:
+        return True, "xml", False, combined_stops, response.status_code, "xml (fallback succeeded)"
+
+    return True, "native", False, combined_stops, response.status_code, "native (tools param accepted)"
+
+
+async def _probe_preserve_reasoning(
+    client: httpx.AsyncClient,
+    base_url: str,
+    model_id: str,
+    api_key: str,
+    provider: str,
+) -> tuple[str | None, bool, int | None, str | None]:
+    """Probe whether the provider accepts ``reasoning_content`` on historical assistant messages."""
+    url = _get_chat_completions_endpoint(base_url, provider)
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!", "reasoning_content": "Greeting the user."},
+            {"role": "user", "content": "Reply with ok."},
+        ],
+        "max_tokens": 8,
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        response = await client.post(url, json=payload, headers=headers, timeout=15.0)
+        if response.status_code in (200, 201):
+            return "always", False, response.status_code, None
+        if response.status_code in (400, 422):
+            return "never", True, response.status_code, _extract_http_error_message(response)
+        return None, False, response.status_code, _extract_http_error_message(response)
+    except Exception as probe_error:
+        return None, False, None, str(probe_error)
+
+
+async def _probe_responses_api(
+    client: httpx.AsyncClient,
+    base_url: str,
+    model_id: str,
+    api_key: str,
+) -> tuple[bool | None, int | None, str | None]:
+    """Probe whether OpenRouter's ``/responses`` endpoint works for this model."""
+    url = f"{base_url.rstrip('/')}/responses"
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "input": "Reply with ok.",
+        "max_output_tokens": 16,
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        response = await client.post(url, json=payload, headers=headers, timeout=20.0)
+        if response.status_code in (200, 201):
+            try:
+                body = response.json()
+            except ValueError:
+                return False, response.status_code, "non-JSON /responses body"
+            if isinstance(body, dict) and ("output" in body or "id" in body):
+                return True, response.status_code, None
+            return False, response.status_code, "unexpected /responses payload"
+        if response.status_code in (400, 404, 422):
+            return False, response.status_code, _extract_http_error_message(response)
+        return None, response.status_code, _extract_http_error_message(response)
+    except Exception as probe_error:
+        return None, None, str(probe_error)
+
 
 async def _probe_vlm_status(
     client: httpx.AsyncClient,
@@ -649,24 +1026,74 @@ async def calibrate_model(
             capabilities = extract_capabilities_from_metadata(metadata)
             capabilities.provider = provider
 
-        # Run independent parameter probes concurrently rather than sequentially.
-        probe_tasks: dict[str, asyncio.Task[tuple[bool, int | None, str | None]]] = {}
+        # Run independent probes concurrently rather than sequentially.
+        param_probe_tasks: dict[str, asyncio.Task[tuple[bool, int | None, str | None]]] = {}
         if capabilities.supports_reasoning_effort:
-            probe_tasks["reasoning_effort"] = asyncio.create_task(
+            param_probe_tasks["reasoning_effort"] = asyncio.create_task(
                 _probe_param_status(client, base_url, model_id, "reasoning_effort", "low", api_key, provider)
             )
-        probe_tasks["cache_control"] = asyncio.create_task(
+        if provider == "local":
+            param_probe_tasks["chat_template_kwargs"] = asyncio.create_task(
+                _probe_param_status(
+                    client,
+                    base_url,
+                    model_id,
+                    "chat_template_kwargs",
+                    {"enable_thinking": True},
+                    api_key,
+                    provider,
+                )
+            )
+        param_probe_tasks["cache_control"] = asyncio.create_task(
             _probe_param_status(client, base_url, model_id, "cache_control", {"type": "ephemeral"}, api_key, provider)
         )
-        probe_tasks["prompt_cache_key"] = asyncio.create_task(
+        param_probe_tasks["prompt_cache_key"] = asyncio.create_task(
             _probe_param_status(client, base_url, model_id, "prompt_cache_key", "test-cache-key", api_key, provider)
         )
+        param_probe_tasks["stop"] = asyncio.create_task(
+            _probe_param_status(
+                client,
+                base_url,
+                model_id,
+                "stop",
+                ["<|dendrophis_stop_probe|>"],
+                api_key,
+                provider,
+            )
+        )
         if not capabilities.supports_vlm:
-            probe_tasks["vlm"] = asyncio.create_task(_probe_vlm_status(client, base_url, model_id, api_key, provider))
+            param_probe_tasks["vlm"] = asyncio.create_task(
+                _probe_vlm_status(client, base_url, model_id, api_key, provider)
+            )
 
-        probe_keys = list(probe_tasks.keys())
-        probe_values = await asyncio.gather(*(probe_tasks[key] for key in probe_keys))
-        probe_results = dict(zip(probe_keys, probe_values, strict=True))
+        thinking_task = asyncio.create_task(_probe_thinking_mode(client, base_url, model_id, api_key, provider))
+        tool_task = asyncio.create_task(_probe_tool_calling(client, base_url, model_id, api_key, provider))
+        preserve_reasoning_task = asyncio.create_task(
+            _probe_preserve_reasoning(client, base_url, model_id, api_key, provider)
+        )
+        responses_api_task: asyncio.Task[tuple[bool | None, int | None, str | None]] | None = None
+        if provider == "openrouter":
+            responses_api_task = asyncio.create_task(_probe_responses_api(client, base_url, model_id, api_key))
+
+        probe_keys = list(param_probe_tasks.keys())
+        gathered_tasks: list[asyncio.Task[Any]] = [
+            *(param_probe_tasks[key] for key in probe_keys),
+            thinking_task,
+            tool_task,
+            preserve_reasoning_task,
+        ]
+        if responses_api_task is not None:
+            gathered_tasks.append(responses_api_task)
+
+        gathered_values = await asyncio.gather(*gathered_tasks)
+        param_count = len(probe_keys)
+        probe_results: dict[str, tuple[bool, int | None, str | None]] = dict(
+            zip(probe_keys, gathered_values[:param_count], strict=True)
+        )
+        thinking_result = gathered_values[param_count]
+        tool_result = gathered_values[param_count + 1]
+        preserve_result = gathered_values[param_count + 2]
+        responses_result = gathered_values[param_count + 3] if responses_api_task is not None else None
 
         if "reasoning_effort" in probe_results:
             supported, status_code, error = probe_results["reasoning_effort"]
@@ -679,6 +1106,16 @@ async def calibrate_model(
             else:
                 capabilities.test_errors["reasoning_effort"] = (
                     f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
+                )
+
+        if "chat_template_kwargs" in probe_results:
+            ctk_supported, ctk_status, ctk_error = probe_results["chat_template_kwargs"]
+            if not ctk_supported and ctk_status in (400, 422):
+                capabilities.rejected_params.append("chat_template_kwargs")
+                capabilities.test_errors["chat_template_kwargs"] = ctk_error or "Unknown error"
+            elif not ctk_supported:
+                capabilities.test_errors["chat_template_kwargs"] = (
+                    f"inconclusive (HTTP {ctk_status}): {ctk_error or 'Unknown error'}"
                 )
 
         supported, status_code, error = probe_results["cache_control"]
@@ -702,18 +1139,99 @@ async def calibrate_model(
                 f"inconclusive (HTTP {status_code}): {error or 'Unknown error'}"
             )
 
+        stop_supported, stop_status, stop_error = probe_results["stop"]
+        if stop_supported:
+            capabilities.supports_stop = True
+            capabilities.test_results["stop"] = True
+        elif stop_status in (400, 422):
+            capabilities.supports_stop = False
+            capabilities.recommended_stop = []
+            capabilities.rejected_params.append("stop")
+            capabilities.test_errors["stop"] = stop_error or "Unknown error"
+        else:
+            capabilities.test_errors["stop"] = f"inconclusive (HTTP {stop_status}): {stop_error or 'Unknown error'}"
+
+        vlm_explicitly_rejected = False
         if "vlm" in probe_results:
             vlm_ok, vlm_status, vlm_error = probe_results["vlm"]
             if vlm_ok:
                 capabilities.supports_vlm = True
             elif vlm_status in (400, 422):
+                vlm_explicitly_rejected = True
                 capabilities.test_errors["vlm"] = vlm_error or "Unknown error"
             else:
                 capabilities.test_errors["vlm"] = f"inconclusive (HTTP {vlm_status}): {vlm_error or 'Unknown error'}"
 
+        detected_thinking_mode, thinking_leaked_stops, thinking_status, thinking_error = thinking_result
+        if detected_thinking_mode is not None:
+            capabilities.thinking_start_mode = detected_thinking_mode
+            capabilities.test_results["thinking_start_mode"] = detected_thinking_mode
+        elif thinking_error:
+            capabilities.test_errors["thinking_start_mode"] = f"inconclusive (HTTP {thinking_status}): {thinking_error}"
+
+        (
+            detected_supports_tools,
+            detected_tool_mode,
+            native_tools_rejected,
+            tool_leaked_stops,
+            tool_status,
+            tool_detail,
+        ) = tool_result
+        if detected_supports_tools is not None:
+            capabilities.supports_tools = detected_supports_tools
+        if detected_tool_mode is not None:
+            capabilities.tool_mode = detected_tool_mode
+        if native_tools_rejected and "tools" not in capabilities.rejected_params:
+            capabilities.rejected_params.append("tools")
+        if tool_detail and tool_status in (200, 201):
+            capabilities.test_results["tool_mode"] = tool_detail
+        elif tool_detail and tool_status in (400, 422):
+            if detected_tool_mode is not None:
+                capabilities.test_results["tool_mode"] = tool_detail
+            else:
+                capabilities.test_errors["tools"] = tool_detail
+        elif tool_detail:
+            capabilities.test_errors["tools"] = f"inconclusive (HTTP {tool_status}): {tool_detail}"
+
+        detected_preserve, reasoning_content_rejected, preserve_status, preserve_error = preserve_result
+        if detected_preserve is not None:
+            # Gemma 4 model card: preserve thoughts within active tool-calling turns
+            # and strip them from older completed turns ("current").
+            if detected_preserve == "always" and "gemma-4" in model_id.lower():
+                detected_preserve = "current"
+            capabilities.preserve_reasoning = detected_preserve
+            capabilities.test_results["preserve_reasoning"] = detected_preserve
+        if reasoning_content_rejected:
+            capabilities.rejected_params.append("reasoning_content")
+            capabilities.test_errors["reasoning_content"] = preserve_error or "reasoning_content rejected"
+        elif preserve_error:
+            capabilities.test_errors["preserve_reasoning"] = f"inconclusive (HTTP {preserve_status}): {preserve_error}"
+
+        if responses_result is not None:
+            responses_supported, responses_status, responses_error = responses_result
+            if responses_supported is not None:
+                capabilities.use_responses_api = responses_supported
+                capabilities.test_results["use_responses_api"] = responses_supported
+            if responses_error and responses_supported is not True:
+                capabilities.test_errors["use_responses_api"] = (
+                    responses_error
+                    if responses_status in (400, 404, 422)
+                    else f"inconclusive (HTTP {responses_status}): {responses_error}"
+                )
+
+        if capabilities.supports_stop:
+            merged_stops = list(
+                dict.fromkeys([*capabilities.recommended_stop, *thinking_leaked_stops, *tool_leaked_stops])
+            )
+            capabilities.recommended_stop = merged_stops
+
     model_lower = model_id.lower()
 
-    if any(mistral_family in model_lower for mistral_family in ("mistral", "mixtral", "codestral")):
+    if (
+        any(mistral_family in model_lower for mistral_family in ("mistral", "mixtral", "codestral"))
+        and capabilities.tool_mode is None
+        and "tools" not in capabilities.rejected_params
+    ):
         capabilities.supports_tools = True
 
     vlm_keywords = (
@@ -732,7 +1250,7 @@ async def calibrate_model(
         "vlm",
         "pixtral",
     )
-    if any(keyword in model_lower for keyword in vlm_keywords):
+    if not vlm_explicitly_rejected and any(keyword in model_lower for keyword in vlm_keywords):
         capabilities.supports_vlm = True
 
     if provider == "local" and "mlc" in model_lower:
@@ -823,6 +1341,23 @@ def format_model_list(models: list[dict[str, Any]], store: ModelOverrideStore | 
     return "\n".join(lines)
 
 
+def format_yaml_scalar(value: Any) -> str:
+    """Format a Python value as valid YAML for recommended-config output."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        inline_items = ", ".join(format_yaml_scalar(item) for item in value)
+        return f"[{inline_items}]"
+    if isinstance(value, str):
+        if value.startswith("#"):
+            return value
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return str(value)
+
+
 def format_recommended_config(model_id: str, store: ModelOverrideStore | None = None) -> str:
     """Format recommended config for a model."""
     if store is None:
@@ -843,9 +1378,142 @@ def format_recommended_config(model_id: str, store: ModelOverrideStore | None = 
     for key, value in config.items():
         if key.startswith("_"):
             continue
-        lines.append(f"  {key}: {value}")
+        lines.append(f"  {key}: {format_yaml_scalar(value)}")
 
     return "\n".join(lines)
+
+
+def format_calibration_summary(capabilities: ModelCapabilities) -> str:
+    """Return a concise single-line summary of detected LLM settings."""
+    parts: list[str] = []
+    if capabilities.thinking_start_mode is not None:
+        parts.append(f"thinking={capabilities.thinking_start_mode}")
+    if capabilities.tool_mode is not None:
+        parts.append(f"tools={capabilities.tool_mode}")
+    elif not capabilities.supports_tools:
+        parts.append("tools=off")
+    if capabilities.preserve_reasoning is not None:
+        parts.append(f"preserve_reasoning={capabilities.preserve_reasoning}")
+    if capabilities.provider == "openrouter" and capabilities.use_responses_api is not None:
+        parts.append(f"responses_api={capabilities.use_responses_api}")
+    if not capabilities.supports_stop:
+        parts.append("stop=rejected")
+    elif capabilities.recommended_stop:
+        parts.append(f"stop={capabilities.recommended_stop}")
+    if capabilities.context_window > 0:
+        parts.append(f"ctx={capabilities.context_window:,}")
+    return ", ".join(parts) if parts else "defaults unchanged"
+
+
+def _normalize_calibration_value(setting_key: str, raw_value: Any) -> Any:
+    """Normalize a YAML or LLMConfig value so equivalent values compare equal."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if setting_key == "reasoning_effort":
+            if stripped == "None" or stripped.lower() in ("", "null", "~"):
+                return None
+            return stripped
+        if stripped.lower() in ("", "none", "null", "~"):
+            return None
+        return stripped
+    if setting_key == "stop" and isinstance(raw_value, list):
+        cleaned = [
+            item.strip()
+            for item in raw_value
+            if isinstance(item, str) and item.strip().lower() not in ("", "none", "null", "~")
+        ]
+        return cleaned or None
+    if setting_key == "context_limit":
+        try:
+            return int(raw_value)
+        except (TypeError, ValueError):
+            return raw_value
+    return raw_value
+
+
+def diff_calibration_changes(
+    capabilities: ModelCapabilities,
+    current_llm: dict[str, Any] | Any,
+) -> dict[str, tuple[Any, Any]]:
+    """Return ``{key: (old_value, new_value)}`` for calibrated settings that differ from current YAML."""
+    applicable = capabilities.get_applicable_llm_settings()
+    changes: dict[str, tuple[Any, Any]] = {}
+    is_mapping = isinstance(current_llm, dict)
+    for setting_key, new_value in applicable.items():
+        raw_old = current_llm.get(setting_key) if is_mapping else getattr(current_llm, setting_key, None)
+        old_normalized = _normalize_calibration_value(setting_key, raw_old)
+        new_normalized = _normalize_calibration_value(setting_key, new_value)
+        if old_normalized != new_normalized:
+            changes[setting_key] = (old_normalized, new_normalized)
+    return changes
+
+
+def _format_change_value(value: Any) -> str:
+    """Format a calibration setting value cleanly for toast diffs."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    return format_yaml_scalar(value)
+
+
+def format_calibration_changes(changes: dict[str, tuple[Any, Any]]) -> str:
+    """Format a calibration diff dict into a compact toast-friendly summary."""
+    formatted_items: list[str] = []
+    for setting_key, (old_value, new_value) in changes.items():
+        old_label = _format_change_value(old_value)
+        new_label = _format_change_value(new_value)
+        formatted_items.append(f"{setting_key}: {old_label} → {new_label}")
+    return ", ".join(formatted_items)
+
+
+def apply_recommended_config_to_loader(
+    capabilities: ModelCapabilities,
+    config_loader: ConfigLoader,
+) -> dict[str, Any]:
+    """Apply calibrated ``llm.*`` recommendations to the currently loaded YAML config file."""
+    import copy
+
+    from dendrophis.config.schema import PER_MODEL_LLM_KEYS
+
+    applicable = capabilities.get_applicable_llm_settings()
+    if not applicable:
+        return {}
+
+    previous_raw = copy.deepcopy(config_loader._raw)
+    llm_section = config_loader._raw.get("llm")
+    if not isinstance(llm_section, dict):
+        llm_section = {}
+        config_loader._raw["llm"] = llm_section
+
+    for setting_key, setting_value in applicable.items():
+        llm_section[setting_key] = setting_value
+
+    profiles_map = llm_section.get("model_settings")
+    if not isinstance(profiles_map, dict):
+        profiles_map = {}
+        llm_section["model_settings"] = profiles_map
+    existing_profile = profiles_map.get(capabilities.model_id)
+    if not isinstance(existing_profile, dict):
+        existing_profile = config_loader.config.llm.snapshot_model_settings()
+    else:
+        existing_profile = copy.deepcopy(existing_profile)
+    for setting_key, setting_value in applicable.items():
+        if setting_key in PER_MODEL_LLM_KEYS:
+            existing_profile[setting_key] = list(setting_value) if isinstance(setting_value, list) else setting_value
+    profiles_map[capabilities.model_id] = existing_profile
+
+    try:
+        config_loader.save()
+    except Exception:
+        config_loader._raw = previous_raw
+        raise
+
+    return dict(applicable)
 
 
 # ---------------------------------------------------------------------------

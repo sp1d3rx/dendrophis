@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 from ruamel.yaml import YAML
 
 from dendrophis.config.defaults import DEFAULT_CONFIG_YAML
-from dendrophis.config.schema import DendrophisConfig
+from dendrophis.config.schema import PER_MODEL_LLM_KEYS, DendrophisConfig
 from dendrophis.utils import ensure_secure_dir, ensure_secure_file
 
 
@@ -116,6 +116,7 @@ class ConfigLoader:
         self._raw = raw
         self.config = config
         self.system_prompt_source = system_prompt_source
+        self.last_saved_mtime_ns: int | None = None
 
     @classmethod
     def load(cls, config_path: str | None = None) -> ConfigLoadResult:
@@ -170,6 +171,10 @@ class ConfigLoader:
         yaml_parser.dump(candidate_raw, buffer)
         self._path.write_text(buffer.getvalue(), encoding="utf-8")
         ensure_secure_file(self._path)
+        try:
+            self.last_saved_mtime_ns = self._path.stat().st_mtime_ns
+        except OSError:
+            self.last_saved_mtime_ns = None
 
         self._raw = candidate_raw
         self.system_prompt_source = system_prompt_source
@@ -188,8 +193,139 @@ class ConfigLoader:
         self.config = validated_config
 
     def set_llm_value(self, key: str, value: Any) -> None:
-        """Update a single key under ``llm`` in the on-disk YAML config and save."""
-        self.set_config_value(["llm", key], value)
+        """Update a single key under ``llm`` in the on-disk YAML config and save.
+
+        When ``key`` is a per-model setting, also keeps ``llm.model_settings[active_model]``
+        synchronized so the change survives future model switches.
+        """
+        previous_raw = copy.deepcopy(self._raw)
+        llm_section = self._raw.get("llm")
+        if not isinstance(llm_section, dict):
+            llm_section = {}
+            self._raw["llm"] = llm_section
+        llm_section[key] = value
+        active_model = llm_section.get("model") or self.config.llm.model
+        if key in PER_MODEL_LLM_KEYS and isinstance(active_model, str) and active_model:
+            profiles_map = llm_section.get("model_settings")
+            if not isinstance(profiles_map, dict):
+                profiles_map = {}
+                llm_section["model_settings"] = profiles_map
+            active_profile = profiles_map.get(active_model)
+            if not isinstance(active_profile, dict):
+                active_profile = self.config.llm.snapshot_model_settings()
+                profiles_map[active_model] = active_profile
+            active_profile[key] = list(value) if isinstance(value, list) else value
+        try:
+            self.save()
+        except Exception:
+            self._raw = previous_raw
+            raise
+
+    def save_model_settings(
+        self,
+        model_id: str,
+        settings: dict[str, Any] | None = None,
+        *,
+        persist: bool = True,
+    ) -> None:
+        """Record per-model LLM settings under ``llm.model_settings[model_id]``."""
+        if not model_id:
+            return
+        snapshot = settings if settings is not None else self.config.llm.snapshot_model_settings()
+        filtered = {
+            setting_key: (list(setting_val) if isinstance(setting_val, list) else setting_val)
+            for setting_key, setting_val in snapshot.items()
+            if setting_key in PER_MODEL_LLM_KEYS
+        }
+        if not filtered:
+            return
+        previous_raw = copy.deepcopy(self._raw)
+        llm_section = self._raw.get("llm")
+        if not isinstance(llm_section, dict):
+            llm_section = {}
+            self._raw["llm"] = llm_section
+        profiles_map = llm_section.get("model_settings")
+        if not isinstance(profiles_map, dict):
+            profiles_map = {}
+            llm_section["model_settings"] = profiles_map
+        profiles_map[model_id] = filtered
+        self.config.llm.model_settings[model_id] = copy.deepcopy(filtered)
+        if persist:
+            try:
+                self.save()
+            except Exception:
+                self._raw = previous_raw
+                raise
+
+    def switch_model_profile(
+        self,
+        new_model_id: str,
+        *,
+        previous_model_id: str | None = None,
+        current_settings: dict[str, Any] | None = None,
+        fallback_profile: dict[str, Any] | None = None,
+        persist: bool = True,
+    ) -> bool:
+        """Snapshot the outgoing model's settings and restore ``new_model_id``'s saved profile.
+
+        Returns True if a saved per-model profile (or ``fallback_profile``) was applied.
+        """
+        previous_raw = copy.deepcopy(self._raw)
+        llm_section = self._raw.get("llm")
+        if not isinstance(llm_section, dict):
+            llm_section = {}
+            self._raw["llm"] = llm_section
+
+        profiles_map = llm_section.get("model_settings")
+        if not isinstance(profiles_map, dict):
+            profiles_map = {}
+            llm_section["model_settings"] = profiles_map
+
+        outgoing_model = previous_model_id if previous_model_id is not None else self.config.llm.model
+        if outgoing_model and outgoing_model != new_model_id:
+            outgoing_snapshot = (
+                current_settings if current_settings is not None else self.config.llm.snapshot_model_settings()
+            )
+            filtered_outgoing = {
+                setting_key: (list(setting_val) if isinstance(setting_val, list) else setting_val)
+                for setting_key, setting_val in outgoing_snapshot.items()
+                if setting_key in PER_MODEL_LLM_KEYS
+            }
+            if filtered_outgoing:
+                profiles_map[outgoing_model] = filtered_outgoing
+                self.config.llm.model_settings[outgoing_model] = copy.deepcopy(filtered_outgoing)
+
+        llm_section["model"] = new_model_id
+        self.config.llm.model = new_model_id
+
+        saved_profile = profiles_map.get(new_model_id)
+        if not isinstance(saved_profile, dict):
+            saved_profile = self.config.llm.model_settings.get(new_model_id)
+
+        restored_profile = False
+        profile_to_apply: dict[str, Any] | None = None
+        if isinstance(saved_profile, dict) and saved_profile:
+            profile_to_apply = saved_profile
+            restored_profile = True
+        elif isinstance(fallback_profile, dict) and fallback_profile:
+            profile_to_apply = fallback_profile
+            restored_profile = True
+
+        if profile_to_apply:
+            self.config.llm.apply_model_settings(profile_to_apply)
+            for setting_key in profile_to_apply:
+                if setting_key in PER_MODEL_LLM_KEYS:
+                    applied_val = getattr(self.config.llm, setting_key)
+                    llm_section[setting_key] = list(applied_val) if isinstance(applied_val, list) else applied_val
+
+        if persist:
+            try:
+                self.save()
+            except Exception:
+                self._raw = previous_raw
+                raise
+
+        return restored_profile
 
     def set_config_value(self, keys: list[str], value: Any) -> None:
         """Update a nested key (e.g. ``["caching", "primer_exclude_patterns"]``)

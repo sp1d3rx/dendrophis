@@ -142,6 +142,7 @@ class TodoPanel(EventPanel):
         self._events = self._event_bus.bind(self)
         super().on_mount()
         self.refresh_ui()
+        self._event_bus.publish(TodoRequestEvent(action="list"))
 
     def update_value(self, *args, **kwargs) -> None:
         """Force a refresh of the panel's display."""

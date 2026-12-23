@@ -77,7 +77,7 @@ class CodeReviewerHandler:
         config: DendrophisConfig | None = None,
     ) -> None:
         self._llm_client = llm_client
-        self._cached_llm: LLMClient | None = llm_client
+        self._cached_llm: LLMClient | None = None
         self._dedicated_llm_client: LLMClient | None = None
         self._owned_llm_clients: set[LLMClient] = set()
         self._config = config
@@ -94,6 +94,9 @@ class CodeReviewerHandler:
                 self._dedicated_llm_client = LLMClient(self._get_llm_config())
                 self._owned_llm_clients.add(self._dedicated_llm_client)
             return self._dedicated_llm_client
+
+        if self._llm_client is not None:
+            return self._llm_client
 
         if self._cached_llm is not None:
             return self._cached_llm

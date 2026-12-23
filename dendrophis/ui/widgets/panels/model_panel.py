@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from rich.markup import escape
 from textual.message import Message
 
-from dendrophis.events import EventBus, ModelSwitchedEvent, listen
+from dendrophis.events import ConfigReloadedEvent, EventBus, ModelSwitchedEvent, listen
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 if TYPE_CHECKING:
@@ -38,6 +38,12 @@ class ModelPanel(TextPanel):
     def _on_model_switched(self, event: ModelSwitchedEvent) -> None:
         """Update local model cache when model switches."""
         self._model = event.model_id
+        self.update_value()
+
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Refresh model display after config reload or switch."""
+        self._model = self._session.config.llm.model
         self.update_value()
 
     def render_value(self) -> str:

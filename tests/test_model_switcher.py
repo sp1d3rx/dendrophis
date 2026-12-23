@@ -60,6 +60,11 @@ def _make_screen(session: SimpleNamespace, checkbox_value: bool = False) -> Mode
     checkbox.value = checkbox_value
     search_input = MagicMock()
     search_input.value = ""
+    favorite_button = MagicMock()
+    favorite_button.label = "Favorite"
+    favorite_button.disabled = False
+    switch_button = MagicMock()
+    switch_button.disabled = False
 
     def _query_one(selector, expect_type=None):
         if selector == "#model-list":
@@ -70,11 +75,17 @@ def _make_screen(session: SimpleNamespace, checkbox_value: bool = False) -> Mode
             return checkbox
         if selector == "#model-search":
             return search_input
+        if selector == "#favorite-model-btn":
+            return favorite_button
+        if selector == "#switch-model-btn":
+            return switch_button
         raise AssertionError(f"unexpected selector {selector}")
 
     screen.query_one = _query_one  # type: ignore[method-assign]
     screen._stub_option_list = option_list  # type: ignore[attr-defined]
     screen._stub_status = status_label  # type: ignore[attr-defined]
+    screen._stub_favorite_btn = favorite_button  # type: ignore[attr-defined]
+    screen._stub_switch_btn = switch_button  # type: ignore[attr-defined]
     return screen
 
 
@@ -124,28 +135,36 @@ async def test_switcher_empty_state_on_no_match() -> None:
 
 
 @pytest.mark.asyncio
-async def test_switcher_selection_resolves_by_index_and_skips_active() -> None:
-    """Selection resolves via the index-mapped visible list; selecting the active
-    model dismisses without a switch event."""
+async def test_switcher_clicking_option_only_highlights_and_switch_button_commits() -> None:
+    """Clicking a model only highlights it; Switch commits the selection (skipping active)."""
     models = [_make_model("alpha-model"), _make_model("beta-model")]
-    session = _make_session(active_model_id="alpha-model", models=models)
+    session = _make_session(active_model_id="alpha-model", models=models, favorite_models=["beta-model"])
     screen = _make_screen(session)
     screen._update_list("")  # type: ignore[attr-defined]
 
     dismissed: list = []
     screen.dismiss = lambda result=None: dismissed.append(result)  # type: ignore[method-assign]
 
-    # Index 1 -> beta-model (not active) -> dismiss with (model_id, clear).
+    # Clicking index 1 (beta-model) highlights it and updates Favorite -> Unfavorite without switching.
     screen.on_option_list_option_selected(
         OptionList.OptionSelected(screen, Option(""), 1)  # type: ignore[arg-type]
     )
+    assert dismissed == []
+    assert screen._stub_option_list.highlighted == 1  # type: ignore[attr-defined]
+    assert screen._stub_favorite_btn.label == "Unfavorite"  # type: ignore[attr-defined]
+
+    # Clicking Switch commits the highlighted model.
+    screen.action_switch_model()
     assert dismissed == [("beta-model", False)]
 
-    # Index 0 -> already-active model -> no switch event, dismiss with None.
+    # Highlighting index 0 (already-active model) updates button to Favorite and Switch dismisses None.
     dismissed.clear()
     screen.on_option_list_option_selected(
         OptionList.OptionSelected(screen, Option(""), 0)  # type: ignore[arg-type]
     )
+    assert dismissed == []
+    assert screen._stub_favorite_btn.label == "Favorite"  # type: ignore[attr-defined]
+    screen.action_switch_model()
     assert dismissed == [None]
 
 
@@ -190,6 +209,7 @@ async def test_switcher_toggle_favorite_keeps_highlight_on_model() -> None:
     # Rebuilt order: alpha (current), beta (favorite), zeta — beta keeps highlight.
     assert [model.id for model in screen._visible_models] == ["alpha-model", "beta-model", "zeta-model"]  # type: ignore[attr-defined]
     assert screen._stub_option_list.highlighted == 1  # type: ignore[attr-defined]
+    assert screen._stub_favorite_btn.label == "Unfavorite"  # type: ignore[attr-defined]
     status_message = screen._stub_status.update.call_args.args[0]  # type: ignore[attr-defined]
     assert "Added beta-model to favorites" in status_message
 
@@ -197,6 +217,7 @@ async def test_switcher_toggle_favorite_keeps_highlight_on_model() -> None:
     # beta at index 1, but the star badge is gone.
     screen.action_toggle_favorite()  # type: ignore[attr-defined]
     assert session.config.llm.favorite_models == []
+    assert screen._stub_favorite_btn.label == "Favorite"  # type: ignore[attr-defined]
     status_message = screen._stub_status.update.call_args.args[0]  # type: ignore[attr-defined]
     assert "Removed beta-model from favorites" in status_message
 

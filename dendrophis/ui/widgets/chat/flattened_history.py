@@ -24,7 +24,7 @@ from textual.widgets import Static
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
-from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble, UserMessage
+from dendrophis.ui.widgets.chat.message_widgets import InlineToolStatus, ThoughtBubble, UserMessage
 from dendrophis.ui.widgets.chat.system_widgets import ErrorMessage, SystemMessage
 from dendrophis.ui.widgets.chat.tool_result_widgets import (
     ProcessedToolResult,
@@ -122,9 +122,12 @@ def _assistant_group_from_widget(widget: AssistantMessage) -> Group:
     if body.strip():
         renderables.append(RichMarkdown(body))
 
-    for index in sorted(widget._tool_status_by_index):
-        status = widget._tool_status_by_index[index]
-        renderables.append(Text(str(status.render()), style="dim italic"))
+    status_widgets = [
+        child
+        for child in widget.children
+        if isinstance(child, InlineToolStatus) and child is not widget._generating_status
+    ]
+    renderables.extend(Text(str(status.render()), style="dim italic") for status in status_widgets)
 
     tool_results = [child for child in widget.children if isinstance(child, ToolResultMessage)]
     tool_results.sort(key=lambda child: child.virtual_region.y)

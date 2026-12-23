@@ -104,6 +104,37 @@ class ConfigModel:
         return from_dict(cls, mapping)
 
 
+# Fields on LLMConfig that belong to an individual model rather than the
+# provider connection (base_url / api_key / favorites / subagent overrides).
+# Preserved per model ID under llm.model_settings so switching models restores
+# each model's working sampling, context, reasoning, and tool parameters.
+PER_MODEL_LLM_KEYS: tuple[str, ...] = (
+    "max_tokens",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "context_limit",
+    "compaction_threshold",
+    "timeout",
+    "stop",
+    "reasoning_effort",
+    "thinking_start_mode",
+    "preserve_reasoning",
+    "tool_mode",
+    "use_responses_api",
+    "continuation_nudge",
+    "visual_system_prompt",
+    "visual_compaction",
+    "visual_tool_results",
+    "visual_user_prompts",
+    "visual_threshold_chars",
+)
+
+
 @dataclass
 class LLMConfig(ConfigModel):
     """LLM provider connection and generation settings."""
@@ -178,6 +209,9 @@ class LLMConfig(ConfigModel):
     # ("let me read...", "I'll check..."), append a short nudge and continue the turn instead of
     # silently ending. Recovers from models that narrate intent but forget to call a tool.
     continuation_nudge: bool = True
+    # Per-model saved LLM parameter profiles keyed by model ID (e.g. top_k, temperature,
+    # thinking_start_mode, tool_mode). Automatically snapshotted and restored on model switches.
+    model_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Legacy configs may carry a boolean here; normalise to the string form.
@@ -186,11 +220,67 @@ class LLMConfig(ConfigModel):
         elif self.preserve_reasoning is False:
             self.preserve_reasoning = "never"
         # YAML "None"/"null" written by hand parses as a string, not null;
-        # a truthy "None" would be sent as a model name and 404. Normalise.
-        for field_name in ("code_writer_model", "code_reviewer_model"):
+        # a truthy "None" would be sent as a model name or param value. Normalise.
+        for field_name in ("code_writer_model", "code_reviewer_model", "thinking_start_mode"):
             value = getattr(self, field_name)
             if isinstance(value, str) and value.strip().lower() in ("none", "null", "~", ""):
                 setattr(self, field_name, None)
+        # Preserve lowercase "none" on reasoning_effort (explicitly disables reasoning),
+        # while still normalizing YAML null sentinels and Python's "None" string.
+        if isinstance(self.reasoning_effort, str):
+            stripped_effort = self.reasoning_effort.strip()
+            if stripped_effort == "None" or stripped_effort.lower() in ("null", "~", ""):
+                self.reasoning_effort = None
+        if isinstance(self.stop, list):
+            cleaned_stops = [
+                stop_token
+                for stop_token in self.stop
+                if isinstance(stop_token, str) and stop_token.strip().lower() not in ("none", "null", "~", "")
+            ]
+            self.stop = cleaned_stops or None
+        # Keep only valid dict entries with known per-model keys.
+        if isinstance(self.model_settings, dict):
+            normalized_profiles: dict[str, dict[str, Any]] = {}
+            for profile_model_id, raw_profile in self.model_settings.items():
+                if not isinstance(profile_model_id, str) or not profile_model_id or not isinstance(raw_profile, dict):
+                    continue
+                filtered_profile = {
+                    setting_key: (list(setting_val) if isinstance(setting_val, list) else setting_val)
+                    for setting_key, setting_val in raw_profile.items()
+                    if setting_key in PER_MODEL_LLM_KEYS
+                }
+                if filtered_profile:
+                    normalized_profiles[profile_model_id] = filtered_profile
+            self.model_settings = normalized_profiles
+        else:
+            self.model_settings = {}
+
+    def snapshot_model_settings(self) -> dict[str, Any]:
+        """Return a copy of all per-model parameters from this LLMConfig."""
+        snapshot: dict[str, Any] = {}
+        for setting_key in PER_MODEL_LLM_KEYS:
+            setting_value = getattr(self, setting_key)
+            snapshot[setting_key] = list(setting_value) if isinstance(setting_value, list) else setting_value
+        return snapshot
+
+    def apply_model_settings(self, profile: dict[str, Any]) -> list[str]:
+        """Apply a per-model settings mapping onto this LLMConfig with schema validation."""
+        filtered_updates = {
+            setting_key: setting_value
+            for setting_key, setting_value in profile.items()
+            if setting_key in PER_MODEL_LLM_KEYS
+        }
+        if not filtered_updates:
+            return []
+        merged_mapping = self.snapshot_model_settings()
+        merged_mapping.update(filtered_updates)
+        validated_config = LLMConfig.from_dict(merged_mapping)
+        applied_keys: list[str] = []
+        for setting_key in filtered_updates:
+            new_value = getattr(validated_config, setting_key)
+            setattr(self, setting_key, list(new_value) if isinstance(new_value, list) else new_value)
+            applied_keys.append(setting_key)
+        return applied_keys
 
 
 @dataclass

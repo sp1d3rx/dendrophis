@@ -252,8 +252,12 @@ class Slider(Widget, can_focus=True):
         super().__init__(*args, **kwargs)
         self.min_value = min_value
         self.max_value = max_value
+        self.detents: list[int] = []
+        self._rebuild_detents()
+        self.value = self._snap_to_detent(value)
 
-        # Generate detents every 32k (32768) starting from min_value
+    def _rebuild_detents(self, extra_value: int | None = None) -> None:
+        """Build 32k-spaced detents between min_value and max_value, optionally including an exact value."""
         detents_list = [self.min_value]
         step_size = 32768
         current_step = step_size
@@ -261,19 +265,35 @@ class Slider(Widget, can_focus=True):
             if current_step > self.min_value:
                 detents_list.append(current_step)
             current_step += step_size
-
         if self.max_value not in detents_list:
             detents_list.append(self.max_value)
-
+        if extra_value is not None and extra_value >= self.min_value:
+            detents_list.append(extra_value)
         self.detents = sorted(set(detents_list))
 
-        # Ensure starting value is snapped to the nearest detent
-        self.value = min(self.detents, key=lambda detent: abs(detent - value))
+    def _snap_to_detent(self, target_value: int) -> int:
+        return min(self.detents, key=lambda detent: abs(detent - target_value))
+
+    def _current_detent_index(self) -> int:
+        if self.value in self.detents:
+            return self.detents.index(self.value)
+        nearest = self._snap_to_detent(self.value)
+        return self.detents.index(nearest)
+
+    def set_bounds_and_value(self, target_value: int, max_value: int | None = None) -> None:
+        """Update max_value/detents safely and select target_value without crashing render()."""
+        clamped_target = max(self.min_value, int(target_value))
+        if max_value is not None:
+            self.max_value = max(self.min_value, int(max_value))
+        if clamped_target > self.max_value:
+            self.max_value = clamped_target
+        self._rebuild_detents(extra_value=clamped_target)
+        self.value = clamped_target
 
     def render(self) -> str:
         # Calculate visual progress based on detent index
         total_detents = len(self.detents)
-        current_index = self.detents.index(self.value)
+        current_index = self._current_detent_index()
 
         track_width = self.size.width - 20  # Reserve space for the value label
         if track_width <= 0:
@@ -294,12 +314,12 @@ class Slider(Widget, can_focus=True):
         return f"[{completed_track}{slider_pointer}{remaining_track}] {display_label}"
 
     def key_left(self) -> None:
-        current_index = self.detents.index(self.value)
+        current_index = self._current_detent_index()
         self.value = self.detents[max(0, current_index - 1)]
         self.post_message(self.Changed(self.value))
 
     def key_right(self) -> None:
-        current_index = self.detents.index(self.value)
+        current_index = self._current_detent_index()
         self.value = self.detents[min(len(self.detents) - 1, current_index + 1)]
         self.post_message(self.Changed(self.value))
 

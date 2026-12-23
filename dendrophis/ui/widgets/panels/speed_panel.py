@@ -8,6 +8,7 @@ from textual.app import ComposeResult
 from textual.widgets import Sparkline, Static
 
 from dendrophis.events import (
+    ContextUpdatedEvent,
     EventBus,
     SessionResetEvent,
     SessionResetRequest,
@@ -96,15 +97,29 @@ class SpeedPanel(EventPanel):
         self._finalize_turn_average()
         self.update_display()
 
-    @listen(SessionResetEvent)
-    @listen(SessionResetRequest)
-    def _on_session_reset(self, event: SessionResetEvent | SessionResetRequest) -> None:
-        """Reset the session-average TPS on a fresh session."""
+    def _reset_speed_state(self) -> None:
+        """Clear session TPS history, sparkline, and turn averages."""
+        self._tokens_per_sec = 0.0
+        self._time_to_first_token = 0.0
         self._avg_tokens_per_sec = 0.0
         self._session_turn_count = 0
         self._turn_tps_sum = 0.0
         self._turn_tps_samples = 0
+        self._tps_history = []
+        self._sparkline.data = [0.0]
         self.update_display()
+
+    @listen(SessionResetEvent)
+    @listen(SessionResetRequest)
+    def _on_session_reset(self, event: SessionResetEvent | SessionResetRequest) -> None:
+        """Reset the session-average TPS and sparkline on a fresh session."""
+        self._reset_speed_state()
+
+    @listen
+    def _on_context_updated(self, event: ContextUpdatedEvent) -> None:
+        """Clear prior session speed metrics when a different session is loaded."""
+        if getattr(event, "full_chat_restored", False):
+            self._reset_speed_state()
 
     def _finalize_turn_average(self) -> None:
         """Fold the current turn's mean TPS into the session average."""

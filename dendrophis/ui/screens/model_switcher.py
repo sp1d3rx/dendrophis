@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, ClassVar
 from rich.markup import escape
 from rich.table import Table
 from textual.app import ComposeResult
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Checkbox, Footer, Input, Label, OptionList, Static
+from textual.widgets import Button, Checkbox, Footer, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 if TYPE_CHECKING:
@@ -79,6 +79,15 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         height: 1;
         margin: 0 1;
     }
+    #switcher-actions {
+        height: auto;
+        width: 100%;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+    #switcher-actions Button {
+        margin-left: 1;
+    }
     """
 
     def __init__(self, session: Session) -> None:
@@ -95,9 +104,14 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
             yield Label("", id="switcher-status")
             yield OptionList(id="model-list")
             yield Static(
-                "enter: switch \u2022 ctrl+f: \u2605 favorite only (no switch) \u2022 esc: cancel", id="switcher-hints"
+                "click / \u2191\u2193: select model \u2022 ctrl+f: \u2605 favorite \u2022 esc: cancel",
+                id="switcher-hints",
             )
             yield Checkbox("Clear conversation on switch", id="clear-context")
+            with Horizontal(id="switcher-actions"):
+                yield Button("Favorite", id="favorite-model-btn", variant="default")
+                yield Button("Switch", id="switch-model-btn", variant="primary")
+                yield Button("Cancel", id="cancel-model-btn", variant="default")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -201,17 +215,68 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
         else:
             status = self.query_one("#switcher-status", Label)
             status.update(f"No text models match {filter_text!r}." if filter_text else "No text models available.")
+        self._sync_action_buttons()
+
+    def _highlighted_model(self) -> object | None:
+        """Return the currently highlighted ModelInfo, or None if no valid selection."""
+        option_list = self.query_one("#model-list", OptionList)
+        highlighted = option_list.highlighted
+        if highlighted is None or highlighted < 0 or highlighted >= len(self._visible_models):
+            return None
+        return self._visible_models[highlighted]
+
+    def _sync_action_buttons(self) -> None:
+        """Keep the Favorite/Unfavorite and Switch buttons synced with the highlighted model."""
+        selected_model = self._highlighted_model()
+        try:
+            favorite_button = self.query_one("#favorite-model-btn", Button)
+            switch_button = self.query_one("#switch-model-btn", Button)
+        except Exception:
+            return
+
+        if selected_model is None:
+            favorite_button.label = "Favorite"
+            favorite_button.disabled = True
+            switch_button.disabled = True
+            return
+
+        favorite_ids = set(self._session.config.llm.favorite_models)
+        is_favorite = selected_model.id in favorite_ids
+        favorite_button.label = "Unfavorite" if is_favorite else "Favorite"
+        favorite_button.disabled = False
+        switch_button.disabled = False
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter the model list as the user types."""
         if event.input.id == "model-search":
             self._update_list(event.value)
 
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        """Update Favorite/Unfavorite button label as the highlighted model changes."""
+        self._sync_action_buttons()
+
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Dismiss with (model_id, clear_context) tuple."""
+        """Clicking a model only highlights it so the user can favorite or click Switch."""
         if event.option_index is None or event.option_index >= len(self._visible_models):
             return
-        model = self._visible_models[event.option_index]
+        option_list = self.query_one("#model-list", OptionList)
+        option_list.highlighted = event.option_index
+        self._sync_action_buttons()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle Switch, Favorite/Unfavorite, and Cancel button clicks."""
+        if event.button.id == "switch-model-btn":
+            self.action_switch_model()
+        elif event.button.id == "favorite-model-btn":
+            self.action_toggle_favorite()
+        elif event.button.id == "cancel-model-btn":
+            self.action_dismiss_modal()
+
+    def action_switch_model(self) -> None:
+        """Dismiss with (model_id, clear_context) for the currently highlighted model."""
+        model = self._highlighted_model()
+        if model is None:
+            return
         clear = self.query_one("#clear-context", Checkbox).value
         if model.id == self._session.config.llm.model and not clear:
             # Already active; nothing to switch (don't emit a switch event).
@@ -221,11 +286,9 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
 
     def action_toggle_favorite(self) -> None:
         """Toggle the highlighted model as a favorite and rebuild the list."""
-        option_list = self.query_one("#model-list", OptionList)
-        highlighted = option_list.highlighted
-        if highlighted is None or highlighted >= len(self._visible_models):
+        model = self._highlighted_model()
+        if model is None:
             return
-        model = self._visible_models[highlighted]
         is_favorite = self._session.toggle_favorite_model(model.id)
         status = self.query_one("#switcher-status", Label)
         verb = "Added" if is_favorite else "Removed"

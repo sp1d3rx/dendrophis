@@ -107,6 +107,7 @@ class StatusPanel(TextPanel):
     @listen
     def _on_waiting_for_input(self, event: WaitingForInputEvent) -> None:
         self._waiting_input = True
+        self._streaming = False
         self._message_sent = False
         self._tool_calling = False
         self.update_value()

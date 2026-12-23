@@ -253,8 +253,12 @@ class LLMClient:
         is_openrouter = "openrouter.ai" in base
         is_deepinfra = "deepinfra.com" in base
 
+        calibrated = ModelOverrideStore().get(self._config.model)
+
         if self._config.use_responses_api is not None:
             use_responses_api = bool(self._config.use_responses_api) and is_openrouter
+        elif is_openrouter and calibrated is not None and calibrated.use_responses_api is not None:
+            use_responses_api = bool(calibrated.use_responses_api)
         elif is_openrouter:
             target_families = ("o1", "o3", "o4", "gpt-4o", "gpt-5", "kimi")
             use_responses_api = any(family in self._config.model.lower() for family in target_families)
@@ -265,6 +269,8 @@ class LLMClient:
 
         if self._config.thinking_start_mode is not None:
             sse_start_mode = self._config.thinking_start_mode
+        elif calibrated is not None and calibrated.thinking_start_mode in ("text", "thinking"):
+            sse_start_mode = calibrated.thinking_start_mode
         else:
             model_name_lower = self._config.model.lower()
             is_thinking_model = "thinking" in model_name_lower or "reasoning" in model_name_lower
@@ -272,7 +278,10 @@ class LLMClient:
 
         tool_mode = self._config.tool_mode
         if tool_mode == "auto":
-            use_xml_tools = not supports_tools_by_id(self._config.model) if is_local else False
+            if calibrated is not None and calibrated.tool_mode in ("native", "xml"):
+                use_xml_tools = calibrated.tool_mode == "xml"
+            else:
+                use_xml_tools = not supports_tools_by_id(self._config.model) if is_local else False
         else:
             use_xml_tools = tool_mode == "xml"
 
@@ -375,18 +384,39 @@ class LLMClient:
 
         pre_sanitized: list[dict[str, Any]] = []
         mode = self._config.preserve_reasoning
+        if is_param_rejected(self._config.model, "reasoning_content"):
+            mode = "never"
+        model_is_gemma = "gemma" in self._config.model.lower()
         for index, msg in enumerate(messages):
-            if msg.get("role") == "assistant":
+            role_name = msg.get("role")
+            if role_name == "assistant":
                 if mode == "never" or (mode == "current" and index < last_user_index):
                     msg_copy = {key: value for key, value in msg.items() if key != "reasoning_content"}
                 else:
                     msg_copy = dict(msg)
+                # Gemma 4's Jinja template expects alternating <|turn>user / <|turn>model
+                # blocks; empty assistant stubs left after stripped reasoning-only turns
+                # degrade subsequent reasoning and tool-call emission. Keep non-Gemma models
+                # unchanged so existing provider behavior stays untouched.
+                if (
+                    model_is_gemma
+                    and not msg_copy.get("content")
+                    and not msg_copy.get("tool_calls")
+                    and not msg_copy.get("reasoning_content")
+                ):
+                    continue
             else:
                 msg_copy = dict(msg)
+                # Gemma chat templates only handle role="system" at message 0 (where
+                # <|think|> and tool declarations are injected). Mid-conversation system
+                # injections (e.g. surfaced memories or skill re-anchors) must be folded
+                # as user turns so Gemma's turn alternation and tool-call state stay intact.
+                if model_is_gemma and role_name == "system" and index > 0:
+                    msg_copy["role"] = "user"
             pre_sanitized.append(msg_copy)
 
         strip_keys: set[str] = set()
-        if use_xml_tools:
+        if use_xml_tools or is_param_rejected(self._config.model, "tool_calls"):
             strip_keys.add("tool_calls")
 
         keeps_cache_control = is_direct_anthropic or is_openrouter
@@ -761,24 +791,44 @@ class LLMClient:
             "stream_options": {"include_usage": True},
         }
 
-        if self._config.reasoning_effort is not None and not is_param_rejected(
-            self._config.model, "reasoning_effort", store=override_store
-        ):
-            calibrated = override_store.get(self._config.model)
+        calibrated = override_store.get(self._config.model)
+        if self._config.reasoning_effort is not None:
             heuristic_ok = supports_reasoning_effort_by_id(self._config.model)
             calibrated_ok = calibrated is not None and calibrated.supports_reasoning_effort
-            if heuristic_ok or calibrated_ok:
+            if (heuristic_ok or calibrated_ok) and not is_param_rejected(
+                self._config.model, "reasoning_effort", store=override_store
+            ):
                 payload["reasoning_effort"] = self._config.reasoning_effort
+            # IMPORTANT — do NOT remove: Gemma 4's Jinja chat template disables thinking
+            # by default (enable_thinking=false) and ignores bare reasoning_effort on
+            # local servers (oMLX, mlx-lm, vLLM, SGLang). Passing chat_template_kwargs
+            # turns thinking on for Gemma 4 while also honoring reasoning_effort="none"
+            # to suppress thinking on Qwen4/Gemma 4. Gated on is_local and rejected_params
+            # so remote APIs and servers that reject chat_template_kwargs are unaffected.
+            if (
+                provider_context.is_local
+                and (heuristic_ok or calibrated_ok)
+                and not is_param_rejected(self._config.model, "chat_template_kwargs", store=override_store)
+            ):
+                effort_lower = str(self._config.reasoning_effort).strip().lower()
+                enable_thinking = effort_lower not in ("none", "off", "false", "0")
+                payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
 
         if (
             self._config.prompt_cache_key is not None
-            and supports_prompt_cache_key_by_id(self._config.model)
+            and (
+                supports_prompt_cache_key_by_id(self._config.model)
+                or (calibrated is not None and calibrated.supports_prompt_cache_key)
+            )
             and not is_param_rejected(self._config.model, "prompt_cache_key", store=override_store)
         ):
             payload["prompt_cache_key"] = self._config.prompt_cache_key
 
-        if self._config.stop:
-            payload["stop"] = self._config.stop
+        effective_stop = self._config.stop
+        if not effective_stop and calibrated is not None and calibrated.recommended_stop:
+            effective_stop = calibrated.recommended_stop
+        if effective_stop and not is_param_rejected(self._config.model, "stop", store=override_store):
+            payload["stop"] = effective_stop
 
         if self._config.top_k is not None:
             payload["top_k"] = self._config.top_k
@@ -823,7 +873,11 @@ class LLMClient:
             if supports_reasoning_effort_by_id(self._config.model):
                 payload["include_reasoning"] = True
 
-        if tools and not provider_context.use_xml_tools:
+        if (
+            tools
+            and not provider_context.use_xml_tools
+            and not is_param_rejected(self._config.model, "tools", store=override_store)
+        ):
             if provider_context.is_openrouter and provider_context.use_responses_api:
                 transformed_tools = []
                 for tool in tools:
@@ -872,25 +926,38 @@ class LLMClient:
                 continue
 
             if content:
-                text_content = ""
                 if isinstance(content, str):
-                    text_content = content
-                elif isinstance(content, list):
-                    parts = []
-                    for part in content:
-                        if isinstance(part, dict):
-                            parts.append(part.get("text", part.get("input_text", "")))
-                        else:
-                            parts.append(str(part))
-                    text_content = "\n".join(filter(None, parts))
-                if text_content:
                     transformed.append(
                         {
                             "type": "message",
                             "role": role,
-                            "content": [{"type": "input_text", "text": text_content}],
+                            "content": [{"type": "input_text", "text": content}],
                         }
                     )
+                elif isinstance(content, list):
+                    content_items: list[dict[str, Any]] = []
+                    for part in content:
+                        if isinstance(part, dict):
+                            part_type = part.get("type")
+                            if part_type == "image_url":
+                                image_info = part.get("image_url")
+                                image_url = image_info.get("url") if isinstance(image_info, dict) else image_info
+                                if isinstance(image_url, str) and image_url:
+                                    content_items.append({"type": "input_image", "image_url": image_url})
+                            else:
+                                part_text = part.get("text", part.get("input_text", ""))
+                                if part_text:
+                                    content_items.append({"type": "input_text", "text": str(part_text)})
+                        elif part:
+                            content_items.append({"type": "input_text", "text": str(part)})
+                    if content_items:
+                        transformed.append(
+                            {
+                                "type": "message",
+                                "role": role,
+                                "content": content_items,
+                            }
+                        )
 
             if tool_calls:
                 for call_index, tool_call in enumerate(tool_calls):
@@ -1025,7 +1092,10 @@ class LLMClient:
                     else:
                         in_progress: dict[int, ToolCall] = {}
                         parsing_state = {"mode": provider_context.sse_start_mode, "buffer": "", "pending": ""}
-                        max_stop_len = max(len(stop_seq) for stop_seq in self._config.stop) if self._config.stop else 0
+                        active_stop_sequences = payload.get("stop") or []
+                        max_stop_len = (
+                            max(len(stop_seq) for stop_seq in active_stop_sequences) if active_stop_sequences else 0
+                        )
                         stream_buffer = ""
 
                         try:
@@ -1043,11 +1113,13 @@ class LLMClient:
                                     continue
 
                                 for event in events:
-                                    if self._config.stop and isinstance(event, (TextDeltaEvent, ReasoningDeltaEvent)):
+                                    if active_stop_sequences and isinstance(
+                                        event, (TextDeltaEvent, ReasoningDeltaEvent)
+                                    ):
                                         stream_buffer += event.delta
                                         if len(stream_buffer) > max_stop_len * 3:
                                             stream_buffer = stream_buffer[-(max_stop_len * 3) :]
-                                        if any(stop_seq in stream_buffer for stop_seq in self._config.stop):
+                                        if any(stop_seq in stream_buffer for stop_seq in active_stop_sequences):
                                             yield DoneEvent(finish_reason="stop")
                                             return
 

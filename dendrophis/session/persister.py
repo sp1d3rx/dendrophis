@@ -434,7 +434,8 @@ class SessionPersister:
             self._context.clear_read_hashes()
             self._context.recalculate_tokens()
 
-            # Restore stats
+            # Restore stats (reset first so transient fields like visual_tokens_saved/TPS do not bleed across sessions)
+            self._stats.reset()
             stats_data = session_payload.get("stats", {})
             self._stats.prompt_tokens = stats_data.get("prompt_tokens", 0)
             self._stats.completion_tokens = stats_data.get("completion_tokens", 0)

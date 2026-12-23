@@ -73,6 +73,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._session = session
         self._event_bus = event_bus
         self._streaming = False
+        self._stream_worker: Any = None
         # Running token estimate per streaming tool call index (progress display)
         self._tool_call_stream_tokens: dict[int, int] = {}
         # Wall-clock generation state for tool calls still streaming args
@@ -107,8 +108,9 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self.query_one(InputBar).focus()
         # Subscribe to events
         self._setup_event_handlers()
-        # Auto-load project primer if available (deferred so UI is ready)
-        self.call_later(self._auto_load_primer)
+        # Auto-load project primer if available (skip when startup --session/--fork will load & re-inject)
+        if not getattr(self.app, "_session_path", None):
+            self.call_later(self._auto_load_primer)
         # Show a startup hint (deferred so the chat UI is mounted first)
         self.call_later(self._show_startup_hint)
         target_settings_tab = os.environ.get("DENDROPHIS_OPEN_SETTINGS")
@@ -202,9 +204,11 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         def handle_model_selected(selected_result: tuple[str, bool] | None) -> None:
             if selected_result:
                 model_identifier, should_clear_chat = selected_result
-                self._event_bus.publish(ModelSwitchRequest(model_id=model_identifier))
                 if should_clear_chat:
+                    self._session.switch_model(model_identifier)
                     self.action_clear_chat()
+                else:
+                    self._event_bus.publish(ModelSwitchRequest(model_id=model_identifier))
 
         self.app.push_screen(ModelSwitcherScreen(self._session), handle_model_selected)
 
@@ -215,6 +219,9 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         def handle_session_selected(selection_result: tuple[str, str] | str | None) -> None:
             if not selection_result:
                 return
+
+            if self._streaming:
+                self.action_interrupt()
 
             if isinstance(selection_result, tuple):
                 action_type, selected_path = selection_result
@@ -275,7 +282,12 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
 
     def action_interrupt(self) -> None:
         if self._streaming:
+            self._input_queue.clear()
             self._session.cancel_streaming()
+            stream_worker = getattr(self, "_stream_worker", None)
+            if stream_worker is not None and not getattr(stream_worker, "is_finished", False):
+                stream_worker.cancel()
+            self._stream_worker = None
             self._streaming = False
             self._stop_silence_watchdog()
             self._reset_tool_call_progress_state()

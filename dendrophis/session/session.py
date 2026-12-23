@@ -30,8 +30,10 @@ from dendrophis.events import (
     MemoryAssociationEvent,
     ModelSwitchedEvent,
     PrimerLoadedEvent,
+    ReasoningEffortChangedEvent,
     SessionResetEvent,
     StatsUpdatedEvent,
+    TemperatureChangedEvent,
     get_event_bus,
 )
 from dendrophis.llm.client import LLMClient, ModelInfo
@@ -249,6 +251,20 @@ class Session:
         """Return understanding phase detection statistics."""
         return self._understanding_detector.get_stats()
 
+    def _effective_context_limit(self, model_context_window: int, model_id: str | None = None) -> int:
+        """Clamp configured context ceiling against a model's window without permanent downward drift."""
+        target_model = model_id or self.config.llm.model
+        saved_profile = self.config.llm.model_settings.get(target_model)
+        if isinstance(saved_profile, dict) and isinstance(saved_profile.get("context_limit"), int):
+            configured_ceiling = saved_profile["context_limit"]
+        else:
+            configured_ceiling = self.config_loader.config.llm.context_limit
+        if model_context_window > 0:
+            if configured_ceiling <= 0:
+                return model_context_window
+            return min(configured_ceiling, model_context_window)
+        return configured_ceiling if configured_ceiling > 0 else self.config.llm.context_limit
+
     async def fetch_models(self) -> None:
         """Fetch available models and update context_limit from active model's context_window."""
         self.models = await self.llm.fetch_models()
@@ -259,11 +275,23 @@ class Session:
             self._chat.models_by_id = self.models_by_id
 
         active = self.models_by_id.get(self.config.llm.model)
+        previous_context_limit = self.config.llm.context_limit
         if active and active.context_window > 0:
-            if self.config.llm.context_limit <= 0 or self.config.llm.context_limit > active.context_window:
-                self.config.llm.context_limit = active.context_window
+            self.config.llm.context_limit = self._effective_context_limit(active.context_window)
             self.context._config = self.config
+        if active is not None:
             self._emit(ModelSwitchedEvent(model_id=active.id, context_window=self.config.llm.context_limit))
+        elif self.models:
+            self._emit(ModelSwitchedEvent(model_id=self.config.llm.model, context_window=self.config.llm.context_limit))
+        if self.config.llm.context_limit != previous_context_limit:
+            self._emit(
+                ContextUpdatedEvent(
+                    token_count=self.context.token_count,
+                    token_pct=self.context.token_pct,
+                    turn_count=self.context.get_turn_count(),
+                    full_chat_restored=False,
+                )
+            )
         # Update system prompt caching based on model support
         if self._chat:
             self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
@@ -271,27 +299,97 @@ class Session:
     def set_api_key(self, api_key: str) -> None:
         """Update and persist the LLM API key across config and active client."""
         self.config_loader.set_llm_value("api_key", api_key)
+        self._config_mtime = self._current_config_mtime()
         self.config.llm.api_key = api_key
         self.llm._config.api_key = api_key
 
+    def _calibrated_fallback_profile(self, model_id: str) -> dict[str, Any] | None:
+        """Return calibrated LLM defaults for ``model_id`` if it has no saved profile yet."""
+        try:
+            from dendrophis.llm.calibration import ModelOverrideStore
+
+            capabilities = ModelOverrideStore().get(model_id)
+            if capabilities is not None:
+                return capabilities.get_applicable_llm_settings() or None
+        except Exception as lookup_error:
+            logger.debug("Calibration fallback lookup failed for %s: %s", model_id, lookup_error)
+        return None
+
     def switch_model(self, model_id: str) -> None:
-        """Switch the active model and persist the change to config."""
-        self.config.llm.model = model_id
+        """Switch the active model, preserving per-model LLM settings across switches."""
+        previous_model = self.config.llm.model
+        previous_context_limit = self.config.llm.context_limit
+        previous_temperature = self.config.llm.temperature
+        previous_reasoning_effort = self.config.llm.reasoning_effort
+        previous_settings = self.config.llm.snapshot_model_settings()
+
+        has_saved_profile = isinstance(self.config.llm.model_settings.get(model_id), dict)
+        fallback_profile = None if has_saved_profile else self._calibrated_fallback_profile(model_id)
+
+        raw_config = getattr(self.config_loader, "_raw", None)
+        should_persist = isinstance(raw_config, dict) and "llm" in raw_config
+        restored_profile = False
+        switch_profile_fn = getattr(self.config_loader, "switch_model_profile", None)
+        if callable(switch_profile_fn):
+            restored_profile = switch_profile_fn(
+                model_id,
+                previous_model_id=previous_model,
+                current_settings=previous_settings,
+                fallback_profile=fallback_profile,
+                persist=should_persist,
+            )
+            self.config = self.config_loader.config
+            if should_persist:
+                self._config_mtime = self._current_config_mtime()
+        else:
+            self.config.llm.model = model_id
+            if has_saved_profile:
+                self.config.llm.apply_model_settings(self.config.llm.model_settings[model_id])
+                restored_profile = True
+            elif fallback_profile:
+                self.config.llm.apply_model_settings(fallback_profile)
+                restored_profile = True
+
+        # Update session-scoped prompt_cache_key for Mistral/Kimi without leaking it to other models.
+        auto_cache_key = f"dendrophis-{self.session_id[:16]}"
+        if supports_prompt_cache_key_by_id(model_id):
+            if self.config.llm.prompt_cache_key is None:
+                self.config.llm.prompt_cache_key = auto_cache_key
+        elif self.config.llm.prompt_cache_key == auto_cache_key:
+            self.config.llm.prompt_cache_key = None
+
         self.llm._config = self.config.llm
-        # Persist to config.yaml
-        if "llm" in self.config_loader._raw:
-            self.config_loader.set_llm_value("model", model_id)
+        self.context._config = self.config
+        if self._chat:
+            self._chat.config = self.config
+        if self._tool_executor_session is not None:
+            self._tool_executor_session._config = self.config
+        if self._persister is not None:
+            self._persister._config = self.config
 
         active = self.models_by_id.get(model_id)
         if active and active.context_window > 0:
-            if self.config.llm.context_limit <= 0 or self.config.llm.context_limit > active.context_window:
-                self.config.llm.context_limit = active.context_window
+            self.config.llm.context_limit = self._effective_context_limit(active.context_window, model_id=model_id)
             self.context._config = self.config
-            context_window = self.config.llm.context_limit
-        else:
-            context_window = self.config.llm.context_limit
+        elif not restored_profile and self.config_loader.config.llm.context_limit > 0:
+            self.config.llm.context_limit = self.config_loader.config.llm.context_limit
+            self.context._config = self.config
+        context_window = self.config.llm.context_limit
 
         self._emit(ModelSwitchedEvent(model_id=model_id, context_window=context_window))
+        if self.config.llm.temperature != previous_temperature:
+            self._emit(TemperatureChangedEvent(temperature=self.config.llm.temperature))
+        if self.config.llm.reasoning_effort != previous_reasoning_effort:
+            self._emit(ReasoningEffortChangedEvent(reasoning_effort=self.config.llm.reasoning_effort))
+        if self.config.llm.context_limit != previous_context_limit:
+            self._emit(
+                ContextUpdatedEvent(
+                    token_count=self.context.token_count,
+                    token_pct=self.context.token_pct,
+                    turn_count=self.context.get_turn_count(),
+                    full_chat_restored=False,
+                )
+            )
         # Update system prompt caching based on new model's support
         if self._chat:
             self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
@@ -307,6 +405,7 @@ class Session:
             is_favorite = True
         self.config.llm.favorite_models = favorites
         self.config_loader.set_llm_value("favorite_models", favorites)
+        self._config_mtime = self._current_config_mtime()
         return is_favorite
 
     def set_tools(self, registry: Any, executor: Any) -> None:
@@ -419,8 +518,15 @@ class Session:
         loaded_summary, session_id, session_file = self._persister.load(path, as_fork=fork)
         if loaded_summary:
             self.session_id = session_id
+            self._understanding_detector.reset()
+            if self._skill_manager is not None:
+                self._skill_manager.clear_active()
+            if self._primer_manager is not None:
+                self._primer_manager.reset_capture_flag()
             if self._chat:
                 self._chat.session_id = session_id
+                self._chat.surfaced_memories.clear()
+                self._chat._verdict_cursor = 0
             self._session_file = session_file
             self.fork_name = loaded_summary.get("fork_name")
             self.parent_session_id = loaded_summary.get("parent_session_id")
@@ -431,14 +537,25 @@ class Session:
             # pre-load model while chat already runs the restored one.
             if loaded_summary.get("model"):
                 saved_model = loaded_summary["model"]
+                previous_temperature = self.config.llm.temperature
+                previous_reasoning_effort = self.config.llm.reasoning_effort
                 self.config.llm.model = saved_model
+                saved_profile = self.config.llm.model_settings.get(saved_model)
+                if isinstance(saved_profile, dict) and saved_profile:
+                    self.config.llm.apply_model_settings(saved_profile)
                 self.llm._config = self.config.llm
+                self.context._config = self.config
                 active = self.models_by_id.get(saved_model)
                 if active and active.context_window > 0:
-                    if self.config.llm.context_limit <= 0 or self.config.llm.context_limit > active.context_window:
-                        self.config.llm.context_limit = active.context_window
+                    self.config.llm.context_limit = self._effective_context_limit(
+                        active.context_window, model_id=saved_model
+                    )
                     self.context._config = self.config
                 self._emit(ModelSwitchedEvent(model_id=saved_model, context_window=self.config.llm.context_limit))
+                if self.config.llm.temperature != previous_temperature:
+                    self._emit(TemperatureChangedEvent(temperature=self.config.llm.temperature))
+                if self.config.llm.reasoning_effort != previous_reasoning_effort:
+                    self._emit(ReasoningEffortChangedEvent(reasoning_effort=self.config.llm.reasoning_effort))
                 if self._chat:
                     self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
             # Emit events for UI to refresh
@@ -475,7 +592,11 @@ class Session:
         """
         if self._chat:
             return await self._chat.compact()
-        return await compact(self.context, self.llm, enable_caching=self.config.caching.enabled)
+        return await compact(
+            self.context,
+            self.llm,
+            enable_caching=self.config.caching.enabled and supports_caching_by_id(self.config.llm.model),
+        )
 
     # =========================================================================
     # Project Primer (Delegated to PrimerManager)
@@ -583,6 +704,8 @@ class Session:
             self._chat._verdict_cursor = 0
         if self._skill_manager is not None:
             self._skill_manager.clear_active()
+        if self._primer_manager is not None:
+            self._primer_manager.reset_capture_flag()
         self.context.update_system_prompt_caching(
             self.config.caching.enabled and supports_caching_by_id(self.config.llm.model)
         )
@@ -632,7 +755,7 @@ class Session:
         """
         try:
             return self.config_loader.path.stat().st_mtime_ns
-        except OSError:
+        except (OSError, AttributeError):
             return None
 
     def check_config_changes(self) -> bool:
@@ -647,6 +770,12 @@ class Session:
         # Reload when the mtime moved in either direction — a rewind (e.g. an
         # external editor restoring a backup) is still a change.
         if self._config_mtime is not None and current_mtime == self._config_mtime:
+            return False
+        if (
+            self.config_loader.last_saved_mtime_ns is not None
+            and current_mtime == self.config_loader.last_saved_mtime_ns
+        ):
+            self._config_mtime = current_mtime
             return False
         try:
             self.reload_config(external=True)
@@ -665,9 +794,21 @@ class Session:
             self._event_handler._config_loader = result.loader
         self._apply_loaded_config()
 
+    def apply_loaded_config(self, external: bool = False) -> None:
+        """Public entry point to propagate the loader's current config across the session."""
+        self._apply_loaded_config(external=external)
+
     def _apply_loaded_config(self, external: bool = False) -> None:
         """Propagate the loader's current config to clients, context, and handlers."""
+        previous_base_url = self.config.llm.base_url
+        previous_api_key = self.config.llm.api_key
+        previous_model = self.config.llm.model
+        previous_context_limit = self.config.llm.context_limit
+
         self.config = self.config_loader.config
+        if self.config.llm.prompt_cache_key is None and supports_prompt_cache_key_by_id(self.config.llm.model):
+            self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
+
         # Build the replacement first: if construction fails, the current
         # client stays active and nothing is retired.
         new_llm = LLMClient(self.config.llm)
@@ -677,12 +818,21 @@ class Session:
         self._retired_llm_clients.append(self.llm)
         self.llm = new_llm
         self.context._config = self.config
+        self.context._system_prompt = self.config.system_prompt
+        if (
+            self.context.messages
+            and self.context.messages[0].get("role") == "system"
+            and self.context.messages[0].get("content") != self.config.system_prompt
+        ):
+            self.context.messages[0]["content"] = self.config.system_prompt
+            self.context.recalculate_tokens()
         self._understanding_detector.min_turns_before_established = (
             self.config.caching.tier2_project_understanding_min_turns
         )
         if self._chat:
             self._chat.llm = new_llm
             self._chat.config = self.config
+            self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
         if self._tool_executor_session is not None:
             self._tool_executor_session._config = self.config
         if self._persister is not None:
@@ -700,19 +850,50 @@ class Session:
             # primer screen or a hand-edited config) apply without a restart.
             self._primer_manager._exclude_patterns = tuple(self.config.caching.primer_exclude_patterns)
 
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        provider_changed = self.config.llm.base_url != previous_base_url or self.config.llm.api_key != previous_api_key
+        if provider_changed:
+            self.models = []
+            self.models_by_id = {}
+            self.models_are_fallback = False
+            if self._chat:
+                self._chat.models = []
+                self._chat.models_by_id = {}
+            if running_loop is not None and self.config.llm.api_key:
+                running_loop.create_task(self.fetch_models())
+
         if getattr(self, "mcp_manager", None):
             if hasattr(self.mcp_manager, "config"):
                 self.mcp_manager.config = self.config
-            try:
-                running_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                running_loop = None
             if running_loop is not None:
+                prior_sync = self._mcp_sync_task
+                if prior_sync is not None and not prior_sync.done():
+                    prior_sync.cancel()
                 sync_task = running_loop.create_task(self.mcp_manager.sync_servers())
                 self._mcp_sync_task = sync_task
                 sync_task.add_done_callback(self._on_mcp_sync_done)
 
+        self._config_mtime = self._current_config_mtime()
         self._emit(ConfigReloadedEvent(external=external))
+        if self.config.llm.model != previous_model or self.config.llm.context_limit != previous_context_limit:
+            self._emit(
+                ModelSwitchedEvent(
+                    model_id=self.config.llm.model,
+                    context_window=self.config.llm.context_limit,
+                )
+            )
+            self._emit(
+                ContextUpdatedEvent(
+                    token_count=self.context.token_count,
+                    token_pct=self.context.token_pct,
+                    turn_count=self.context.get_turn_count(),
+                    full_chat_restored=False,
+                )
+            )
 
     def _on_mcp_sync_done(self, task: asyncio.Task) -> None:
         """Done callback: observe the outcome of the background MCP sync task.
@@ -750,6 +931,13 @@ class Session:
         if self._primer_manager is not None:
             await self._primer_manager.cancel_scout_refresh()
             self._primer_manager.close()
+        # Cancel any in-flight post-turn memory verdict tasks before closing the LLM client.
+        if self._chat is not None and self._chat._memory_verdict_tasks:
+            pending_verdicts = list(self._chat._memory_verdict_tasks)
+            for verdict_task in pending_verdicts:
+                if not verdict_task.done():
+                    verdict_task.cancel()
+            await asyncio.gather(*pending_verdicts, return_exceptions=True)
         if getattr(self, "mcp_manager", None):
             await self.mcp_manager.aclose()
         for retired_client in self._retired_llm_clients:

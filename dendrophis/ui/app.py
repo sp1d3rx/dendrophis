@@ -17,8 +17,10 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.events import (
     AuthFailedEvent,
     ConfigReloadedEvent,
+    ContextUpdatedEvent,
     EventBus,
     ModelSwitchedEvent,
+    SessionResetEvent,
     listen,
     set_event_bus,
     shutdown_global_event_bus,
@@ -76,6 +78,7 @@ class DendrophisApp(App):
         self._debug_log_screen: DebugLogScreen | None = None
         self._main_screen: MainScreen | None = None
         self._debug_widget = None
+        self._calibration_prompted_models: set[str] = set()
 
     def _on_debug_log(self, message: str) -> None:
         """Callback for debug log messages."""
@@ -160,8 +163,7 @@ class DendrophisApp(App):
             except Exception as err:
                 self.notify(f"Failed to start web server: {err}", severity="error")
 
-        # Fetch models and initialize MCP servers in background
-        self.run_worker(self._session.fetch_models())
+        # Initialize MCP servers in background
         if getattr(self._session, "mcp_manager", None):
             self.run_worker(self._session.mcp_manager.initialize_servers())
 
@@ -170,12 +172,23 @@ class DendrophisApp(App):
 
             self.push_screen(ApiKeyPromptScreen(self._session), self._on_key_provided)
         else:
+            self.run_worker(self._session.fetch_models())
             self._push_main_screen()
 
     def _load_session_deferred(self, session_path: str) -> None:
         loaded = self._session.load_session(session_path, fork=self._as_fork)
         if loaded:
             self._update_title()
+            self._session.load_project_primer()
+            self._session.inject_primer_files()
+            self._event_bus.publish(
+                ContextUpdatedEvent(
+                    token_count=self._session.context.token_count,
+                    token_pct=self._session.context.token_pct,
+                    turn_count=self._session.context.get_turn_count(),
+                    full_chat_restored=False,
+                )
+            )
             if self._as_fork:
                 self.notify(f"Forked session into new branch [{self._session.session_id[:8]}]", severity="information")
             self.debug_log(f"[NOTIFY] SESSION LOADED: {loaded}")
@@ -193,6 +206,11 @@ class DendrophisApp(App):
         """Update title bar when model changes."""
         self._update_title()
         self.call_later(self._check_and_prompt_calibration, event.model_id)
+
+    @listen
+    def _on_session_reset(self, event: SessionResetEvent) -> None:
+        """Update title bar with the freshly minted session ID."""
+        self._update_title()
 
     @listen
     def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
@@ -337,11 +355,24 @@ class DendrophisApp(App):
 
     def _check_and_prompt_calibration(self, model_id: str) -> None:
         """Check if the model is calibrated and prompt the user to calibrate if not."""
+        if not model_id:
+            return
+        prompted_models = getattr(self, "_calibration_prompted_models", None)
+        if isinstance(prompted_models, set) and model_id in prompted_models:
+            return
+
         from dendrophis.llm.calibration import ModelOverrideStore
 
         store = ModelOverrideStore()
         if not store.get(model_id):
+            from dendrophis.ui.screens.api_key_prompt import ApiKeyPromptScreen
             from dendrophis.ui.screens.calibration_prompt import CalibrationPromptScreen
+
+            current_screen = getattr(self, "screen", None)
+            if isinstance(current_screen, (ApiKeyPromptScreen, CalibrationPromptScreen)):
+                return
+            if isinstance(prompted_models, set):
+                prompted_models.add(model_id)
 
             def _on_prompt_result(should_calibrate: bool | None) -> None:
                 if should_calibrate:
@@ -350,19 +381,56 @@ class DendrophisApp(App):
             self.push_screen(CalibrationPromptScreen(model_id), _on_prompt_result)
 
     async def _run_calibration_in_background(self, model_id: str) -> None:
-        """Run model calibration in the background and notify user of progress."""
-        from dendrophis.llm.calibration import calibrate_model
+        """Run model calibration in the background and apply defaults to the active config YAML."""
+        from dendrophis.llm.calibration import (
+            apply_recommended_config_to_loader,
+            calibrate_model,
+            diff_calibration_changes,
+            format_calibration_changes,
+            format_calibration_summary,
+        )
 
         self.notify(f"Calibrating {model_id}...", severity="information")
         try:
             api_key = self._session.config.llm.api_key
             base_url = self._session.config.llm.base_url
-            await calibrate_model(
+            capabilities = await calibrate_model(
                 model_id=model_id,
                 base_url=base_url,
                 api_key=api_key,
                 force=True,
             )
-            self.notify(f"Successfully calibrated {model_id}!", severity="success")
+            summary_text = format_calibration_summary(capabilities)
+            applied_keys: dict[str, object] = {}
+            yaml_changes: dict[str, tuple[object, object]] = {}
+            config_loader = getattr(self._session, "config_loader", None)
+            raw_llm = (config_loader._raw.get("llm") or {}) if config_loader is not None else {}
+            raw_model = raw_llm.get("model") if isinstance(raw_llm, dict) else None
+            if (
+                model_id == self._session.config.llm.model
+                and config_loader is not None
+                and (raw_model is None or raw_model == model_id)
+            ):
+                yaml_changes = diff_calibration_changes(capabilities, raw_llm)
+                applied_keys = apply_recommended_config_to_loader(capabilities, config_loader)
+                if applied_keys:
+                    self._session.apply_loaded_config(external=False)
+
+            if applied_keys and config_loader is not None:
+                config_name = config_loader.path.name
+                if yaml_changes:
+                    changes_text = format_calibration_changes(yaml_changes)
+                    self.notify(
+                        f"Calibrated {model_id} — updated {config_name}: {changes_text}",
+                        severity="success",
+                        timeout=8,
+                    )
+                else:
+                    self.notify(
+                        f"Calibrated {model_id} — {config_name} already matches ({summary_text})",
+                        severity="success",
+                    )
+            else:
+                self.notify(f"Successfully calibrated {model_id} ({summary_text})", severity="success")
         except Exception as error:
             self.notify(f"Calibration failed: {error}", severity="error")

@@ -389,9 +389,12 @@ class MemoryStore:
 
         now = datetime.now().isoformat()
 
-        if "content" in fields and "embedding" not in fields and isinstance(fields["content"], str):
-            recomputed = self.compute_embedding(fields["content"])
-            fields["embedding"] = _vector_to_blob(recomputed) if recomputed is not None else None
+        if "content" in fields and isinstance(fields["content"], str):
+            if "embedding" not in fields:
+                recomputed = self.compute_embedding(fields["content"])
+                fields["embedding"] = _vector_to_blob(recomputed) if recomputed is not None else None
+            if "summary" not in fields:
+                fields["summary"] = ""
         elif "embedding" in fields and fields["embedding"] is not None:
             import numpy as np
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from dendrophis.events import ToolConfirmationCancelledEvent
 from dendrophis.tools.base import BaseTool
 
 if TYPE_CHECKING:
@@ -122,6 +123,12 @@ class InteractiveBaseTool(BaseTool):
         try:
             await asyncio.wait_for(approval_event.wait(), timeout=self.APPROVAL_TIMEOUT_SECONDS)
             return self._approval_results.pop(request_id, False)
+        except TimeoutError:
+            self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="timeout"))
+            raise
+        except asyncio.CancelledError:
+            self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="cancelled"))
+            raise
         finally:
             self._pending_approvals.pop(request_id, None)
             self._approval_results.pop(request_id, None)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from dendrophis.events import ContextUpdatedEvent, EventBus, ModelSwitchedEvent, listen
+from dendrophis.events import ConfigReloadedEvent, ContextUpdatedEvent, EventBus, ModelSwitchedEvent, listen
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 if TYPE_CHECKING:
@@ -23,12 +23,20 @@ class ContextPanel(TextPanel):
         self._context_limit: int = session.config.llm.context_limit
         self._token_pct: float = 0.0
 
+    def _recompute_token_pct(self, fallback_pct: float = 0.0) -> None:
+        """Keep cached percentage consistent with token_count and context_limit."""
+        if self._context_limit > 0:
+            self._token_pct = self._token_count / self._context_limit
+        else:
+            self._token_pct = fallback_pct
+
     def on_mount(self) -> None:
         self._events = self._event_bus.bind(self)
         # Initialize from current session state
         context_mgr = self._session.context
         self._token_count = context_mgr.token_count
-        self._token_pct = context_mgr.token_pct
+        self._context_limit = self._session.config.llm.context_limit
+        self._recompute_token_pct(fallback_pct=context_mgr.token_pct)
         super().on_mount()
 
     def on_unmount(self) -> None:
@@ -38,13 +46,22 @@ class ContextPanel(TextPanel):
     def _on_context_updated(self, event: ContextUpdatedEvent) -> None:
         """Update local cache when context changes."""
         self._token_count = event.token_count
-        self._token_pct = event.token_pct
+        self._context_limit = self._session.config.llm.context_limit
+        self._recompute_token_pct(fallback_pct=event.token_pct)
         self.update_value()
 
     @listen
     def _on_model_switched(self, event: ModelSwitchedEvent) -> None:
-        """Update context limit when model switches."""
+        """Update context limit when model switches and recompute usage percentage."""
         self._context_limit = event.context_window
+        self._recompute_token_pct()
+        self.update_value()
+
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Refresh context limit and percentage when config changes."""
+        self._context_limit = self._session.config.llm.context_limit
+        self._recompute_token_pct()
         self.update_value()
 
     def render_value(self) -> str:

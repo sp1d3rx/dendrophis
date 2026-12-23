@@ -6,7 +6,11 @@ import asyncio
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from dendrophis.events import MultipleChoiceRequestEvent, MultipleChoiceResponseEvent
+from dendrophis.events import (
+    MultipleChoiceRequestEvent,
+    MultipleChoiceResponseEvent,
+    ToolConfirmationCancelledEvent,
+)
 from dendrophis.tools.base import BaseTool
 
 if TYPE_CHECKING:
@@ -78,7 +82,14 @@ class AskMultipleChoiceTool(BaseTool):
                 )
             )
 
-            selected = await future
+            try:
+                selected = await asyncio.wait_for(future, timeout=self.USER_RESPONSE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="timeout"))
+                raise
+            except asyncio.CancelledError:
+                self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="cancelled"))
+                raise
 
             if selected is None:
                 return {"error": "User cancelled or escaped the question prompt"}

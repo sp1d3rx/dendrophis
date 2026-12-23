@@ -34,21 +34,22 @@ Step into the canopy. Let Dendrophis help you code with clarity, speed, and a to
 
 ## Features
 
-- **Context-efficient**: avoids re-sending unchanged files into context, doesn't preserve thinking tokens in context, and compaction is very efficient
+- **Context-efficient**: avoids re-sending unchanged files into context, prunes old tool outputs and historical reasoning before compaction, and lets you control thinking retention (`preserve_reasoning`: `always`, `current`, or `never`)
 - **Integrated memory system**: sqlite-based with tagging, searching, and auto-surfacing of relevant memories (`search_memory`, `save_memory`, `recall_memory`, `delete_memory`)
 - **OpenAI-compatible**: works with DeepInfra, OpenRouter, OpenAI, Ollama, LM Studio, MLX/OMLX, Cloudflare Workers AI, or any OpenAI-compatible endpoint
 - **MCP support**: connect stdio or HTTP Model Context Protocol servers; their tools appear alongside the builtins
 - **Session save/load & forks**: sessions auto-save on exit (lzma-compressed) and resume by ID; fork a saved session into a new branch to explore alternatives
 - **Project primer**: remembers your project across sessions — structure, key files, and understanding. Detects file changes on disk and flags stale entries
-- **Model calibration**: `--calibrate MODEL` probes a model's real capabilities (context window, tool calling, reasoning effort, prompt caching) and recommends config
+- **Model calibration & per-model settings**: `--calibrate MODEL` (with optional `--apply`, or **Recalibrate Model** in Settings) probes a model's real capabilities — context window, tool calling & `tool_mode`, `thinking_start_mode`, `reasoning_effort`, `preserve_reasoning`, prompt caching, `stop` tokens, OpenRouter Responses API, and VLM vision — and recommends config. Per-model LLM parameters (`top_k`, `top_p`, `temperature`, `context_limit`, `thinking_start_mode`, `tool_mode`, etc.) are automatically saved by model name and restored whenever you switch models
 - **3-tier prompt caching**: system prompt + tool definitions, stable file blocks, project understanding — plus optional cache refresh on compaction
 - **Tool use**: filesystem read/edit/write, sandboxed bash, Python execution, function-level surgical edits for Python files, todo tracking, subagents — all with configurable confirmation
 - **Category-based bash permissions**: deny, require-confirmation, or auto-approve bash by operation category (e.g. always approve read-only filesystem ops)
-- **Configurable sidebar**: live panels for model, status, primer, tokens, speed, context, temperature, cache, cost, sysinfo, reasoning effort, and MCP server state
-- **Reasoning effort**: click the panel to cycle through reasoning levels for supported models; `preserve_reasoning` controls whether thoughts persist in context
-- **Two terminal interfaces**: full-screen Textual TUI (default) or a lightweight, scrollback-native ANSI mode (`--ansi` or `ui.mode: ansi`) with native terminal selection, history, and zero alt-screen flicker
+- **Configurable sidebar**: live panels for model, status, primer, tokens, speed, context, temperature, cache, cost, sysinfo, reasoning effort, MCP server state, memory associations, skills, todos, and debug diagnostics — toggle panels and layout under **Settings (`Ctrl+T`) → UI & Panels**
+- **Reasoning effort**: click the panel to cycle through reasoning levels for supported models; control whether thoughts persist in context under **Settings (`Ctrl+T`) → LLM → Preserve Reasoning in Context**
+- **Built-in skills & themes**: activate prompt skills via slash commands (`/review`, `/py-style`, `/textual`, `/caveman`, `/seo-audit`, `/normal` to clear) and switch Textual color themes live with `/theme`
+- **Two terminal interfaces**: full-screen Textual TUI (default) or a lightweight, scrollback-native ANSI mode (`--ansi`, or **Settings (`Ctrl+T`) → UI & Panels → Interface Mode**) with native terminal selection, history, and zero alt-screen flicker
 - **Web observability**: optional `--web` mode exposes a FastAPI dashboard on localhost (install with the `web` extra)
-- **Visual VLM mode** (opt-in): render the system prompt, compacted history, large tool outputs, or user prompts as 1-bit binary images for vision-language models
+- **Visual VLM mode** (opt-in): render the system prompt, compacted history, large tool outputs, or user prompts as 8-bit grayscale PNG images for vision-language models (enable under **Settings (`Ctrl+T`) → LLM → Visual VLM Optimizations**)
 - **Event-driven architecture**: decoupled event bus with Subscription classes for clean lifecycle management
 - **Custom system prompt**: drop a `system.md` in your project root to override the default agent instructions
 
@@ -78,7 +79,19 @@ ln -s ~/.dendrophis/.venv/bin/dendrophis ~/.local/bin/dendrophis
 
 ## Configuration
 
-On first run, dendrophis writes a default config to `~/.config/dendrophis/config.yaml`. Edit it to set your API key and model:
+On first run, dendrophis writes a default config to `~/.config/dendrophis/config.yaml` and prompts for an API key if none is set.
+
+Press **`Ctrl+T`** anytime in the TUI to open **Settings** and change configuration live (save with **`Ctrl+S`**):
+
+- **LLM** — Base URL, API key, model, subagent model overrides, **Recalibrate Model**, reasoning & tool format, context limit slider, sampling parameters, and Visual VLM toggles
+- **UI & Panels** — Interface Mode (`tui` / `ansi`), sidebar position & width, panel checkboxes, and custom colors
+- **Caching** — Prompt caching tiers, stable turn thresholds, and **Primer Feature Enabled**
+- **General & Tools** — System prompt, memory DB & embeddings settings, session retention, and parallel tool execution
+- **MCP Servers** — Add, edit, enable/disable, or delete stdio and HTTP MCP servers
+- **Permissions** — Per-tool and per-bash-category allow / confirm / deny rules
+- **Advanced (YAML)** — Direct YAML editor with validation and revert, plus a config file switcher at the top
+
+If you prefer configuring via file (or use `--ansi` / `--config`), the YAML structure looks like:
 
 ```yaml
 llm:
@@ -93,14 +106,14 @@ llm:
   max_tokens: 4096
   temperature: 0.2
   top_k: null
-  top_p: null
+  top_p: 0.95
   reasoning_effort: null    # low / medium / high / none for thinking models
   thinking_start_mode: null # "text", "thinking", or null = auto
   preserve_reasoning: "always"  # always / current / never
   tool_mode: "auto"         # auto (XML for local) / native / xml
 ```
 
-A full annotated template is in `dendrophis/config/defaults.py`, and ready-made provider examples live in `configs/` (openrouter, llama, gemma, lmstudio, mlx, omlx, venice, cloudflare, mlc, codestral).
+A full annotated template is in `dendrophis/config/defaults.py`, and ready-made provider examples live in `configs/` (cloudflare, codestral, gemma, lithos, llama, lmstudio, splash).
 
 You can also pass `--config path/to/config.yaml` or `--model model-name` at runtime.
 
@@ -145,7 +158,7 @@ llm:
 
 ### MCP servers
 
-Declare Model Context Protocol servers under `mcp_servers`. Each entry is either a stdio server (`command` + `args`) or an HTTP server (`url`):
+Add and toggle Model Context Protocol servers under **Settings (`Ctrl+T`) → MCP Servers** (`+ Add MCP Server`), or declare them in YAML under `mcp_servers`. Each entry is either a stdio server (`command` + `args`) or an HTTP server (`url`):
 
 ```yaml
 mcp_servers:
@@ -163,8 +176,9 @@ Connected servers' tools appear alongside the builtins, and the `mcp_status` sid
 ```
 dendrophis [--config PATH] [--model MODEL] [--session ID_OR_PATH] [--fork ID_OR_NAME]
 
-# List saved sessions
+# List saved sessions or forks
 dendrophis --list-sessions
+dendrophis --list-forks
 
 # Resume a previous session by short ID, full ID, fork name, or file path
 dendrophis --session a3f2b1c9
@@ -175,14 +189,17 @@ dendrophis --fork a3f2b1c9
 # Model discovery & calibration
 dendrophis --list-models
 dendrophis --calibrate MODEL          # probe real capabilities
+dendrophis --calibrate MODEL --apply  # probe & write recommendations to active config
 dendrophis --model-info MODEL         # show calibrated capabilities
 dendrophis --model-config MODEL       # show recommended config
 dendrophis --calibrate MODEL --force  # re-calibrate
 
-# Interface modes & observability
+# Diagnostics & interface modes
+dendrophis --doctor                   # check config, LLM, embeddings, and memory DB
 dendrophis --ansi                     # lightweight scrollback-native ANSI REPL
 dendrophis --tui                      # force full-screen Textual TUI
-dendrophis --debug                    # verbose tool execution logging
+dendrophis --debug                    # debug mode + verbose tool execution logging
+dendrophis --log                      # verbose tool execution logging
 dendrophis --no-parallel-tools        # run tools sequentially
 dendrophis --web --web-port 9320      # launch with web observability (needs web extra)
 dendrophis --version
@@ -192,9 +209,9 @@ Sessions are saved automatically on exit to `~/.config/dendrophis/sessions/` as 
 
 ### Project Primer
 
-Dendrophis can remember your project across sessions. The feature is off by default — enable it with `caching.pr_enabled: true`. Once enabled, the primer updates automatically: when the model starts work on a task it calls the `save_primer` tool, which tracks the key files involved and kicks off a background "scout" refresh that generates a per-file summary and a short project narrative. Re-saving is idempotent — unchanged files are not re-scouted.
+Dendrophis can remember your project across sessions. The feature is off by default — toggle **Primer Feature Enabled** under **Settings (`Ctrl+T`) → Caching** and save (`Ctrl+S`). Once enabled, the primer auto-saves on the first file mutation in a session, tracking the referenced/modified files and kicking off a background "scout" refresh that generates per-file summaries and a short project narrative. Re-saving is idempotent — unchanged files are not re-scouted.
 
-On subsequent sessions, the primer loads automatically — you'll see a manifest of tracked files with their summaries (full file contents are read on demand). Use `/load-primer` to see the current status.
+On subsequent sessions, the primer loads automatically — you'll see a manifest of tracked files with their summaries (full file contents are read on demand). Click the **Primer** sidebar panel in the TUI to inspect or manage tracked files and trigger a refresh, or use `/fresh` to start a chat without injecting the primer.
 
 Primers are stored in `~/.config/dendrophis/primers/` and use content hashing to detect file edits made outside Dendrophis. Stale files are re-scouted automatically on the next primer save.
 

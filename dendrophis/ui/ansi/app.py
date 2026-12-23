@@ -24,6 +24,7 @@ from dendrophis.events import (
     CompactionCompletedEvent,
     CompactionFailedEvent,
     CompactionStartedEvent,
+    ContextUpdatedEvent,
     EditApprovalEvent,
     EditProposalEvent,
     ErrorEvent,
@@ -41,6 +42,7 @@ from dendrophis.events import (
     SubagentTaskFinishedEvent,
     SubagentTaskStartedEvent,
     TextDeltaEvent,
+    ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
     ToolConfirmationResponseEvent,
     ToolExecutionStartedEvent,
@@ -186,6 +188,7 @@ class AnsiApp(AnsiCommands):
         )
 
         self._approval_lock = asyncio.Lock()
+        self._cancelled_confirmation_ids: set[str] = set()
         self._startup_info_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._tag_filter = _StreamTagFilter()
@@ -379,12 +382,28 @@ class AnsiApp(AnsiCommands):
                 # (in place, replacing any stale copy from the saved session).
                 self._session.load_project_primer()
                 self._session.inject_primer_files()
+                self._event_bus.publish(
+                    ContextUpdatedEvent(
+                        token_count=self._session.context.token_count,
+                        token_pct=self._session.context.token_pct,
+                        turn_count=self._session.context.get_turn_count(),
+                        full_chat_restored=False,
+                    )
+                )
             else:
                 self._error(f"Failed to load session: {self._session_path}")
         else:
             primer_info = self._session.load_project_primer()
             if primer_info:
                 self._session.inject_primer_files()
+                self._event_bus.publish(
+                    ContextUpdatedEvent(
+                        token_count=self._session.context.token_count,
+                        token_pct=self._session.context.token_pct,
+                        turn_count=self._session.context.get_turn_count(),
+                        full_chat_restored=False,
+                    )
+                )
                 self._info(
                     f"Primer loaded: {primer_info['project_name']} "
                     f"({primer_info['file_count']} file(s), manifest injected)"
@@ -823,9 +842,14 @@ class AnsiApp(AnsiCommands):
             return False
         return answer in ("y", "yes")
 
+    @listen
+    def _on_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
+        self._cancelled_confirmation_ids.add(event.request_id)
+
     async def _request_approval(
         self,
         *,
+        request_id: str | None = None,
         title: str,
         subtitle: str = "",
         body_text: str,
@@ -840,18 +864,33 @@ class AnsiApp(AnsiCommands):
         transient-line handling, and response publishing can never drift between
         tool/edit/write/append/exec proposals.
         """
+        if request_id is not None and request_id in self._cancelled_confirmation_ids:
+            self._cancelled_confirmation_ids.discard(request_id)
+            return
         async with self._approval_lock:
+            if request_id is not None and request_id in self._cancelled_confirmation_ids:
+                self._cancelled_confirmation_ids.discard(request_id)
+                return
             self._close_active_stream_block()
             self._clear_transient()
             self._writeln(f"\n{YELLOW}{BOLD}{title}:{RESET} {CYAN}{subtitle}{RESET}")
             render_syntax_block(body_text, lexer_name, self._out, line_numbers=show_line_numbers)
             approved = await self._ask_yes_no(prompt_label)
             self._render_in_flight_tools_transient()
+            if request_id is not None and request_id in self._cancelled_confirmation_ids:
+                self._cancelled_confirmation_ids.discard(request_id)
+                return
             self._event_bus.publish(response_factory(approved))
 
     @listen
     async def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
+        if event.request_id in self._cancelled_confirmation_ids:
+            self._cancelled_confirmation_ids.discard(event.request_id)
+            return
         async with self._approval_lock:
+            if event.request_id in self._cancelled_confirmation_ids:
+                self._cancelled_confirmation_ids.discard(event.request_id)
+                return
             self._close_active_stream_block()
             self._clear_transient()
             reason = event.reason or explain_confirmation(self._session.config, event.tool_name, event.arguments)
@@ -864,11 +903,15 @@ class AnsiApp(AnsiCommands):
             render_syntax_block(preview_body[:4000], lexer_name, self._out, line_numbers=True)
             approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
             self._render_in_flight_tools_transient()
+            if event.request_id in self._cancelled_confirmation_ids:
+                self._cancelled_confirmation_ids.discard(event.request_id)
+                return
             self._event_bus.publish(ToolConfirmationResponseEvent(request_id=event.request_id, approved=approved))
 
     @listen
     async def _on_edit_proposal(self, event: EditProposalEvent) -> None:
         await self._request_approval(
+            request_id=event.request_id,
             title="Edit Proposal",
             subtitle=event.file_path,
             body_text=event.diff,
@@ -881,6 +924,7 @@ class AnsiApp(AnsiCommands):
     @listen
     async def _on_write_proposal(self, event: WriteProposalEvent) -> None:
         await self._request_approval(
+            request_id=event.request_id,
             title="Write Proposal (new file)",
             subtitle=event.file_path,
             body_text=event.content,
@@ -892,6 +936,7 @@ class AnsiApp(AnsiCommands):
     @listen
     async def _on_append_proposal(self, event: AppendProposalEvent) -> None:
         await self._request_approval(
+            request_id=event.request_id,
             title="Append Proposal",
             subtitle=event.file_path,
             body_text=event.content,
@@ -903,6 +948,7 @@ class AnsiApp(AnsiCommands):
     @listen
     async def _on_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
         await self._request_approval(
+            request_id=event.request_id,
             title="Python Execution Proposal",
             body_text=event.code,
             lexer_name="python",
@@ -912,7 +958,13 @@ class AnsiApp(AnsiCommands):
 
     @listen
     async def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
+        if event.request_id in self._cancelled_confirmation_ids:
+            self._cancelled_confirmation_ids.discard(event.request_id)
+            return
         async with self._approval_lock:
+            if event.request_id in self._cancelled_confirmation_ids:
+                self._cancelled_confirmation_ids.discard(event.request_id)
+                return
             self._close_active_stream_block()
             self._clear_transient()
 

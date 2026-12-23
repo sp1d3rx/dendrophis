@@ -32,6 +32,7 @@ from dendrophis.events.types import (
     PrimerLoadedEvent,
     ReasoningDeltaEvent,
     RetryEvent,
+    SessionResetEvent,
     StatsUpdatedEvent,
     StreamingFinishedEvent,
     StreamingStartedEvent,
@@ -229,6 +230,7 @@ class EventBridge:
             (FileCreatedEvent, self._handle_file_created),
             (FileModifiedEvent, self._handle_file_modified),
             # Session, stats, context & compaction events
+            (SessionResetEvent, self._handle_session_reset),
             (ModelSwitchedEvent, self._handle_model_switched),
             (MessageSentEvent, self._handle_message_sent),
             (StatsUpdatedEvent, self._handle_stats_updated),
@@ -710,6 +712,24 @@ class EventBridge:
                 "level": "success",
             },
         )
+        cancelled_entries: list[dict[str, Any]] = []
+        with self._state_lock:
+            for node_id, node_data in self._subagents.items():
+                if node_id != "dendrophis-core" and node_data.get("status") in ("executing", "thinking"):
+                    node_data["status"] = "idle"
+                    node_data["task"] = "Completed"
+            for execution_entry in self._tool_executions:
+                if execution_entry.get("status") == "running":
+                    execution_entry["status"] = "cancelled"
+                    cancelled_entries.append(dict(execution_entry))
+        for cancelled_entry in cancelled_entries:
+            self.broadcast(
+                "TOOL_TIMELINE",
+                {
+                    "execution": cancelled_entry,
+                    "action": "upsert",
+                },
+            )
         self._update_agent_status("dendrophis-core", "idle", task="Waiting for input")
 
     def _handle_reasoning(self, event: ReasoningDeltaEvent) -> None:
@@ -969,6 +989,17 @@ class EventBridge:
             if extracted_diff:
                 matched_entry["diff"] = extracted_diff[:8000]
             execution_snapshot = dict(matched_entry)
+            tool_node_id = f"subagent-{event.name}"
+            if tool_node_id in self._subagents:
+                self._subagents[tool_node_id]["status"] = "idle"
+                self._subagents[tool_node_id]["task"] = "Completed" if level == "success" else "Failed"
+                subagent_snapshot = {
+                    "agents": [dict(agent_info) for agent_info in self._subagents.values()],
+                    "active_agent": "dendrophis-core",
+                    "action": "update",
+                }
+            else:
+                subagent_snapshot = None
 
         self.broadcast(
             "THOUGHT_LOG",
@@ -986,6 +1017,8 @@ class EventBridge:
                 "action": "upsert",
             },
         )
+        if subagent_snapshot is not None:
+            self.broadcast("SUBAGENT_STATE", subagent_snapshot)
 
         # File system tracking for all Dendrophis and legacy file tools
         if event.name in _FILE_TOOL_ACTIONS:
@@ -1288,6 +1321,8 @@ class EventBridge:
             self._session_stats["model"] = event.model_id
             if event.context_window:
                 self._session_stats["context_limit"] = event.context_window
+                context_tokens = int(self._session_stats.get("context_tokens", 0) or 0)
+                self._session_stats["context_pct"] = round((context_tokens / event.context_window) * 100.0, 1)
             stats_snapshot = dict(self._session_stats)
         self.broadcast("SESSION_STATS", stats_snapshot)
         self.broadcast(
@@ -1308,6 +1343,52 @@ class EventBridge:
             },
         )
 
+    def _reset_session_visual_state(self) -> None:
+        """Clear session-scoped transient graphs, timelines, files, and stats."""
+        self._reset_stream_buffers()
+        with self._state_lock:
+            self._tracked_files.clear()
+            self._file_details.clear()
+            self._tool_executions.clear()
+            self._active_tool_id = None
+            self._subagents = {
+                "dendrophis-core": {
+                    "id": "dendrophis-core",
+                    "name": "Dendrophis Root",
+                    "kind": "root",
+                    "status": "active",
+                    "task": "Coordinator",
+                    "parent": None,
+                    "calls": 0,
+                }
+            }
+            self._session_stats["prompt_tokens"] = 0
+            self._session_stats["completion_tokens"] = 0
+            self._session_stats["cached_tokens"] = 0
+            self._session_stats["cache_hit_pct"] = 0.0
+            self._session_stats["total_cost_usd"] = 0.0
+            self._session_stats["tokens_per_sec"] = 0.0
+            self._session_stats["time_to_first_token"] = 0.0
+            self._session_stats["context_tokens"] = 0
+            self._session_stats["context_pct"] = 0.0
+            self._session_stats["turn_count"] = 0
+            self._session_stats["compactions_count"] = 0
+            self._session_stats["tokens_reclaimed"] = 0
+            self._session_stats["todos"] = []
+            stats_snapshot = dict(self._session_stats)
+            subagent_snapshot = {
+                "agents": [dict(agent_info) for agent_info in self._subagents.values()],
+                "active_agent": "dendrophis-core",
+                "action": "init",
+            }
+        self.broadcast("SUBAGENT_STATE", subagent_snapshot)
+        self.broadcast("FILESYSTEM_CHANGE", {"files": {}, "details": {}, "action": "init"})
+        self.broadcast("TOOL_TIMELINE", {"executions": [], "action": "init"})
+        self.broadcast("SESSION_STATS", stats_snapshot)
+
+    def _handle_session_reset(self, event: SessionResetEvent) -> None:
+        self._reset_session_visual_state()
+
     def _handle_stats_updated(self, event: StatsUpdatedEvent) -> None:
         with self._state_lock:
             self._session_stats["prompt_tokens"] = event.prompt_tokens
@@ -1318,6 +1399,8 @@ class EventBridge:
             self._session_stats["time_to_first_token"] = round(float(event.time_to_first_token), 2)
             if event.prompt_tokens > 0:
                 self._session_stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
+            else:
+                self._session_stats["cache_hit_pct"] = 0.0
             stats_snapshot = dict(self._session_stats)
         self.broadcast("SESSION_STATS", stats_snapshot)
 
@@ -1328,10 +1411,14 @@ class EventBridge:
             self._session_stats["cached_tokens"] = event.cached_tokens
             if event.prompt_tokens > 0:
                 self._session_stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
+            else:
+                self._session_stats["cache_hit_pct"] = 0.0
             stats_snapshot = dict(self._session_stats)
         self.broadcast("SESSION_STATS", stats_snapshot)
 
     def _handle_context_updated(self, event: ContextUpdatedEvent) -> None:
+        if getattr(event, "full_chat_restored", False):
+            self._reset_session_visual_state()
         with self._state_lock:
             self._session_stats["context_tokens"] = event.token_count
             self._session_stats["context_pct"] = round(float(event.token_pct) * 100.0, 1)

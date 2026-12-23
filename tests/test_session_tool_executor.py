@@ -853,15 +853,20 @@ async def test_cancel_cleans_all_pending_confirmations_and_skips_parallel_approv
     ]
     execute_task = asyncio.create_task(executor.execute(tool_calls))
 
-    while len([event for event in events_list if isinstance(event, ToolConfirmationRequestEvent)]) < 2:
+    while len([event for event in events_list if isinstance(event, ToolConfirmationRequestEvent)]) < 1:
         await asyncio.sleep(0.01)
 
+    # Confirmations are emitted sequentially so UI modals never stack: only the
+    # first pending tool is prompted while awaiting user action.
     requested_ids = {event.request_id for event in events_list if isinstance(event, ToolConfirmationRequestEvent)}
-    assert len(requested_ids) == 2
+    assert len(requested_ids) == 1
 
     cancel_flag.set()
     await asyncio.wait_for(execute_task, timeout=5.0)
 
+    # Second confirmation was never emitted after cancellation.
+    all_requested_ids = {event.request_id for event in events_list if isinstance(event, ToolConfirmationRequestEvent)}
+    assert all_requested_ids == requested_ids
     cancelled_ids = {event.request_id for event in events_list if isinstance(event, ToolConfirmationCancelledEvent)}
     assert cancelled_ids == requested_ids
     assert pending_confirmations == {}

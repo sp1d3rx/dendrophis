@@ -89,6 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force re-calibration (use with --calibrate)",
     )
     parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write calibrated LLM recommendations to the active config YAML (use with --calibrate)",
+    )
+    parser.add_argument(
         "-d",
         "--debug",
         action="store_true",
@@ -394,27 +399,64 @@ def _print_doctor_results(results: list[tuple[str, bool, str]]) -> None:
     print()
 
 
-def _cmd_calibrate(model_id: str, config_path: str | None = None, force: bool = False) -> None:
-    """Calibrate a model and display results."""
+def _cmd_calibrate(
+    model_id: str,
+    config_path: str | None = None,
+    force: bool = False,
+    apply_config: bool = False,
+) -> None:
+    """Calibrate a model, display results, and optionally update the active config YAML."""
     if config_path:
         os.environ["DENDROPHIS_CONFIG"] = config_path
 
-    from dendrophis.llm.calibration import calibrate_model
+    from dendrophis.config.loader import ConfigLoader
+    from dendrophis.llm.calibration import (
+        apply_recommended_config_to_loader,
+        calibrate_model,
+        format_yaml_scalar,
+    )
+
+    loader: ConfigLoader | None = None
+    try:
+        loader = ConfigLoader.load(config_path=config_path).loader
+    except Exception as load_error:
+        if config_path or apply_config:
+            print(f"Error loading config: {load_error}", file=sys.stderr)
+            sys.exit(1)
 
     async def run() -> None:
         try:
             capabilities = await calibrate_model(
                 model_id=model_id,
+                base_url=loader.config.llm.base_url if loader is not None else "",
+                api_key=loader.config.llm.api_key if loader is not None else "",
                 force=force,
             )
             print(capabilities)
 
             recommended = capabilities.get_recommended_config()
             if recommended:
-                print("\nRecommended overrides:")
+                target_label = f" (target: {loader.path})" if loader is not None else ""
+                print(f"\nRecommended llm overrides{target_label}:")
                 for key, value in recommended.items():
                     if not key.startswith("_"):
-                        print(f"  {key}: {value}")
+                        print(f"  {key}: {format_yaml_scalar(value)}")
+
+            if apply_config and loader is not None:
+                from dendrophis.llm.calibration import diff_calibration_changes, format_calibration_changes
+
+                if loader.config.llm.model != model_id:
+                    loader.switch_model_profile(model_id, persist=False)
+                raw_llm = loader._raw.get("llm") if isinstance(loader._raw.get("llm"), dict) else {}
+                yaml_changes = diff_calibration_changes(capabilities, raw_llm)
+                applied = apply_recommended_config_to_loader(capabilities, loader)
+                if yaml_changes:
+                    changes_text = format_calibration_changes(yaml_changes)
+                    print(f"\nUpdated {loader.path} (model: {model_id}): {changes_text}")
+                elif applied:
+                    print(f"\n{loader.path} already matches calibrated settings for {model_id}")
+                else:
+                    print(f"\nNo settings needed updating in {loader.path}")
         except Exception as error:
             logger.error("Error calibrating model: %s", error, exc_info=True)
             print(f"Error: {error}", file=sys.stderr)
@@ -428,17 +470,29 @@ def _cmd_list_models(config_path: str | None = None) -> None:
     if config_path:
         os.environ["DENDROPHIS_CONFIG"] = config_path
 
+    from dendrophis.config.loader import ConfigLoader
     from dendrophis.llm.calibration import (
         ModelOverrideStore,
         format_model_list,
         list_available_models,
     )
 
+    loader: ConfigLoader | None = None
+    try:
+        loader = ConfigLoader.load(config_path=config_path).loader
+    except Exception as load_error:
+        if config_path:
+            print(f"Error loading config: {load_error}", file=sys.stderr)
+            sys.exit(1)
+
     store = ModelOverrideStore()
 
     async def run() -> None:
         try:
-            models = await list_available_models()
+            models = await list_available_models(
+                base_url=loader.config.llm.base_url if loader is not None else "",
+                api_key=loader.config.llm.api_key if loader is not None else "",
+            )
             print(format_model_list(models, store))
         except Exception as error:
             logger.error("Error listing models: %s", error, exc_info=True)
@@ -497,7 +551,7 @@ def main() -> None:
         sys.exit(0)
 
     if args.calibrate:
-        _cmd_calibrate(args.calibrate, config_path=args.config, force=args.force)
+        _cmd_calibrate(args.calibrate, config_path=args.config, force=args.force, apply_config=args.apply)
         sys.exit(0)
 
     if args.list_models:
@@ -530,6 +584,9 @@ def main() -> None:
         sys.exit(1)
     if args.model:
         loader.config.llm.model = args.model
+        saved_model_profile = loader.config.llm.model_settings.get(args.model)
+        if isinstance(saved_model_profile, dict) and saved_model_profile:
+            loader.config.llm.apply_model_settings(saved_model_profile)
 
     if args.debug or args.log:
         os.environ["DENDROPHIS_TOOL_LOG"] = "1"

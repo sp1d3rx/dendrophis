@@ -115,23 +115,21 @@ class SessionEventHandler:
     @listen
     def _on_temperature_change_request(self, event: TemperatureChangeRequest) -> None:
         """Handle temperature change request from UI."""
-        config = self._config_loader.config
-        config.llm.temperature = event.temperature
-        self._llm._config = config.llm
+        self._session.config.llm.temperature = event.temperature
+        self._llm._config = self._session.config.llm
         if "llm" in self._config_loader._raw:
-            self._config_loader._raw["llm"]["temperature"] = event.temperature
-            self._config_loader.save()
+            self._config_loader.set_llm_value("temperature", event.temperature)
+            self._session._config_mtime = self._session._current_config_mtime()
         self._emit(TemperatureChangedEvent(temperature=event.temperature))
 
     @listen
     def _on_reasoning_effort_change_request(self, event: ReasoningEffortChangeRequest) -> None:
         """Handle reasoning effort change request from UI."""
-        config = self._config_loader.config
-        config.llm.reasoning_effort = event.reasoning_effort
-        self._llm._config = config.llm
+        self._session.config.llm.reasoning_effort = event.reasoning_effort
+        self._llm._config = self._session.config.llm
         if "llm" in self._config_loader._raw:
-            self._config_loader._raw["llm"]["reasoning_effort"] = event.reasoning_effort
-            self._config_loader.save()
+            self._config_loader.set_llm_value("reasoning_effort", event.reasoning_effort)
+            self._session._config_mtime = self._session._current_config_mtime()
         self._emit(ReasoningEffortChangedEvent(reasoning_effort=event.reasoning_effort))
 
     @listen
@@ -193,12 +191,8 @@ class SessionEventHandler:
     @listen
     def _on_config_change_request(self, event: ConfigChangeRequest) -> None:
         """Handle generic config change request from UI."""
-        if "llm" not in self._config_loader._raw:
-            self._config_loader._raw["llm"] = {}
-        self._config_loader._raw["llm"][event.key] = event.value
-        self._config_loader.save()
-        self._session.config = self._config_loader.config
-        self._llm._config = self._config_loader.config.llm
+        self._config_loader.set_llm_value(event.key, event.value)
+        self._session.apply_loaded_config(external=False)
 
     @listen
     def _on_cancel_streaming_request(self, event: CancelStreamingRequest) -> None:

@@ -188,23 +188,22 @@ class SessionToolExecutor:
             single_result = self._make_error_result(tool_call, error_message)
             results_by_index[call_index] = single_result
 
-        # Wait for confirmation responses (woken by respond_to_confirmation, no polling)
+        # Wait for confirmation responses sequentially so UI frontends never stack
+        # concurrent confirmation modals or fight over stdin.
         if pending_approvals:
             self._ensure_cancel_watcher()
+        active_request_identifier: str | None = None
         try:
-            for approval_index, (call_index, tool_call, request_identifier) in enumerate(pending_approvals):
+            for call_index, tool_call, reason in pending_approvals:
                 if self._cancel_flag.is_set():
-                    for _remaining_call_index, _remaining_call, remaining_request_id in pending_approvals[
-                        approval_index:
-                    ]:
-                        self._cancel_pending_confirmation(remaining_request_id)
                     break
 
-                approved = await self._wait_for_confirmation(request_identifier)
+                active_request_identifier = self._emit_confirmation_request(tool_call, reason)
+                approved = await self._wait_for_confirmation(active_request_identifier)
+                active_request_identifier = None
 
                 if approved is None:
                     # Timeout or cancellation
-                    self._pending_confirmations.pop(request_identifier, None)
                     # Plain message: _make_error_result performs the JSON encoding.
                     # (Passing a pre-encoded '{"error": ...}' string here used to
                     # double-encode it into {"error": "{\\"error\\": ...}"}.)
@@ -215,18 +214,19 @@ class SessionToolExecutor:
                     )
                     single_result = self._make_error_result(tool_call, error_text)
                     results_by_index[call_index] = single_result
+                    if self._cancel_flag.is_set():
+                        break
                 elif not approved:
                     single_result = self._make_error_result(tool_call, "Tool execution rejected by user")
                     results_by_index[call_index] = single_result
                 else:
                     approved_tools.append((call_index, tool_call, False))
         except asyncio.CancelledError:
-            for _remaining_call_index, _remaining_call, remaining_request_id in pending_approvals:
-                if (
-                    remaining_request_id in self._confirmation_futures
-                    or remaining_request_id in self._pending_confirmations
-                ):
-                    self._cancel_pending_confirmation(remaining_request_id)
+            if active_request_identifier is not None and (
+                active_request_identifier in self._confirmation_futures
+                or active_request_identifier in self._pending_confirmations
+            ):
+                self._cancel_pending_confirmation(active_request_identifier)
             raise
         finally:
             # No more confirmation waits this turn — stop the cancel watcher.
@@ -370,7 +370,11 @@ class SessionToolExecutor:
         pending_approvals: list[tuple[int, Any, str]],
         reason: str = "",
     ) -> None:
-        """Request user confirmation for a tool call."""
+        """Queue a tool call for sequential user confirmation."""
+        pending_approvals.append((call_index, tool_call, reason))
+
+    def _emit_confirmation_request(self, tool_call: Any, reason: str = "") -> str:
+        """Register and emit one ToolConfirmationRequestEvent."""
         request_identifier = str(uuid.uuid4())
         self._pending_confirmations[request_identifier] = True
         self._confirmation_futures[request_identifier] = asyncio.get_running_loop().create_future()
@@ -382,7 +386,7 @@ class SessionToolExecutor:
                 reason=reason,
             )
         )
-        pending_approvals.append((call_index, tool_call, request_identifier))
+        return request_identifier
 
     async def _wait_for_confirmation(self, request_identifier: str) -> bool | None:
         """Wait for a user confirmation response.
@@ -455,15 +459,19 @@ class SessionToolExecutor:
         return bool(getattr(tools_config, "parallel_tools", True))
 
     def _batch_has_self_confirming(self, approved_tools: list[tuple[int, Any, bool]]) -> bool:
-        """True if the batch contains a tool that manages its own interactive confirmation.
+        """True if the batch contains a tool that manages its own interactive UI.
 
-        Interactive confirmations must not overlap, so such batches run sequentially.
+        Interactive confirmations and multiple-choice prompts must not overlap,
+        so such batches run sequentially.
         """
         if not self._tool_registry:
             return False
         for _call_index, tool_call, _silent in approved_tools:
             tool_instance = self._tool_registry.get(tool_call.name)
-            if tool_instance is not None and getattr(tool_instance, "self_confirming", False):
+            if tool_instance is not None and (
+                getattr(tool_instance, "self_confirming", False)
+                or not getattr(tool_instance, "permission_controlled", True)
+            ):
                 return True
         return False
 
@@ -532,6 +540,11 @@ class SessionToolExecutor:
                     return TOOL_EXECUTION_TIMEOUT
         return TOOL_EXECUTION_TIMEOUT
 
+    async def _wait_for_cancel_flag(self) -> None:
+        """Return once the session cancel flag is set."""
+        while not self._cancel_flag.is_set():
+            await asyncio.sleep(POLL_INTERVAL)
+
     async def _execute_single_tool(self, tool_call: Any, silent: bool) -> Any:
         """Execute a single approved tool call."""
         # Emit tool execution started
@@ -569,10 +582,41 @@ class SessionToolExecutor:
         try:
             if self._tool_executor is None:
                 raise ValueError("No tool executor provided")
-            single_result = await asyncio.wait_for(
-                self._tool_executor.execute(tool_call),
-                timeout=timeout_limit,
-            )
+            if self._cancel_flag.is_set():
+                error_details = "Tool execution cancelled"
+                single_result = self._make_error_result(tool_call, error_details)
+            else:
+                execution_task = asyncio.create_task(self._tool_executor.execute(tool_call))
+                cancel_task = asyncio.create_task(self._wait_for_cancel_flag())
+                try:
+                    done_tasks, _pending_tasks = await asyncio.wait(
+                        {execution_task, cancel_task},
+                        timeout=timeout_limit,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if execution_task in done_tasks:
+                        single_result = execution_task.result()
+                    elif cancel_task in done_tasks:
+                        execution_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await execution_task
+                        error_details = "Tool execution cancelled"
+                        single_result = self._make_error_result(tool_call, error_details)
+                    else:
+                        execution_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await execution_task
+                        raise TimeoutError
+                except asyncio.CancelledError:
+                    execution_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await execution_task
+                    raise
+                finally:
+                    if not cancel_task.done():
+                        cancel_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await cancel_task
         except TimeoutError:
             timeout_seconds_integer = int(base_timeout)
             error_details = f"Tool execution timed out after {timeout_seconds_integer} seconds"

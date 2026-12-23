@@ -46,8 +46,9 @@ class CalibrationPromptScreen(ModalScreen[bool]):
             yield Label("[bold]Model Calibration Recommended[/bold]")
             yield Label(
                 f"The model [accent]{escape(self._model_id)}[/accent] has not been calibrated.\n\n"
-                "Calibration detects capability quirks (such as streaming, tool support, "
-                "and prompt caching keys) and configures optimal defaults."
+                "Calibration probes thinking start mode, tool format (native vs XML), "
+                "reasoning preservation, stop tokens, caching, and vision support, then "
+                "applies recommended defaults to your active config YAML."
             )
             with Horizontal():
                 yield Button("Skip", variant="default", id="skip-btn")

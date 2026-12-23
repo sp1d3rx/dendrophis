@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from rich.markup import escape
 
-from dendrophis.events import EventBus, MemoryAssociationEvent, listen
+from dendrophis.events import ContextUpdatedEvent, EventBus, MemoryAssociationEvent, SessionResetEvent, listen
 from dendrophis.memory.association import MemoryAssociationGenerator
 from dendrophis.ui.widgets.panels.base import TextPanel
 
@@ -44,6 +44,17 @@ class MemoryAssociationPanel(TextPanel):
         self._current_association = event
         self._dismissed = False
         self.update_value()
+
+    @listen
+    def _on_session_reset(self, event: SessionResetEvent) -> None:
+        """Clear prior session association on reset."""
+        self.clear()
+
+    @listen
+    def _on_context_updated(self, event: ContextUpdatedEvent) -> None:
+        """Clear prior session association when a different session is loaded."""
+        if getattr(event, "full_chat_restored", False):
+            self.clear()
 
     def render_value(self) -> str:
         """Render the current association with appropriate styling."""

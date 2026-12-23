@@ -98,6 +98,7 @@ class MCPManager:
         self._event_bus = event_bus
         self._sessions: dict[str, MiniMCPClient] = {}
         self._connecting_servers: set[str] = set()
+        self._connect_tasks: dict[str, asyncio.Task[None]] = {}
         self._tasks: list[asyncio.Task[None]] = []
         # Per-server connect failures from the current sync pass, so
         # initialize_servers can report an aggregate outcome without changing
@@ -147,12 +148,17 @@ class MCPManager:
             return
 
         self._tasks = [task for task in self._tasks if not task.done()]
+        self._connect_tasks = {
+            server_name: task for server_name, task in self._connect_tasks.items() if not task.done()
+        }
         self._connect_errors.clear()
         for name, cfg in self.config.mcp_servers.items():
             if not cfg.enabled:
                 self.log(f"MCP server '{name}' is disabled in configuration.")
                 continue
-            self._tasks.append(asyncio.create_task(self._connect_server(name, cfg)))
+            connect_task = asyncio.create_task(self._connect_server(name, cfg))
+            self._connect_tasks[name] = connect_task
+            self._tasks.append(connect_task)
         # Report the aggregate outcome once all per-server connects settle so
         # UI consumers refresh against the final state, not a partial one.
         # _connect_server keeps its log-and-swallow contract; failures are
@@ -168,6 +174,8 @@ class MCPManager:
 
     def _spawn_sync_reporter(self, connect_tasks: list[asyncio.Task]) -> None:
         """Publish McpSyncCompletedEvent once the given connect tasks settle."""
+        if self._sync_reporter_task is not None and not self._sync_reporter_task.done():
+            self._sync_reporter_task.cancel()
 
         async def _report() -> None:
             try:
@@ -183,8 +191,14 @@ class MCPManager:
 
         self._sync_reporter_task = asyncio.create_task(_report())
 
+    @staticmethod
+    def _launch_config_tuple(cfg: Any) -> tuple[str, tuple[str, ...], tuple[tuple[str, str], ...], str | None]:
+        env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
+        return (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+
     async def _connect_server(self, name: str, cfg: Any) -> None:
         self._connecting_servers.add(name)
+        self._launch_configs[name] = self._launch_config_tuple(cfg)
         try:
             if cfg.url:
                 self.log(f"Connecting to MCP server '{name}' via HTTP: {cfg.url}")
@@ -206,6 +220,7 @@ class MCPManager:
             except Exception as error:
                 self.log(f"Failed to connect to MCP server '{name}': {error}")
                 self._connect_errors[name] = str(error)
+                self._launch_configs.pop(name, None)
                 return
 
             previous_client = self._sessions.get(name)
@@ -214,8 +229,7 @@ class MCPManager:
                     await previous_client._connection.close()
 
             self._sessions[name] = client
-            env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
-            self._launch_configs[name] = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+            self._launch_configs[name] = self._launch_config_tuple(cfg)
 
             try:
                 tools = await client.list_tools()
@@ -238,6 +252,9 @@ class MCPManager:
                 self.log(f"Registered MCP tool '{mcp_tool['name']}' from '{name}'")
         finally:
             self._connecting_servers.discard(name)
+            current_task = asyncio.current_task()
+            if self._connect_tasks.get(name) is current_task:
+                self._connect_tasks.pop(name, None)
 
     # Upper bound on a single MCP tool call; servers can hang without failing.
     _EXECUTE_TIMEOUT_SECONDS = 60.0
@@ -285,7 +302,10 @@ class MCPManager:
     async def sync_servers(self) -> None:
         """Synchronize running servers with current configuration."""
         self._tasks = [task for task in self._tasks if not task.done()]
-        active_names = set(self._sessions.keys())
+        self._connect_tasks = {
+            server_name: task for server_name, task in self._connect_tasks.items() if not task.done()
+        }
+        active_names = set(self._sessions.keys()) | set(self._connecting_servers) | set(self._connect_tasks.keys())
         config_names = set(self.config.mcp_servers.keys())
 
         to_stop = []
@@ -297,20 +317,51 @@ class MCPManager:
                 if not cfg.enabled:
                     to_stop.append(name)
                 else:
-                    env_tuple = tuple(sorted(cfg.env.items())) if cfg.env else ()
-                    current_launch = (cfg.command, tuple(cfg.args) if cfg.args else (), env_tuple, cfg.url)
+                    current_launch = self._launch_config_tuple(cfg)
                     if self._launch_configs.get(name) != current_launch:
                         to_stop.append(name)
 
         if to_stop:
+            tasks_to_cancel: list[asyncio.Task[None]] = []
             for name in to_stop:
                 self.log(f"Stopping MCP server '{name}' due to config reload.")
+                self._connect_errors.pop(name, None)
+                pending_connect = self._connect_tasks.pop(name, None)
+                if pending_connect is not None and not pending_connect.done():
+                    pending_connect.cancel()
+                    tasks_to_cancel.append(pending_connect)
+            if tasks_to_cancel:
+                await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
             await asyncio.gather(*(self._cleanup_server(name) for name in to_stop), return_exceptions=True)
 
+        # Drop stale errors for servers no longer configured or disabled.
+        for error_server_name in list(self._connect_errors.keys()):
+            if (
+                error_server_name not in self.config.mcp_servers
+                or not self.config.mcp_servers[error_server_name].enabled
+            ):
+                self._connect_errors.pop(error_server_name, None)
+
+        new_tasks: list[asyncio.Task[None]] = []
         for name, cfg in self.config.mcp_servers.items():
             if cfg.enabled and name not in self._sessions and name not in self._connecting_servers:
+                self._connect_errors.pop(name, None)
                 task = asyncio.create_task(self._connect_server(name, cfg))
+                self._connect_tasks[name] = task
                 self._tasks.append(task)
+                new_tasks.append(task)
+
+        if self._event_bus is not None:
+            if new_tasks:
+                self._spawn_sync_reporter(new_tasks)
+            else:
+                if self._sync_reporter_task is not None and not self._sync_reporter_task.done():
+                    self._sync_reporter_task.cancel()
+                if self._connect_errors:
+                    first_name, first_error = next(iter(self._connect_errors.items()))
+                    self._publish_sync_completed(success=False, error=f"{first_name}: {first_error}")
+                else:
+                    self._publish_sync_completed(success=True)
 
     async def aclose(self) -> None:
         self.log("Closing all MCP servers...")
@@ -326,6 +377,7 @@ class MCPManager:
             task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._connect_tasks.clear()
 
         active_server_names = list(self._sessions.keys())
         if active_server_names:

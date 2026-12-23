@@ -524,8 +524,6 @@ class AssistantMessage(Vertical):
         # No placeholder — create the widget now (e.g. execution started without prior streaming)
         self._freeze_current_segment()
         status = InlineToolStatus(label)
-        if index >= 0:
-            self._tool_status_by_index[index] = status
         if tool_call_id:
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status

@@ -8,7 +8,13 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from dendrophis.events import EventBus, get_event_bus, listen
-from dendrophis.events.types import TodoRequestEvent, TodoUpdatedEvent, WaitingForInputEvent
+from dendrophis.events.types import (
+    ContextUpdatedEvent,
+    SessionResetEvent,
+    TodoRequestEvent,
+    TodoUpdatedEvent,
+    WaitingForInputEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +90,20 @@ class TodoManager:
 
         if updated:
             self._todos = new_todos
+            self._emit_change()
+
+    @listen
+    def _handle_session_reset(self, event: SessionResetEvent) -> None:
+        """Clear todos when starting a fresh session."""
+        if self._todos:
+            self._todos = []
+            self._emit_change()
+
+    @listen
+    def _handle_context_updated(self, event: ContextUpdatedEvent) -> None:
+        """Clear prior session todos when loading a different session."""
+        if getattr(event, "full_chat_restored", False) and self._todos:
+            self._todos = []
             self._emit_change()
 
     def add(self, text: str, request_id: str | None = None) -> None:

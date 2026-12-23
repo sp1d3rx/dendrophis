@@ -348,6 +348,275 @@ def test_override_store_handles_null_entries_and_collections() -> None:
         assert is_param_rejected("valid-model", "reasoning_effort", store=override_store) is False
 
 
+def test_detect_thinking_start_mode_cases() -> None:
+    from dendrophis.llm.calibration import detect_thinking_start_mode
+
+    assert detect_thinking_start_mode("4", "Let me think: 2+2=4") == "text"
+    assert detect_thinking_start_mode("Let me add 2+2.</think>\n4", "") == "thinking"
+    assert detect_thinking_start_mode("step 1<channel|>4", "") == "thinking"
+    assert detect_thinking_start_mode("<think>2+2=4</think>4", "") == "text"
+    assert detect_thinking_start_mode("4", "") == "text"
+    assert detect_thinking_start_mode("", "") is None
+
+
+def test_extract_leaked_stop_tokens() -> None:
+    from dendrophis.llm.calibration import extract_leaked_stop_tokens
+
+    assert extract_leaked_stop_tokens("The answer is 4.<|im_end|>") == ["<|im_end|>"]
+    assert extract_leaked_stop_tokens("done<end_of_turn></s>") == ["<end_of_turn>", "</s>"]
+    assert extract_leaked_stop_tokens("plain response") == []
+
+
+@respx.mock
+@pytest.mark.anyio
+async def test_calibrate_model_detects_thinking_native_tools_and_leaked_stop() -> None:
+    import json
+
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        override_store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("http://localhost:8000/v1/models").respond(
+            status_code=200,
+            json={"data": [{"id": "local-thinker", "context_length": 65536}]},
+        )
+
+        def handle_completion(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if "tools" in body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {"name": "ping", "arguments": '{"value": "ok"}'},
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            messages = body.get("messages", [])
+            if any(isinstance(msg, dict) and "reasoning_content" in msg for msg in messages):
+                return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+            if body.get("max_tokens") == 96:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "2+2 is 4.</think>\n4<|im_end|>",
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+        respx.post("http://localhost:8000/v1/chat/completions").mock(side_effect=handle_completion)
+
+        capabilities = await calibrate_model(
+            model_id="local-thinker",
+            base_url="http://localhost:8000/v1",
+            api_key="local-key",
+            force=True,
+            store=override_store,
+        )
+
+        assert capabilities.thinking_start_mode == "thinking"
+        assert capabilities.supports_tools is True
+        assert capabilities.tool_mode == "native"
+        assert capabilities.preserve_reasoning == "always"
+        assert capabilities.supports_stop is True
+        assert capabilities.recommended_stop == ["<|im_end|>"]
+        recommended = capabilities.get_applicable_llm_settings()
+        assert recommended["thinking_start_mode"] == "thinking"
+        assert recommended["tool_mode"] == "native"
+        assert recommended["preserve_reasoning"] == "always"
+        assert recommended["stop"] == ["<|im_end|>"]
+        assert recommended["context_limit"] == 65536
+
+
+@respx.mock
+@pytest.mark.anyio
+async def test_calibrate_model_xml_fallback_rejected_reasoning_stop_and_openrouter_responses() -> None:
+    import json
+
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        override_store = ModelOverrideStore(path=Path(temporary_directory) / "model_overrides.yaml")
+        respx.get("https://openrouter.ai/api/v1/models").respond(
+            status_code=200,
+            json={"data": [{"id": "vendor/xml-model", "context_length": 32768}]},
+        )
+
+        def handle_completion(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if "tools" in body:
+                return httpx.Response(400, json={"error": {"message": "tools not supported"}})
+            if "stop" in body:
+                return httpx.Response(400, json={"error": {"message": "stop not supported"}})
+            messages = body.get("messages", [])
+            if any(isinstance(msg, dict) and "reasoning_content" in msg for msg in messages):
+                return httpx.Response(400, json={"error": {"message": "unknown field reasoning_content"}})
+            if any(isinstance(msg, dict) and "<tools>" in str(msg.get("content", "")) for msg in messages):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": '<tool_call>{"name": "ping", "arguments": {"value": "ok"}}</tool_call>',
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        respx.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=handle_completion)
+        respx.post("https://openrouter.ai/api/v1/responses").respond(
+            status_code=404,
+            json={"error": {"message": "responses endpoint unavailable"}},
+        )
+
+        capabilities = await calibrate_model(
+            model_id="vendor/xml-model",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="or-key",
+            force=True,
+            store=override_store,
+        )
+
+        assert capabilities.supports_tools is True
+        assert capabilities.tool_mode == "xml"
+        assert "tools" in capabilities.rejected_params
+        assert capabilities.preserve_reasoning == "never"
+        assert "reasoning_content" in capabilities.rejected_params
+        assert capabilities.supports_stop is False
+        assert "stop" in capabilities.rejected_params
+        assert capabilities.use_responses_api is False
+        assert capabilities.thinking_start_mode == "text"
+        applicable = capabilities.get_applicable_llm_settings()
+        assert applicable["tool_mode"] == "xml"
+        assert applicable["preserve_reasoning"] == "never"
+        assert applicable["use_responses_api"] is False
+        assert applicable["stop"] is None
+
+
+def test_apply_recommended_config_targets_active_yaml(tmp_path: Path) -> None:
+    from dendrophis.config.loader import ConfigLoader
+    from dendrophis.llm.calibration import apply_recommended_config_to_loader
+
+    active_yaml = tmp_path / "omlx.yaml"
+    active_yaml.write_text(
+        "llm:\n"
+        "  base_url: http://localhost:8000/v1\n"
+        "  api_key: dummy\n"
+        "  model: local-thinker\n"
+        "  thinking_start_mode: null\n"
+        "  tool_mode: auto\n"
+        "  preserve_reasoning: always\n"
+        "ui:\n"
+        "  mode: tui\n",
+        encoding="utf-8",
+    )
+
+    loader = ConfigLoader.load(config_path=str(active_yaml)).loader
+    capabilities = ModelCapabilities(
+        model_id="local-thinker",
+        provider="local",
+        context_window=65536,
+        supports_reasoning_effort=False,
+        thinking_start_mode="thinking",
+        tool_mode="xml",
+        preserve_reasoning="never",
+        supports_stop=True,
+        recommended_stop=["<|im_end|>"],
+    )
+
+    applied = apply_recommended_config_to_loader(capabilities, loader)
+    assert applied["thinking_start_mode"] == "thinking"
+    assert applied["tool_mode"] == "xml"
+    assert applied["preserve_reasoning"] == "never"
+    assert applied["stop"] == ["<|im_end|>"]
+    assert applied["context_limit"] == 65536
+    assert applied["reasoning_effort"] is None
+
+    reloaded = ConfigLoader.load(config_path=str(active_yaml)).loader
+    assert reloaded.path == active_yaml
+    assert reloaded.config.llm.thinking_start_mode == "thinking"
+    assert reloaded.config.llm.tool_mode == "xml"
+    assert reloaded.config.llm.preserve_reasoning == "never"
+    assert reloaded.config.llm.stop == ["<|im_end|>"]
+    assert reloaded.config.llm.context_limit == 65536
+    assert reloaded.config.ui.mode == "tui"
+
+
+def test_llm_client_uses_calibrated_defaults_when_auto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dendrophis.config.schema import LLMConfig
+    from dendrophis.llm import calibration as calibration_module
+    from dendrophis.llm.client import LLMClient
+
+    override_path = tmp_path / "model_overrides.yaml"
+    monkeypatch.setattr(calibration_module, "OVERRIDE_FILE", override_path)
+    monkeypatch.setattr(calibration_module, "_OVERRIDE_FILE_CACHE", None)
+
+    store = ModelOverrideStore(path=override_path)
+    store.set(
+        ModelCapabilities(
+            model_id="custom-local-model",
+            provider="local",
+            thinking_start_mode="thinking",
+            tool_mode="native",
+            preserve_reasoning="never",
+            supports_stop=True,
+            recommended_stop=["<|im_end|>"],
+            rejected_params=["reasoning_content"],
+        )
+    )
+    store.save()
+
+    client = LLMClient(
+        LLMConfig(
+            base_url="http://localhost:8000/v1",
+            api_key="dummy",
+            model="custom-local-model",
+            thinking_start_mode=None,
+            tool_mode="auto",
+            preserve_reasoning="always",
+            stop=None,
+        )
+    )
+    provider_context = client._make_provider_context()
+    assert provider_context.sse_start_mode == "thinking"
+    assert provider_context.use_xml_tools is False
+
+    payload = client._build_payload(
+        provider_context,
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "reasoning_content": "secret thought"},
+            {"role": "user", "content": "next"},
+        ],
+        tools=None,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+    assert payload["stop"] == ["<|im_end|>"]
+    assistant_messages = [msg for msg in payload["messages"] if msg.get("role") == "assistant"]
+    assert len(assistant_messages) == 1
+    assert "reasoning_content" not in assistant_messages[0]
+
+
 @respx.mock
 @pytest.mark.anyio
 async def test_calibrate_model_preserves_status_code_on_plain_text_400() -> None:
@@ -370,3 +639,140 @@ async def test_calibrate_model_preserves_status_code_on_plain_text_400() -> None
         )
         assert "reasoning_effort" in caps.rejected_params
         assert "Bad Request: unsupported parameter" in caps.test_errors["reasoning_effort"]
+
+
+def test_diff_and_format_calibration_changes() -> None:
+    from dendrophis.llm.calibration import diff_calibration_changes, format_calibration_changes
+
+    capabilities = ModelCapabilities(
+        model_id="local-thinker",
+        provider="local",
+        context_window=262144,
+        thinking_start_mode="thinking",
+        tool_mode="native",
+        preserve_reasoning="always",
+        supports_stop=True,
+    )
+    current_yaml_llm = {
+        "context_limit": 131072,
+        "thinking_start_mode": None,
+        "tool_mode": "auto",
+        "preserve_reasoning": "always",
+    }
+    changes = diff_calibration_changes(capabilities, current_yaml_llm)
+    assert set(changes.keys()) == {"context_limit", "thinking_start_mode", "tool_mode"}
+    assert changes["context_limit"] == (131072, 262144)
+    assert changes["thinking_start_mode"] == (None, "thinking")
+    assert changes["tool_mode"] == ("auto", "native")
+    formatted = format_calibration_changes(changes)
+    assert "thinking_start_mode: null → thinking" in formatted
+    assert "tool_mode: auto → native" in formatted
+    assert "context_limit: 131072 → 262144" in formatted
+    assert "preserve_reasoning" not in formatted
+
+
+def test_local_payload_sets_chat_template_kwargs_enable_thinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local servers (oMLX/mlx-lm/vLLM) receive chat_template_kwargs.enable_thinking from reasoning_effort."""
+    from dendrophis.config.schema import LLMConfig
+    from dendrophis.llm import calibration as calibration_module
+    from dendrophis.llm.client import LLMClient
+
+    override_path = tmp_path / "model_overrides.yaml"
+    monkeypatch.setattr(calibration_module, "OVERRIDE_FILE", override_path)
+    monkeypatch.setattr(calibration_module, "_OVERRIDE_FILE_CACHE", None)
+
+    gemma_on = LLMClient(
+        LLMConfig(
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="dummy",
+            model="gemma-4-31B-it-qat-6bit",
+            reasoning_effort="high",
+        )
+    )
+    payload_on = gemma_on._build_payload(
+        gemma_on._make_provider_context(),
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+    assert payload_on["reasoning_effort"] == "high"
+    assert payload_on["chat_template_kwargs"] == {"enable_thinking": True}
+
+    gemma_off = LLMClient(
+        LLMConfig(
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="dummy",
+            model="gemma-4-31B-it-qat-6bit",
+            reasoning_effort="none",
+        )
+    )
+    payload_off = gemma_off._build_payload(
+        gemma_off._make_provider_context(),
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+    assert payload_off["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Remote provider must NOT receive local-only chat_template_kwargs.
+    remote_client = LLMClient(
+        LLMConfig(
+            base_url="https://openrouter.ai/api/v1",
+            api_key="dummy",
+            model="google/gemma-4-31b-it",
+            reasoning_effort="high",
+        )
+    )
+    payload_remote = remote_client._build_payload(
+        remote_client._make_provider_context(),
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+    assert "chat_template_kwargs" not in payload_remote
+
+    # Rejected chat_template_kwargs in override store suppresses it.
+    store = ModelOverrideStore(path=override_path)
+    store.set(ModelCapabilities(model_id="gemma-4-31B-it-qat-6bit", rejected_params=["chat_template_kwargs"]))
+    store.save()
+    payload_rejected = gemma_on._build_payload(
+        gemma_on._make_provider_context(),
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        enable_cache_control=False,
+        tool_choice="auto",
+    )
+    assert "chat_template_kwargs" not in payload_rejected
+
+
+def test_gemma_sanitize_messages_folds_mid_system_and_drops_empty_assistant() -> None:
+    """Gemma sanitization folds mid-conversation system turns to user and drops empty assistant stubs."""
+    from dendrophis.config.schema import LLMConfig
+    from dendrophis.llm.client import LLMClient
+
+    messages = [
+        {"role": "system", "content": "You are Dendrophis."},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": ""},
+        {"role": "system", "content": "[Memory surfaced: use ruff]"},
+        {"role": "user", "content": "second"},
+    ]
+
+    gemma_client = LLMClient(
+        LLMConfig(base_url="http://127.0.0.1:8000/v1", api_key="dummy", model="gemma-4-31B-it-qat-6bit")
+    )
+    sanitized_gemma = gemma_client._sanitize_messages(messages, is_local=True)
+    assert sanitized_gemma[0]["role"] == "system"
+    assert all(msg["role"] != "system" for msg in sanitized_gemma[1:])
+    assert not any(msg["role"] == "assistant" and not msg.get("content") for msg in sanitized_gemma)
+
+    qwen_client = LLMClient(
+        LLMConfig(base_url="http://127.0.0.1:8000/v1", api_key="dummy", model="Qwen4-35B-A3B-oQ6h-mtp")
+    )
+    sanitized_qwen = qwen_client._sanitize_messages(messages, is_local=True)
+    assert any(msg["role"] == "system" for msg in sanitized_qwen[1:])

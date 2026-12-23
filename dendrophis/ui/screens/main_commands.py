@@ -88,6 +88,16 @@ class MainScreenCommands:
             )
             return
         self.app._update_title()
+        self._session.load_project_primer()
+        self._session.inject_primer_files()
+        self._event_bus.publish(
+            ContextUpdatedEvent(
+                token_count=self._session.context.token_count,
+                token_pct=self._session.context.token_pct,
+                turn_count=self._session.context.get_turn_count(),
+                full_chat_restored=False,
+            )
+        )
         chat.add_system_message(
             f"🍴 Switched to origin session [bold green]{self._session.session_id[:8]}[/bold green] "
             f"({loaded_info.get('message_count', 0)} messages)."
@@ -187,9 +197,13 @@ class MainScreenCommands:
 
         chat.add_user_message(event.text)
         # Start streaming in background - events will update UI
-        self.run_worker(self._session.send_message(event.text), exclusive=True, exit_on_error=False)
+        self._stream_worker = self.run_worker(
+            self._session.send_message(event.text), exclusive=True, exit_on_error=False
+        )
 
     def action_clear_chat(self) -> None:
+        if self._streaming:
+            self.action_interrupt()
         self.query_one(ChatView).clear()
         self._session.reset()
         injection_result = self._session.inject_primer_files()
@@ -224,6 +238,8 @@ class MainScreenCommands:
 
     def _fresh_chat(self) -> None:
         """Clear chat without injecting primer — truly fresh start."""
+        if self._streaming:
+            self.action_interrupt()
         self.query_one(ChatView).clear()
         self._session.reset()
 
@@ -381,7 +397,11 @@ class MainScreenCommands:
             return False
 
         async def _recall_worker() -> None:
-            surfaced_association = await asyncio.to_thread(self._session.recall_memory, argument_text)
+            recall_async = getattr(self._session, "recall_memory_async", None)
+            if callable(recall_async):
+                surfaced_association = await recall_async(argument_text)
+            else:
+                surfaced_association = await asyncio.to_thread(self._session.recall_memory, argument_text)
             if surfaced_association is None:
                 chat.add_system_message("No memories to surface right now.")
             else:

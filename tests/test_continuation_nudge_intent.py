@@ -56,6 +56,14 @@ TRIGGER_CASES = [
     # Per-position exclusion: only the first "check back" match is suppressed;
     # the second "I'll check" still triggers (a whole-pair exclusion would not).
     "I'll check back later; first I'll check the logs",
+    # Trailing present-participle action announcements (Gemma 4 stall pattern).
+    "The smoke failed.\n\nFixing the AttributeError and updating the REPL:",
+    "The method name was wrong.\n\nFixing the method call to match the protocol now.",
+    "Updating engine.py now.",
+    # Coding action verbs right before an edit/patch/commit tool call.
+    "I'll implement the missing method directly in the class. Fix and commit:",
+    "Let me fix the import and patch repl.py",
+    "I'll update engine.py now.",
 ]
 
 NO_TRIGGER_CASES = [
@@ -84,6 +92,9 @@ NO_TRIGGER_CASES = [
     "Things still look good.",
     "My skill test passed",
     "Things will look good.",
+    # Past-tense completed summaries and non-action participle statements must NOT trigger.
+    "Fixed the method call now.",
+    "Fixing bugs in concurrent code is tricky.",
 ]
 
 

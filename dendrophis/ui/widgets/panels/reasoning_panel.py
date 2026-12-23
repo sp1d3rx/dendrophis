@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from dendrophis.events import EventBus, ReasoningEffortChangedEvent, ReasoningEffortChangeRequest, listen
+from dendrophis.events import (
+    ConfigReloadedEvent,
+    EventBus,
+    ReasoningEffortChangedEvent,
+    ReasoningEffortChangeRequest,
+    listen,
+)
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 if TYPE_CHECKING:
@@ -44,6 +50,12 @@ class ReasoningPanel(TextPanel):
     def _on_reasoning_effort_changed(self, event: ReasoningEffortChangedEvent) -> None:
         """Update local state when reasoning effort changes via event bus."""
         self._reasoning_effort = event.reasoning_effort
+        self.update_value()
+
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Sync displayed reasoning effort after config reload or calibration."""
+        self._reasoning_effort = self._session.config.llm.reasoning_effort
         self.update_value()
 
     def render_value(self) -> str:

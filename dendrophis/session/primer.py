@@ -269,6 +269,10 @@ class PrimerManager:
         except Exception as save_error:
             self._log(f"Auto save_primer on mutation failed: {save_error}")
 
+    def reset_capture_flag(self) -> None:
+        """Allow automatic primer capture again for a newly cleared or loaded session."""
+        self._primer_captured = False
+
     def close(self) -> None:
         """Unsubscribe from the event bus. Safe to call multiple times."""
         if self._auto_save_subscription is not None:
@@ -389,7 +393,9 @@ class PrimerManager:
                     self._log(f"Skipping unreadable primer file {relative_path}: {read_error}")
 
             # Path 1: [File: ...] markers in user/assistant messages (from @file autocomplete)
-            for message in self._context.messages:
+            # Scan full-fidelity transcript when available so pruned/compacted reads are retained.
+            scan_messages = getattr(self._context, "transcript", None) or self._context.messages
+            for message in scan_messages:
                 content = message.get("content", "")
                 role = message.get("role", "")
 
@@ -861,7 +867,11 @@ class PrimerManager:
                 file_entry.mtime_ns = stat_info.st_mtime_ns
                 file_entry.size_bytes = stat_info.st_size
             if hash_is_stale:
-                file_entry.content_hash = current_hash
+                # Only advance content_hash when no summary exists yet. If a
+                # summary is present, leave content_hash stale so the next
+                # scout refresh detects the file change and regenerates it.
+                if not file_entry.summary:
+                    file_entry.content_hash = current_hash
                 hash_changed = True
             refreshed += 1
         if refreshed and hash_changed:

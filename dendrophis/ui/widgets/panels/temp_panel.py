@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from dendrophis.events import EventBus, TemperatureChangedEvent, TemperatureChangeRequest, listen
+from dendrophis.events import ConfigReloadedEvent, EventBus, TemperatureChangedEvent, TemperatureChangeRequest, listen
 from dendrophis.ui.widgets.panels.base import TextPanel
 
 if TYPE_CHECKING:
@@ -43,6 +43,12 @@ class TempPanel(TextPanel):
     def _on_temperature_changed(self, event: TemperatureChangedEvent) -> None:
         """Update local state when temperature changes via event bus."""
         self._temperature = event.temperature
+        self.update_value()
+
+    @listen
+    def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        """Sync displayed temperature when config reloads or switches."""
+        self._temperature = self._session.config.llm.temperature
         self.update_value()
 
     def render_value(self) -> str:

@@ -78,6 +78,21 @@ _INTENT_ACTION_VERBS = (
     "create",
     "write",
     "edit",
+    "fix",
+    "update",
+    "patch",
+    "implement",
+    "modify",
+    "replace",
+    "apply",
+    "add",
+    "remove",
+    "delete",
+    "refactor",
+    "restore",
+    "commit",
+    "install",
+    "debug",
     "test",
     "review",
     "examine",
@@ -119,6 +134,30 @@ _INTENT_INTROS = (
 # "I'll check back later; first I'll check the logs" triggers via the second
 # "I'll check" (a whole-pair exclusion would have suppressed both).
 _INTENT_RE = re.compile(rf"\b(?:{'|'.join(_INTENT_INTROS)})\s+(?:{'|'.join(_INTENT_ACTION_VERBS)})\b(?!\s+back\b)")
+
+# Gemma 4 frequently narrates an imminent edit/tool call in a standalone trailing
+# present-participle line ("Fixing the AttributeError...:" or "Fixing the method
+# call now.") and then emits finish_reason="stop" with zero tool calls instead of
+# calling the tool. Match only when the final non-empty line starts with an action
+# participle AND either hands off with a trailing colon or explicitly says "now",
+# keeping false positives on completed summaries ("Fixed ...") at zero.
+_PARTICIPLE_ACTION_VERBS = (
+    "fixing",
+    "updating",
+    "editing",
+    "patching",
+    "writing",
+    "running",
+    "checking",
+    "reading",
+    "applying",
+    "searching",
+    "inspecting",
+    "testing",
+    "creating",
+)
+_PARTICIPLE_LEAD_RE = re.compile(rf"^(?:{'|'.join(_PARTICIPLE_ACTION_VERBS)})\b")
+_NOW_WORD_RE = re.compile(r"\bnow\b")
 
 # --- Truncated tool-call recovery -------------------------------------------------
 # oMLX fails the whole stream with code=incomplete_tool_call when the model's
@@ -247,8 +286,24 @@ class ChatOrchestrator:
 
     def current_model_supports_tools(self) -> bool:
         """Return True if the active model supports tool/function calling."""
-        if self.config.llm.tool_mode in ("xml", "auto"):
+        if self.config.llm.tool_mode == "xml":
             return True
+
+        from dendrophis.llm.calibration import ModelOverrideStore
+
+        calibrated = ModelOverrideStore().get(self.config.llm.model)
+        if self.config.llm.tool_mode == "native":
+            if calibrated is not None:
+                return bool(calibrated.supports_tools and "tools" not in calibrated.rejected_params)
+            return True
+
+        if calibrated is not None:
+            return bool(calibrated.supports_tools or calibrated.tool_mode in ("native", "xml"))
+
+        base_url = self.config.llm.base_url.lower()
+        if "127.0.0.1" in base_url or "localhost" in base_url:
+            return True
+
         current_id = self.config.llm.model
         model_info = self.models_by_id.get(current_id)
         if model_info:
@@ -271,10 +326,21 @@ class ChatOrchestrator:
         """
         if not text:
             return False
-        tail = text.strip().lower()[-200:]
+        stripped_text = text.strip()
+        tail = stripped_text.lower()[-200:]
         # Strip trailing punctuation so "let me read the file." still matches.
         tail = tail.rstrip(".!?;: ")
-        return _INTENT_RE.search(tail) is not None
+        if _INTENT_RE.search(tail) is not None:
+            return True
+
+        # Check for trailing present-participle action announcements ("Fixing ...:"
+        # or "Fixing ... now.") seen when Gemma 4 stops right before a tool call.
+        last_line = stripped_text.splitlines()[-1].strip()
+        last_line_lower = last_line.lower()
+        return bool(
+            _PARTICIPLE_LEAD_RE.match(last_line_lower)
+            and (last_line.endswith(":") or _NOW_WORD_RE.search(last_line_lower) is not None)
+        )
 
     async def _emit_stats_periodically(self) -> None:
         """Periodically emit stats events while streaming."""
@@ -304,8 +370,10 @@ class ChatOrchestrator:
         messages are dropped and one fresh instruction block is appended.
         """
         async with self.compaction_lock:
-            compaction_result = await self.compactor(self.context, self.llm, enable_caching=self.config.caching.enabled)
+            compaction_result = await self.compactor(self.context, self.llm, enable_caching=self.is_caching_enabled())
             if compaction_result.get("compacted"):
+                if self.understanding_detector is not None:
+                    self.understanding_detector.reset()
                 self._restore_active_skill_instructions()
             return compaction_result
 
@@ -331,11 +399,19 @@ class ChatOrchestrator:
         removed_message_count = len(self.context.messages) - len(retained_messages)
         if removed_message_count:
             self.context.messages = retained_messages
+            clear_hashes = getattr(self.context, "clear_read_hashes", None)
+            if callable(clear_hashes):
+                clear_hashes()
             self.context.recalculate_tokens()
 
         skill_instruction_block = self.skill_manager.get_instructions()
         if skill_instruction_block:
-            self.context.append_system(f"[System: Active Skills Instructions]\n{skill_instruction_block}")
+            anchor_text = f"[System: Active Skills Instructions]\n{skill_instruction_block}"
+            working_only = getattr(self.context, "append_system_working_only", None)
+            if callable(working_only):
+                working_only(anchor_text)
+            else:
+                self.context.append_system(anchor_text)
 
     def _record_surface(self, association: MemoryAssociationEvent) -> None:
         """Append one JSONL line per surfaced memory when surface logging is on.
@@ -378,7 +454,14 @@ class ChatOrchestrator:
             or (Path.home() / ".config" / "dendrophis" / "surface_log.jsonl")
         ).expanduser()
 
-    def _record_verdict(self, memory_id: str, verdict: str, reason: str) -> None:
+    def _record_verdict(
+        self,
+        memory_id: str,
+        verdict: str,
+        reason: str,
+        *,
+        session_id: str | None = None,
+    ) -> None:
         """Append one JSONL verdict line when surface logging is on. Never raises.
 
         Second record type of the surface log: the post-turn usefulness verdict
@@ -392,7 +475,7 @@ class ChatOrchestrator:
             verdict_record = {
                 "type": "verdict",
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
-                "session_id": self.session_id,
+                "session_id": session_id if session_id is not None else self.session_id,
                 "memory_id": memory_id,
                 "verdict": verdict,
                 "reason": reason,
@@ -414,26 +497,39 @@ class ChatOrchestrator:
             return
         if not self._surface_log_enabled():
             return
-        # Snapshot: the caller's list keeps growing across turns, and this task
-        # must grade only the memories surfaced by *this* turn.
-        verdict_task = asyncio.create_task(self._evaluate_memory_verdicts(user_text, list(surfaced_memories)))
+        # Snapshot session_id & surfaced memories so subsequent turns/resets/loads
+        # cannot alter what this completed turn records.
+        snapshot_session_id = self.session_id
+        verdict_task = asyncio.create_task(
+            self._evaluate_memory_verdicts(
+                user_text,
+                list(surfaced_memories),
+                session_id=snapshot_session_id,
+                check_cancel_flag=False,
+            )
+        )
         self._memory_verdict_tasks.add(verdict_task)
         verdict_task.add_done_callback(self._memory_verdict_tasks.discard)
 
-    async def _evaluate_memory_verdicts(self, user_text: str, surfaced_memories: list[tuple[str, str]]) -> None:
+    async def _evaluate_memory_verdicts(
+        self,
+        user_text: str,
+        surfaced_memories: list[tuple[str, str]],
+        *,
+        session_id: str | None = None,
+        check_cancel_flag: bool = True,
+    ) -> None:
         """Grade surfaced memories with one cheap non-streaming completion.
 
         Data collection only: verdicts are appended to the surface log as
-        'verdict' records; nothing touches memory scores. A cancelled turn skips
-        entirely; any other failure records 'unknown' verdicts instead of raising.
+        'verdict' records; nothing touches memory scores. Task cancellation
+        (e.g. on shutdown) exits cleanly; any other failure records 'unknown'.
         """
+        if check_cancel_flag and self.cancel_flag.is_set():
+            return
         try:
-            if self.cancel_flag.is_set():
-                return
             verdict_prompt = _build_verdict_prompt(user_text, surfaced_memories)
             result = await self.llm.complete([{"role": "user", "content": verdict_prompt}])
-            if self.cancel_flag.is_set():
-                return
             parsed_verdicts = _parse_memory_verdicts(result.text, surfaced_memories)
         except asyncio.CancelledError:
             return
@@ -443,17 +539,25 @@ class ChatOrchestrator:
                 memory_id: ("unknown", "verdict call failed") for memory_id, _summary in surfaced_memories
             }
         for memory_id, (verdict_value, reason) in parsed_verdicts.items():
-            self._record_verdict(memory_id, verdict_value, reason)
+            self._record_verdict(memory_id, verdict_value, reason, session_id=session_id)
 
     @staticmethod
     def _is_stale_skill_activation(message: Any, active_skill_names: set[str]) -> bool:
-        """True for user messages announcing activation of a still-active skill."""
-        if not isinstance(message, dict) or message.get("role") != "user":
+        """True for superseded skill activation or compaction-reanchored skill instruction messages."""
+        if not isinstance(message, dict):
             return False
+        role = message.get("role")
         content = message.get("content")
-        if not isinstance(content, str) or not content.startswith("[System: Skill '"):
+        if not isinstance(content, str):
             return False
-        quoted_skill_name = content[len("[System: Skill '") :].split("'", 1)[0]
+        if role == "system" and content.startswith("[System: Active Skills Instructions]"):
+            return True
+        if role != "user":
+            return False
+        normalized_content = re.sub(r"^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*", "", content)
+        if not normalized_content.startswith("[System: Skill '"):
+            return False
+        quoted_skill_name = normalized_content[len("[System: Skill '") :].split("'", 1)[0]
         return quoted_skill_name in active_skill_names
 
     async def send_message(self, text: str) -> None:
@@ -589,14 +693,14 @@ class ChatOrchestrator:
             self._emit(StreamingFinishedEvent())
             self._emit(WaitingForInputEvent())
         finally:
+            # Advance verdict cursor even if the turn failed or was cancelled so
+            # memories surfaced during an aborted turn are never graded against a later turn.
+            self._verdict_cursor = len(self.surfaced_memories)
             with self.stream_lock:
                 self._streaming = False
 
     async def _run_completion_loop(self) -> None:
         """Orchestrate the turn loop: stream -> record -> execute tools -> repeat."""
-        tools_schema = (
-            self.tool_registry.all_schema() if self.tool_registry and self.current_model_supports_tools() else None
-        )
         max_consecutive_failures = self.config.tools.max_consecutive_failures
         consecutive_failures = 0
         auto_compaction_failures = 0
@@ -613,6 +717,10 @@ class ChatOrchestrator:
         if user_messages:
             self._emit(MessageSentEvent(message_text=user_messages[-1]))
         while not self.cancel_flag.is_set():
+            # Refresh tool schemas per iteration so mid-turn MCP connects/reloads take effect.
+            tools_schema = (
+                self.tool_registry.all_schema() if self.tool_registry and self.current_model_supports_tools() else None
+            )
             # Deterministic pruning pass first: cheap token recovery (strip
             # historical reasoning traces, collapse old tool outputs to one-line
             # stubs) before paying for an LLM compaction round.
@@ -736,19 +844,11 @@ class ChatOrchestrator:
                 elif isinstance(event, (AuthFailedEvent, ErrorEvent)):
                     if nudge_pending:
                         nudge_pending = False
-                        if self.context.messages and self.context.messages[-1].get("role") == "user":
-                            popped_nudge = self.context.messages.pop()
-                            transcript = getattr(self.context, "transcript", None)
-                            if (
-                                isinstance(transcript, list)
-                                and transcript
-                                and transcript[-1].get("role") == "user"
-                                and transcript[-1].get("content") == popped_nudge.get("content")
-                            ):
-                                transcript.pop()
-                            recalculate = getattr(self.context, "recalculate_tokens", None)
-                            if callable(recalculate):
-                                recalculate()
+                        pop_user = getattr(self.context, "pop_last_user", None)
+                        if callable(pop_user):
+                            pop_user()
+                        elif self.context.messages and self.context.messages[-1].get("role") == "user":
+                            self.context.messages.pop()
                     self._emit(event)
                     if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
                         truncated_tool_call_error = event.message
@@ -844,7 +944,13 @@ class ChatOrchestrator:
                 return
 
             _tool_log("Calling SessionToolExecutor.execute()", self.session_id)
-            results = await self.tool_executor_session.execute(turn.tool_calls)
+            try:
+                results = await self.tool_executor_session.execute(turn.tool_calls)
+            except asyncio.CancelledError:
+                cancelled_payload = json.dumps({"error": "Tool execution cancelled"})
+                for tool_call in turn.tool_calls:
+                    self.context.append_tool_result(tool_call.id, tool_call.name, cancelled_payload)
+                raise
             _tool_log("SessionToolExecutor.execute() completed", self.session_id)
             tool_calls_by_id = {tool_call.id: tool_call for tool_call in turn.tool_calls}
 

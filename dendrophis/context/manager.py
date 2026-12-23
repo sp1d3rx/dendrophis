@@ -211,18 +211,26 @@ class ContextManager:
                 self.token_count = count_tokens(system_content)
 
     def update_system_prompt_caching(self, caching_enabled: bool) -> None:
-        """Update cache_control on system prompt after model is known.
+        """Update cache_control markers after the active model's caching support is known.
 
-        Called after fetch_models() so we know if the current model supports caching.
+        When caching is disabled or unsupported by the active model, strips
+        ``cache_control`` from every message in ``self.messages`` so stale
+        markers from a prior caching model are never sent to a non-caching one.
         """
         if not self.messages:
+            return
+
+        if not caching_enabled:
+            for message in self.messages:
+                if isinstance(message, dict):
+                    message.pop("cache_control", None)
             return
 
         system_msg = self.messages[0]
         if system_msg.get("role") != "system":
             return
 
-        if caching_enabled and self._config.caching.tier1_system_prompt:
+        if self._config.caching.tier1_system_prompt:
             system_msg["cache_control"] = {"type": "ephemeral"}
         else:
             system_msg.pop("cache_control", None)
@@ -267,6 +275,24 @@ class ContextManager:
         msg: dict[str, Any] = {"role": "system", "content": text}
         self._record_message(msg, count_tokens(text))
         self._mirror_to_transcript(msg)
+
+    def append_system_working_only(self, text: str) -> None:
+        """Append a synthetic system message to the LLM working set without polluting transcript."""
+        msg: dict[str, Any] = {"role": "system", "content": text}
+        self._record_message(msg, count_tokens(text))
+
+    def pop_last_user(self) -> bool:
+        """Remove the trailing user message (e.g. a failed continuation nudge) and keep indexes synced."""
+        if not self.messages or self.messages[-1].get("role") != "user":
+            return False
+        popped_message = self.messages.pop()
+        if self.transcript and self.transcript[-1] == popped_message:
+            self.transcript.pop()
+        if self._turn_count > 0:
+            self._turn_to_index.pop(self._turn_count, None)
+            self._turn_count -= 1
+        self.recalculate_tokens()
+        return True
 
     def insert_system_after_prompt(self, text: str) -> None:
         """Insert a stable system message right after the system prompt (index 1).
@@ -473,6 +499,9 @@ class ContextManager:
 
         # Track file for caching if enabled
         if self._config.caching.enabled and self._config.caching.tier2_file_blocks:
+            previous_index = self._file_tracker.get_file_message_index(path)
+            if previous_index is not None and 0 <= previous_index < len(self.messages):
+                self.messages[previous_index].pop("cache_control", None)
             message_index = len(self.messages)  # Index after append_user
             self._file_tracker.track_file(path, content, self._turn_count, message_index)
 
