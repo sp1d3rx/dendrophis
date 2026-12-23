@@ -911,11 +911,12 @@ class ChatOrchestrator:
                 # Normal finish — reset the back-to-back nudge chain.
                 continuation_nudges = 0
                 self._log(f"Exiting: finish_reason={turn.finish_reason}, has_tools={bool(turn.tool_calls)}")
-                if turn.finish_reason == "length" and not turn.text and not turn.tool_calls:
+                if turn.finish_reason == "length":
+                    detail = " before producing any output" if not turn.text and not turn.tool_calls else ""
                     self._emit(
                         ErrorEvent(
                             message=(
-                                "Response cut off: model hit the token limit before producing any output. "
+                                f"Response truncated: model hit the max_tokens limit{detail}. "
                                 "Try increasing max_tokens in dendrophis.yaml."
                             )
                         )
