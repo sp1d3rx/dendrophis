@@ -72,6 +72,29 @@ def test_session_stats_record_token_does_not_pollute_tps(monkeypatch):
     assert 0.0 < stats.tokens_per_sec < 5000.0
 
 
+def test_usage_token_rollup_does_not_inflate_tps(monkeypatch):
+    """close_segment must roll only delta-observed tokens, never usage counts.
+
+    Tool-call argument tokens arrive via UsageEvent completion counts without
+    StreamTimer ever measuring their duration; folding them in inflated TPS by
+    hundreds of tokens with no matching wall-clock time (observed live at
+    739 tok/s on oMLX with a tool-heavy model).
+    """
+    fake_clock = _FakeMonotonic()
+    monkeypatch.setattr("dendrophis.session.chat_stats.time.monotonic", fake_clock)
+
+    stats = SessionStats()
+    stats.start_turn()
+    # Deltas of <= 6 chars count as exactly 1 token each: 20 observed tokens.
+    for _ in range(20):
+        stats.record_token("word ")
+    fake_clock.advance(1.0)
+    stats.record_segment()  # segment closes; usage would say 500 completion tokens
+
+    tps = stats.current_tps
+    assert 19.0 < tps <= 21.0, f"TPS should stay near the observed 20 tok/s, got {tps}"
+
+
 def test_real_clock_first_sample_is_bounded():
     """Smoke test with the real clock: no sleeping, no absurd readings."""
     stats = SessionStats()

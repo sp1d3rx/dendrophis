@@ -790,7 +790,6 @@ class ChatOrchestrator:
             truncated_tool_call_error: str | None = None
             partial_text: str = ""
             partial_reasoning: str = ""
-            segment_completion_tokens = 0
 
             async for event in self.llm.stream_chat(
                 self.context.get_messages_for_api(),
@@ -820,7 +819,6 @@ class ChatOrchestrator:
                         self._emit_midturn_stats_if_due()
                     self._emit(event)
                 elif isinstance(event, UsageEvent):
-                    segment_completion_tokens = event.completion_tokens
                     self.context.sync_token_count(event.prompt_tokens, event.completion_tokens)
                     self._emit(
                         ContextUpdatedEvent(
@@ -869,8 +867,9 @@ class ChatOrchestrator:
                 else:
                     self._emit(event)
 
-            # Close the streaming segment and roll up its tokens
-            self.stats.record_segment(segment_completion_tokens)
+            # Close the streaming segment; TPS rolls up delta-observed tokens only
+            # (usage counts include unmeasured tool-call argument time, see close_segment).
+            self.stats.record_segment()
 
             if turn is None:
                 if truncated_tool_call_error is not None and truncation_recoveries < max_truncation_recoveries:

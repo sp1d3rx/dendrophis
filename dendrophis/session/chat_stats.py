@@ -84,17 +84,21 @@ class StreamTimer:
         tps_sampled = (self._turn_completion // TPS_SAMPLE_INTERVAL) > (previous_turn_completion // TPS_SAMPLE_INTERVAL)
         return TokenArrival(time_to_first_token=time_to_first_token, tps_sampled=tps_sampled)
 
-    def close_segment(self, completion_tokens: int = 0) -> None:
-        """Close the active streaming segment and roll its tokens into the turn total."""
+    def close_segment(self) -> None:
+        """Close the active streaming segment and roll its tokens into the turn total.
+
+        Only delta-observed tokens count toward TPS. Provider usage counts are
+        deliberately NOT folded in: they include tool-call argument tokens that
+        StreamTimer never measured duration for (tool-call deltas bypass
+        on_token), so adding them inflated tokens-per-second by hundreds of
+        tokens with no matching wall-clock time. Usage numbers are tracked
+        separately for billing in SessionStats.update().
+        """
         if self._segment_first_token_at > 0.0:
             self._total_streaming_duration += time.monotonic() - self._segment_first_token_at
             self._segment_first_token_at = 0.0
 
-        if completion_tokens > 0:
-            self._total_streaming_tokens += completion_tokens
-        else:
-            self._total_streaming_tokens += self._segment_completion_tokens
-
+        self._total_streaming_tokens += self._segment_completion_tokens
         self._segment_completion_tokens = 0
         self._turn_completion = self._total_streaming_tokens
 
@@ -160,9 +164,9 @@ class SessionStats:
             self.tokens_per_sec = self.timer.current_tps
         return token_arrival.tps_sampled
 
-    def record_segment(self, completion_tokens: int = 0) -> None:
+    def record_segment(self) -> None:
         """Record the end of a completed streaming segment and roll up its tokens."""
-        self.timer.close_segment(completion_tokens)
+        self.timer.close_segment()
 
     @property
     def current_tps(self) -> float:
