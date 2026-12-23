@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -196,6 +197,11 @@ class ChatOrchestrator:
     # summarization passes never interleave over the same messages.
     compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _streaming: bool = False
+    # Monotonic timestamp of the last mid-turn StatsUpdatedEvent, so the
+    # per-8-token TPS sampling can be time-throttled on very fast models
+    # (400+ tok/s would otherwise emit ~50-60 stats events per second and
+    # churn every stats-listening panel's full re-render).
+    _last_midturn_stats_emit: float = field(default=0.0, repr=False)
     # Strong refs to in-flight post-turn verdict tasks (fire-and-forget; a done
     # callback discards each so the set never grows unbounded).
     _memory_verdict_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
@@ -340,6 +346,29 @@ class ChatOrchestrator:
         return bool(
             _PARTICIPLE_LEAD_RE.match(last_line_lower)
             and (last_line.endswith(":") or _NOW_WORD_RE.search(last_line_lower) is not None)
+        )
+
+    # Minimum seconds between mid-turn StatsUpdatedEvents driven by TPS
+    # sampling. TPS values keep updating every 8 tokens internally; only the
+    # UI-facing event emission is rate-limited. 0.25s keeps counters and the
+    # TPS sparkline lively (~4 Hz) without flooding the event loop.
+    _MIDTURN_STATS_INTERVAL = 0.25
+
+    def _emit_midturn_stats_if_due(self) -> None:
+        """Emit StatsUpdatedEvent, throttled to _MIDTURN_STATS_INTERVAL."""
+        now = time.monotonic()
+        if now - self._last_midturn_stats_emit < self._MIDTURN_STATS_INTERVAL:
+            return
+        self._last_midturn_stats_emit = now
+        self._emit(
+            StatsUpdatedEvent(
+                prompt_tokens=self.stats.prompt_tokens,
+                completion_tokens=self.stats.completion_tokens,
+                total_cost_usd=self.stats.total_cost_usd,
+                tokens_per_sec=self.stats.tokens_per_sec,
+                time_to_first_token=self.stats.time_to_first_token,
+                cached_tokens=self.stats.cached_tokens,
+            )
         )
 
     async def _emit_stats_periodically(self) -> None:
@@ -630,6 +659,7 @@ class ChatOrchestrator:
                 self._log(f"Understanding detection failed: {understanding_error}")
 
             self.stats.start_turn()
+            self._last_midturn_stats_emit = 0.0
             self._emit(StreamingStartedEvent(user_message=text))
 
             # Generate memory association off the main loop so SQLite/embeddings do not stall UI
@@ -782,30 +812,12 @@ class ChatOrchestrator:
                 elif isinstance(event, TextDeltaEvent):
                     partial_text += event.delta
                     if self.stats.record_token(event.delta):
-                        self._emit(
-                            StatsUpdatedEvent(
-                                prompt_tokens=self.stats.prompt_tokens,
-                                completion_tokens=self.stats.completion_tokens,
-                                total_cost_usd=self.stats.total_cost_usd,
-                                tokens_per_sec=self.stats.tokens_per_sec,
-                                time_to_first_token=self.stats.time_to_first_token,
-                                cached_tokens=self.stats.cached_tokens,
-                            )
-                        )
+                        self._emit_midturn_stats_if_due()
                     self._emit(event)
                 elif isinstance(event, ReasoningDeltaEvent):
                     partial_reasoning += event.delta
                     if self.stats.record_token(event.delta):
-                        self._emit(
-                            StatsUpdatedEvent(
-                                prompt_tokens=self.stats.prompt_tokens,
-                                completion_tokens=self.stats.completion_tokens,
-                                total_cost_usd=self.stats.total_cost_usd,
-                                tokens_per_sec=self.stats.tokens_per_sec,
-                                time_to_first_token=self.stats.time_to_first_token,
-                                cached_tokens=self.stats.cached_tokens,
-                            )
-                        )
+                        self._emit_midturn_stats_if_due()
                     self._emit(event)
                 elif isinstance(event, UsageEvent):
                     segment_completion_tokens = event.completion_tokens

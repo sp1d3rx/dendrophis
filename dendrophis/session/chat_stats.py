@@ -15,6 +15,14 @@ from dendrophis.context.tokenizer import count_tokens
 # Sample TPS every N tokens to bound event traffic during streaming.
 TPS_SAMPLE_INTERVAL = 8
 
+# Minimum wall-clock window before a TPS reading is trusted. Fast providers
+# (400+ tok/s) or buffered tool-call chunks can deliver the tokens that cross
+# a sample boundary within the same event-loop tick as the segment's first
+# token; dividing by that microsecond window produced absurd readings
+# (>10^5 tok/s) which SpeedPanel then folded into the session average for the
+# rest of the session. Below this window the reading is simply suppressed.
+MIN_TPS_WINDOW_SECONDS = 0.05
+
 
 @dataclass(frozen=True, slots=True)
 class TokenArrival:
@@ -105,9 +113,14 @@ class StreamTimer:
 
     @property
     def current_tps(self) -> float:
-        """Tokens per second over active streaming time."""
+        """Tokens per second over active streaming time.
+
+        Returns 0.0 until the measurement window reaches
+        MIN_TPS_WINDOW_SECONDS, so same-tick token arrivals (buffered chunks)
+        never divide by a microsecond-scale duration.
+        """
         total_duration = self.active_duration
-        if self._turn_completion == 0 or total_duration <= 0.0:
+        if self._turn_completion == 0 or total_duration < MIN_TPS_WINDOW_SECONDS:
             return 0.0
         return self._turn_completion / total_duration
 

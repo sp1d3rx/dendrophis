@@ -87,11 +87,19 @@ class TextPanel(Panel):
         self.update_value()
 
     def update_value(self, *args, **kwargs) -> None:
-        """Force a full update of the content from render_value()."""
+        """Force a full update of the content from render_value().
+
+        Skips the Textual refresh when the rendered string is unchanged —
+        stats-driven panels otherwise re-render on every event even when
+        the displayed value is identical, which is costly on slow hosts.
+        """
         try:
             content = self.render_value()
         except Exception:
             content = "—"
+        if content == getattr(self, "_last_rendered_content", None):
+            return
+        self._last_rendered_content = content
         self.update(content)
 
     @abstractmethod
