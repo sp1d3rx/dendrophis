@@ -1,9 +1,6 @@
 """Visual prompt renderer — encodes text/prompts into 8-bit Grayscale PNG Data URIs for VLM models.
 
-Rendering backend is selected by the module-level flag DENDROPHIS_VISUAL_RENDERER:
-  - "pillow"   (default) — Pillow ImageFont/ImageDraw rendering, kept for one release
-                           as the rollback window while the freetype path dogfoods.
-  - "freetype" — freetype-py glyph metrics/rendering + pypng PNG encoding, no Pillow.
+Rendering uses freetype-py glyph metrics/rendering + pypng PNG encoding; no Pillow.
 """
 
 from __future__ import annotations
@@ -29,18 +26,14 @@ SCRATCH_DIR = Path.home() / ".config" / "dendrophis" / "scratch"
 _MAX_RENDER_CACHE_ENTRIES = 128
 _VISUAL_RENDER_CACHE: OrderedDict[str, str] = OrderedDict()
 
-# Renderer backend flag (read once at import): "freetype" opts into the Pillow-free
-# path; anything else keeps the Pillow renderer. Rollback = flip the env var back.
-RENDERER_BACKEND = os.environ.get("DENDROPHIS_VISUAL_RENDERER", "pillow").strip().lower()
-
-# PIL draws text with its origin one leading-gap above the first ink row; the
-# freetype pen positions glyphs relative to the baseline. This leading gap (3 px
-# for the reference Menlo face) is pinned here and golden-tested; the freetype
-# baseline offset is cap_top + this constant.
+# The freetype pen positions glyphs relative to the baseline, while the rendered
+# image needs the text origin one leading-gap above the first ink row. This
+# leading gap (3 px for the reference Menlo face) is pinned here and golden-
+# tested; the freetype baseline offset is cap_top + this constant.
 _FREETYPE_TOP_LEADING = 3
 
 # System font paths tried when the requested font_name is not directly loadable
-# by freetype-py (unlike PIL, freetype has no font-name search path).
+# by freetype-py (freetype has no font-name search path).
 _FREETYPE_FONT_CANDIDATES = (
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/Monaco.ttf",
@@ -52,42 +45,12 @@ _FREETYPE_FONT_CANDIDATES = (
 
 
 @functools.lru_cache(maxsize=16)
-def _load_cached_font(font_name: str, font_size: int) -> tuple[Any, float, int]:
-    """Load and cache the PIL font along with its monospace char width and line height."""
-    from PIL import Image, ImageDraw, ImageFont
-
-    font_object = None
-    for candidate_font in (font_name, "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "Helvetica.ttc"):
-        try:
-            font_object = ImageFont.truetype(candidate_font, font_size)
-            break
-        except Exception:
-            continue
-    if font_object is None:
-        try:
-            font_object = ImageFont.load_default(size=font_size)
-        except TypeError:
-            font_object = ImageFont.load_default()
-
-    dummy_image = Image.new("L", (1, 1))
-    dummy_draw = ImageDraw.Draw(dummy_image)
-    single_line_box = dummy_draw.textbbox((0, 0), "Ag", font=font_object)
-    line_height = max(font_size + 4, int((single_line_box[3] - single_line_box[1]) * 1.35))
-    try:
-        char_width = float(font_object.getlength("M"))
-    except AttributeError:
-        sample_box = dummy_draw.textbbox((0, 0), "M", font=font_object)
-        char_width = float(max(1, sample_box[2] - sample_box[0]))
-    return font_object, max(char_width, 1.0), line_height
-
-
-@functools.lru_cache(maxsize=16)
 def _load_cached_font_freetype(font_name: str, font_size: int) -> tuple[Any, float, int, int]:
     """Load and cache a freetype face plus its monospace char width, line height, and baseline offset.
 
-    Returns (face, char_width, line_height, baseline_offset). Unlike the Pillow
-    path there is no load_default() equivalent: if no candidate font loads we
-    raise, and render_text_to_1bit_data_uri degrades to None (logged at debug).
+    Returns (face, char_width, line_height, baseline_offset). There is no
+    load_default() equivalent: if no candidate font loads we raise, and
+    render_text_to_1bit_data_uri degrades to None (logged at debug).
     """
     import freetype
 
@@ -106,8 +69,8 @@ def _load_cached_font_freetype(font_name: str, font_size: int) -> tuple[Any, flo
     face.load_char(ord("M"), freetype.FT_LOAD_DEFAULT)
     char_width = face.glyph.advance.x / 64.0
 
-    # Mirror the Pillow line-height formula: measure the "Ag" ink extent
-    # (cap top above baseline + descender depth below) and scale by 1.35.
+    # Line-height formula: measure the "Ag" ink extent (cap top above baseline
+    # + descender depth below) and scale by 1.35.
     face.load_char(ord("A"), freetype.FT_LOAD_RENDER)
     cap_top = face.glyph.bitmap_top
     face.load_char(ord("g"), freetype.FT_LOAD_RENDER)
@@ -181,8 +144,8 @@ def _render_with_freetype(
     """Render wrapped lines onto a uint8 canvas with freetype and encode via pypng."""
     import freetype
 
-    # Measure only lines close to the widest line, mirroring the Pillow path:
-    # sum the 26.6 advances and truncate, then add the same +1 pixel margin.
+    # Measure only lines close to the widest line: sum the 26.6 advances and
+    # truncate, then add the +1 pixel margin.
     max_measured_width = int(max_char_len * char_width)
     measure_threshold = max(1, max_char_len - 4)
     for wrapped_line in wrapped_lines:
@@ -233,54 +196,6 @@ def _render_with_freetype(
         current_y += line_height
 
     return _encode_png_greyscale(canvas, image_width, image_height)
-
-
-def _render_with_pillow(
-    wrapped_lines: list[str],
-    max_char_len: int,
-    font_object: Any,
-    char_width: float,
-    line_height: int,
-    padding: int,
-) -> bytes:
-    """Render wrapped lines with Pillow and encode as PNG bytes."""
-    from PIL import Image, ImageDraw
-
-    # Measure only lines close to the widest line to avoid per-line textbbox overhead.
-    max_measured_width = int(max_char_len * char_width)
-    measure_threshold = max(1, max_char_len - 4)
-    get_length = getattr(font_object, "getlength", None)
-    if get_length is not None:
-        for wrapped_line in wrapped_lines:
-            if len(wrapped_line) >= measure_threshold:
-                measured_width = int(get_length(wrapped_line)) + 1
-                if measured_width > max_measured_width:
-                    max_measured_width = measured_width
-    else:
-        dummy_image = Image.new("L", (1, 1))
-        dummy_draw = ImageDraw.Draw(dummy_image)
-        for wrapped_line in wrapped_lines:
-            if len(wrapped_line) >= measure_threshold:
-                bbox = dummy_draw.textbbox((0, 0), wrapped_line, font=font_object)
-                measured_width = bbox[2] - bbox[0]
-                if measured_width > max_measured_width:
-                    max_measured_width = measured_width
-
-    image_width = max_measured_width + padding * 2
-    image_height = len(wrapped_lines) * line_height + padding * 2
-
-    canvas_image = Image.new("L", (image_width, image_height), color=0)
-    draw_context = ImageDraw.Draw(canvas_image)
-
-    current_y = padding
-    for line_text in wrapped_lines:
-        if line_text:
-            draw_context.text((padding, current_y), line_text, font=font_object, fill=255)
-        current_y += line_height
-
-    image_buffer = BytesIO()
-    canvas_image.save(image_buffer, format="PNG")
-    return image_buffer.getvalue()
 
 
 def is_vlm_model(model_name: str) -> bool:
@@ -385,27 +300,17 @@ def render_text_to_1bit_data_uri(
     text_to_render = format_tool_output_for_visual_rendering(text_content)
 
     try:
-        if RENDERER_BACKEND == "freetype":
-            try:
-                import freetype  # noqa: F401
-            except ImportError:
-                return None
-            face, char_width, line_height, baseline_offset = _load_cached_font_freetype(font_name, font_size)
-        else:
-            try:
-                from PIL import Image, ImageDraw  # noqa: F401
-            except ImportError:
-                return None
-            font_object, char_width, line_height = _load_cached_font(font_name, font_size)
+        try:
+            import freetype  # noqa: F401
+        except ImportError:
+            return None
+        face, char_width, line_height, baseline_offset = _load_cached_font_freetype(font_name, font_size)
 
         wrapped_lines, max_char_len = _wrap_text_lines(text_to_render, char_width, max_target_width)
 
-        if RENDERER_BACKEND == "freetype":
-            raw_bytes = _render_with_freetype(
-                wrapped_lines, max_char_len, face, char_width, line_height, baseline_offset, padding
-            )
-        else:
-            raw_bytes = _render_with_pillow(wrapped_lines, max_char_len, font_object, char_width, line_height, padding)
+        raw_bytes = _render_with_freetype(
+            wrapped_lines, max_char_len, face, char_width, line_height, baseline_offset, padding
+        )
 
         if os.environ.get("DENDROPHIS_DEBUG"):
             try:

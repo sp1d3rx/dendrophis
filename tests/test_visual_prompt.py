@@ -102,7 +102,7 @@ def test_visual_glob_tool_result_transformation() -> None:
     import json
     from io import BytesIO
 
-    from PIL import Image
+    import png
 
     glob_payload_json = json.dumps(
         {
@@ -171,11 +171,12 @@ def test_visual_glob_tool_result_transformation() -> None:
     # Verify PNG image decoding and dimensions
     base64_data_encoded = data_uri_string.split("data:image/png;base64,")[1]
     raw_png_bytes = base64.b64decode(base64_data_encoded)
-    pil_image_decoded = Image.open(BytesIO(raw_png_bytes))
+    image_width, image_height, _pixels, image_meta = png.Reader(file=BytesIO(raw_png_bytes)).read()
 
-    assert pil_image_decoded.mode == "L"
-    assert pil_image_decoded.width > 300
-    assert pil_image_decoded.height > 100
+    assert image_meta["greyscale"] is True
+    assert image_meta["bitdepth"] == 8
+    assert image_width > 300
+    assert image_height > 100
 
 
 def test_coalesce_message_tool_call_deduplication() -> None:
@@ -382,11 +383,13 @@ def test_session_stats_reset_clears_visual_tokens_saved() -> None:
     assert stats.prompt_tokens == 0
 
 
-# --- Pillow -> freetype renderer parity (golden tests) -----------------------
+# --- freetype renderer golden tests ------------------------------------------
 
 import json
 from io import BytesIO as _BytesIO
 from pathlib import Path as _Path
+
+import png as _png
 
 from dendrophis.llm import visual_prompt as _visual_prompt
 
@@ -409,70 +412,33 @@ _GOLDEN_SAMPLES = {
     ),
 }
 
-# Anti-aliasing may differ slightly between engines; exact hash equality is not
-# the bar. Dimensions must match exactly, pixel similarity must stay above this.
-_MIN_PIXEL_SIMILARITY = 0.95
-_MAX_MEAN_ABS_DIFF = 4.0
-
-
 def _decode_data_uri(data_uri: str):
     import base64
 
-    from PIL import Image
-
     raw_bytes = base64.b64decode(data_uri.split("data:image/png;base64,")[1])
-    return Image.open(_BytesIO(raw_bytes))
+    return _png.Reader(file=_BytesIO(raw_bytes)).read()
 
 
-def _render_with_backend(monkeypatch, backend: str, text: str, **kwargs):
-    monkeypatch.setattr(_visual_prompt, "RENDERER_BACKEND", backend)
+def _render_freetype(text: str, **kwargs):
     _visual_prompt._VISUAL_RENDER_CACHE.clear()
     data_uri = _visual_prompt.render_text_to_1bit_data_uri(text, **kwargs)
-    assert data_uri is not None, f"render failed under backend {backend!r}"
+    assert data_uri is not None, "render failed under the freetype renderer"
     return _decode_data_uri(data_uri)
 
 
-def test_golden_pillow_backend_matches_captured_dimensions(monkeypatch) -> None:
-    """The Pillow backend must still reproduce the captured golden dimensions exactly."""
+def test_golden_freetype_renderer_matches_captured_dimensions() -> None:
+    """The freetype renderer must reproduce the captured golden dimensions exactly."""
     manifest = json.loads((_GOLDEN_DIR / "visual_prompt_golden.json").read_text())
     for name, text in _GOLDEN_SAMPLES.items():
-        image = _render_with_backend(monkeypatch, "pillow", text, font_size=16)
+        _width, _height, _pixels, image_meta = _render_freetype(text, font_size=16)
         golden = manifest[name]
-        assert (image.width, image.height) == (golden["width"], golden["height"]), f"golden drift for {name!r}"
-        assert image.mode == "L"
+        assert (_width, _height) == (golden["width"], golden["height"]), f"golden drift for {name!r}"
+        assert image_meta["greyscale"] is True
+        assert image_meta["bitdepth"] == 8
 
 
-def test_golden_freetype_backend_matches_pillow_output(monkeypatch) -> None:
-    """The freetype backend must match the Pillow goldens: exact dimensions, near-identical pixels."""
-    manifest = json.loads((_GOLDEN_DIR / "visual_prompt_golden.json").read_text())
-    for name, text in _GOLDEN_SAMPLES.items():
-        pillow_image = _render_with_backend(monkeypatch, "pillow", text, font_size=16)
-        freetype_image = _render_with_backend(monkeypatch, "freetype", text, font_size=16)
-        golden = manifest[name]
-
-        assert (freetype_image.width, freetype_image.height) == (golden["width"], golden["height"]), (
-            f"freetype dimensions mismatch for {name!r}"
-        )
-        assert freetype_image.mode == "L"
-
-        pillow_bytes = pillow_image.tobytes()
-        freetype_bytes = freetype_image.tobytes()
-        assert len(pillow_bytes) == len(freetype_bytes)
-        differing = sum(1 for a, b in zip(pillow_bytes, freetype_bytes, strict=True) if a != b)
-        mean_abs_diff = sum(abs(a - b) for a, b in zip(pillow_bytes, freetype_bytes, strict=True)) / len(pillow_bytes)
-        similarity = 1.0 - differing / len(pillow_bytes)
-        assert similarity >= _MIN_PIXEL_SIMILARITY, (
-            f"pixel similarity {similarity:.4f} below {_MIN_PIXEL_SIMILARITY} for {name!r}"
-        )
-        assert mean_abs_diff <= _MAX_MEAN_ABS_DIFF, f"mean abs diff {mean_abs_diff:.4f} too high for {name!r}"
-
-
-def test_freetype_backend_wrap_width_parity(monkeypatch) -> None:
-    """JSON-formatted tool outputs must wrap to identical line counts under both backends.
-
-    Line count is observable through image height: height = lines * line_height + 2*padding,
-    and both backends derive line_height from the same formula on the same face.
-    """
+def test_freetype_renderer_wraps_json_tool_outputs() -> None:
+    """JSON-formatted tool outputs (glob/dir/search) must render as multi-line images."""
     glob_payload = json.dumps(
         {"files": [f"docs/module_{index}.py" for index in range(40)] + ["a" * 120], "count": 41}
     )
@@ -489,21 +455,18 @@ def test_freetype_backend_wrap_width_parity(monkeypatch) -> None:
     )
 
     for fixture_text in (glob_payload, dir_payload, search_payload):
-        pillow_image = _render_with_backend(monkeypatch, "pillow", fixture_text, font_size=16)
-        freetype_image = _render_with_backend(monkeypatch, "freetype", fixture_text, font_size=16)
-        assert (freetype_image.width, freetype_image.height) == (pillow_image.width, pillow_image.height), (
-            "wrap-width parity broken for fixture"
-        )
+        _width, image_height, _pixels, image_meta = _render_freetype(fixture_text, font_size=16)
+        assert image_height > 60, f"expected a multi-line render, got height {image_height}"
+        assert image_meta["greyscale"] is True
 
 
-def test_freetype_backend_renders_data_uri_and_caches(monkeypatch) -> None:
-    """The freetype backend produces valid data URIs and honors the render cache."""
+def test_freetype_renderer_renders_data_uri_and_caches() -> None:
+    """The freetype renderer produces valid data URIs and honors the render cache."""
     sample_text = "Tool Execution Result: 15 matching lines found in ripgrep search."
-    first_image = _render_with_backend(monkeypatch, "freetype", sample_text, font_size=12)
-    assert first_image.mode == "L"
-    assert first_image.width > 100
+    _width, _height, _pixels, image_meta = _render_freetype(sample_text, font_size=12)
+    assert image_meta["greyscale"] is True
+    assert _width > 100
 
-    monkeypatch.setattr(_visual_prompt, "RENDERER_BACKEND", "freetype")
     cached_uri = _visual_prompt.render_text_to_1bit_data_uri(sample_text, font_size=12)
     assert cached_uri is not None
     assert cached_uri.startswith("data:image/png;base64,")

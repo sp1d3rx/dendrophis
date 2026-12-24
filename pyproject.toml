@@ -41,9 +41,6 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "respx",
-    # pillow stays until DENDROPHIS_VISUAL_RENDERER=freetype has run clean for a
-    # week (rollback window); removed in the follow-up commit.
-    "pillow>=13.0.0",
     "freetype-py>=2.5.1",
     "pypng>=0.20220715",
     "websockets>=14.0",
