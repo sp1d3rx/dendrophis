@@ -229,10 +229,9 @@ class MainScreenCommands:
 
         chat = self.query_one(ChatView)
         if injection_result["injected"]:
-            injected_files = injection_result.get("injected_files", [])
-            injected_summary = f" ({', '.join(injected_files)})" if injected_files else ""
+            tracked_count = len(injection_result.get("injected_files", []))
             chat.add_system_message(
-                f"Project primer re-loaded: {injection_result['injected']} file(s) injected{injected_summary}"
+                f"Scout directive re-injected — {tracked_count} file(s) tracked."
             )
         self._show_help()
 

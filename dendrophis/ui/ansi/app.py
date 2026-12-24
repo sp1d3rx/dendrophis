@@ -378,7 +378,7 @@ class AnsiApp(AnsiCommands):
                 self._info(
                     f"{verb} session [{self._session.session_id[:8]}] ({loaded_info.get('message_count', 0)} messages)"
                 )
-                # Resume replaces the context, so re-inject the primer manifest
+                # Resume replaces the context, so re-inject the scout directive
                 # (in place, replacing any stale copy from the saved session).
                 self._session.load_project_primer()
                 self._session.inject_primer_files()

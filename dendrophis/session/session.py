@@ -622,7 +622,7 @@ class Session:
         return None
 
     def inject_primer_files(self) -> dict[str, Any]:
-        """Re-read all primer-tracked files from disk and inject into context.
+        """Inject the thin scout-first directive into the agent's context.
 
         Returns:
             Dict with 'injected' (count) and 'total' (file count).

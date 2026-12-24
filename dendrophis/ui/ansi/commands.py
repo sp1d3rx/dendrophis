@@ -195,7 +195,7 @@ class AnsiCommands:
         self._session.reset()
         injection_result = self._session.inject_primer_files()
         self._emit_reset_telemetry()
-        suffix = " (primer manifest re-injected)" if injection_result.get("injected") else ""
+        suffix = " (scout directive re-injected)" if injection_result.get("injected") else ""
         self._info(f"Context cleared{suffix}.")
 
     def _cmd_fresh(self, _argument_text: str) -> None:

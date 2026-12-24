@@ -140,7 +140,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         chat = self.query_one(ChatView)
         primer_info = self._session.load_project_primer()
         if primer_info:
-            # Inject primer files into context so the LLM has project knowledge
+            # Inject the scout-first directive so the agent knows to consult
+            # the scout before changing files.
             injection_result = self._session.inject_primer_files()
             if injection_result["injected"]:
                 # Refresh context panels: injection bumped token_count but the
@@ -153,9 +154,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
                         full_chat_restored=False,
                     )
                 )
-            # One concise line for the new-chat log. The per-file manifest list
-            # and the understanding text stay in the injected context — they
-            # are primer data, not chat-log noise.
+            # One concise line for the new-chat log. The scout's per-file
+            # index stays on disk — it is primer data, not chat-log noise.
             chat.add_system_message(
                 f"Scout loaded the primer with {primer_info['file_count']} files tracked, "
                 "and is tracking new/updated files."
@@ -236,7 +236,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
             if loaded_info:
                 self.app._update_title()
                 message_count = loaded_info.get("message_count", 0)
-                # Resume replaced the context — re-inject the primer manifest.
+                # Resume replaced the context — re-inject the scout directive.
                 self._session.load_project_primer()
                 self._session.inject_primer_files()
                 # load_session emitted ContextUpdatedEvent before this re-injection

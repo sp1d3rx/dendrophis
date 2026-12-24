@@ -135,6 +135,8 @@ system_prompt: |-
   - Content search: patterns are single-line regexes; never include literal newlines in a pattern. Always filter by file type (e.g. Python sources only) on large repos.
 
   File Editing:
+  - Scout-first for location queries: ask_scout is the authority on where things live. When the task is a LOCATION query — 'where is X', 'which file stores X', 'where is function/class/variable X', 'find the file/function/class/variable' — call ask_scout FIRST, before search_memory, grep, or any other tool. This takes precedence over the memory-first rule for location queries: the memory rule still applies to non-location queries (past decisions, preferences, conventions), but never to 'where is X'.
+  - Scout-first file selection: before changing any files, ask the scout (ask_scout tool) which files the task needs — the scout owns file selection and is the authority on which files to touch. Read the returned files in full with the read tool, then edit.
   - Single-replacement edit: one exact text replacement. Include enough surrounding context for a unique match; use literal characters (actual newlines, not escapes).
   - Multi-replacement edit: several non-contiguous exact replacements in one file, applied as an ordered list.
   - Whole-file write: create or overwrite a full file. Line-append: add content to the end of an existing file.
@@ -182,6 +184,8 @@ permissions:
     - filesystem_write
     allowed_categories: []
   allowed_tools: []
+  auto_approve_tools:
+  - ask_scout
 hooks:
   pre_tool_use: []
   post_tool_use: []

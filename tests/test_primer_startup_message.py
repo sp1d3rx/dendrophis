@@ -2,8 +2,9 @@
 
 Pins the condensed output of MainScreen._auto_load_primer: exactly one
 chat-log line reporting the tracked-file count. The per-file manifest dump
-and the understanding text are removed from the chat log — they stay in the
-injected context, which must keep working (tracking is untouched).
+and the understanding text are removed from the chat log — the scout's
+per-file index stays on disk, and the injected context carries only the
+thin scout-first directive (tracking is untouched).
 """
 
 from __future__ import annotations
