@@ -79,6 +79,11 @@ class ChatView(VerticalScroll):
         # Note: Do NOT use maxlen here, as we need to manually .remove() widgets from DOM
         self._message_widgets: deque[Widget] = deque()
         self._scroll_pending = False
+        # Coalesces post-layout follow checks: while a check is queued, further
+        # requests are dropped so a burst of deltas/reveals produces exactly one
+        # scroll after the next layout pass instead of a storm of out-of-phase
+        # scrolls that each read stale geometry.
+        self._follow_check_pending = False
         # Banner shown when content grows while the user reads scrollback.
         self._follow_prompt: FollowPrompt | None = None
         # Set when output actually arrives while the user is scrolled away;
@@ -96,10 +101,22 @@ class ChatView(VerticalScroll):
         self._is_following = True
 
     def _throttled_scroll_end(self) -> None:
-        """Throttled scroll_end to prevent UI lag during high-speed streaming."""
+        """Throttled follow request during high-speed streaming.
+
+        The timer only debounces delta-driven requests to one per throttle
+        window; the actual scroll is deferred to a post-layout check so it
+        reads fresh geometry and lands on the true bottom (an immediate scroll
+        here would read the pre-growth virtual_size and leave the view behind
+        the growing bubble — the flicker this replaces).
+        """
         if not self._scroll_pending:
             self._scroll_pending = True
-            self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._do_scroll)
+            self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._on_throttled_scroll)
+
+    def _on_throttled_scroll(self) -> None:
+        """Throttle window elapsed: request one coalesced post-layout follow."""
+        self._scroll_pending = False
+        self._schedule_follow_check()
 
     def _do_scroll(self) -> None:
         """Perform the actual scroll and reset pending flag."""
@@ -148,17 +165,16 @@ class ChatView(VerticalScroll):
     def _follow_if_streaming(self) -> None:
         """Follow newly revealed content, but only while a turn is streaming.
 
-        Reveal events fire when layout has not yet grown virtual_size, so
-        the _at_bottom() check would read stale geometry and wrongly bail
-        out. During streaming the user is expected to be following, so we
-        scroll directly; the post-layout _do_scroll check then verifies.
-        An explicit user scroll-away suppresses this until they return to
-        the bottom — revealing content must never yank them back.
+        Reveal events fire when layout has not yet grown virtual_size, so the
+        scroll is deferred to a post-layout check that reads fresh geometry —
+        scrolling immediately here would read the pre-growth virtual_size and
+        leave the view behind the revealed widget. An explicit user scroll-away
+        suppresses this until they return to the bottom — revealing content
+        must never yank them back.
         """
         if self._active_bubble is not None and not self._user_scrolled_away:
             self._is_following = True
             self._hide_follow_prompt()
-            self.scroll_end(animate=False)
         self._schedule_follow_check()
 
     def on_mouse_scroll_up(self, event) -> None:
@@ -202,8 +218,21 @@ class ChatView(VerticalScroll):
         read stale geometry and wrongly conclude we are no longer at the
         bottom. call_after_refresh runs once the pending refresh (and its
         layout pass) has completed.
+
+        Requests are coalesced: while a check is queued, further calls are
+        dropped. A burst of deltas/reveals therefore produces exactly one
+        post-layout scroll instead of a stack of redundant ones, each of which
+        would repaint the viewport and fight the content growth (flicker).
         """
-        self.call_after_refresh(self._do_scroll)
+        if self._follow_check_pending:
+            return
+        self._follow_check_pending = True
+        self.call_after_refresh(self._run_follow_check)
+
+    def _run_follow_check(self) -> None:
+        """Run the coalesced post-layout follow check."""
+        self._follow_check_pending = False
+        self._do_scroll()
 
     def _at_bottom(self) -> bool:
         """True when the viewport is within BOTTOM_SLACK_LINES of the last content line.
@@ -510,5 +539,6 @@ class ChatView(VerticalScroll):
         self._message_widgets.clear()
         # Fresh log: re-arm follow so new content is tracked from the bottom.
         self._scroll_pending = False
+        self._follow_check_pending = False
         self._user_scrolled_away = False
         self._is_following = True

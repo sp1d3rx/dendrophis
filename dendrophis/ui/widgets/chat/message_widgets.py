@@ -149,6 +149,55 @@ class ThoughtBubble(VerticalScroll):
         self._streaming = False
         self._full_text_synced = False
         self._flush_pending = False
+        # Last header markup written to #thought-header, so a flush that does
+        # not change the header text skips the repaint instead of re-rendering
+        # the same line every 0.1s while the bubble grows.
+        self._header_text = ""
+        # Coalesces the post-layout bottom-scroll correction: body.update()
+        # leaves virtual_size stale until the next layout pass, so an immediate
+        # scroll_end lands above the true bottom and the newest line sits below
+        # the fold until the following flush corrects it (the flicker). The
+        # correction scroll is deferred to after layout, where geometry is
+        # fresh; this flag keeps a burst of flushes from stacking corrections.
+        self._bottom_scroll_pending = False
+        # Rendered line count at the last flush. The stale-geometry deficit only
+        # appears when the line count changes between flushes, so the deferred
+        # correction is scheduled only then — steady-state flushes (fixed tail
+        # window) keep the single immediate scroll and skip the extra repaint.
+        self._last_rendered_lines = 0
+
+    def _set_header(self, markup: str) -> None:
+        """Update the header only when its text actually changed."""
+        if markup == self._header_text:
+            return
+        self._header_text = markup
+        self.query_one("#thought-header", Static).update(markup)
+
+    def _schedule_bottom_scroll(self, rendered_lines: int) -> None:
+        """Pin the viewport to the newest line, correcting after layout.
+
+        ``body.update()`` swaps the renderable but leaves ``virtual_size``
+        stale until the next layout pass, so scrolling immediately lands above
+        the true bottom by however many lines the text just grew — the newest
+        reasoning then sits below the fold until the next flush pulls it back,
+        which reads as flicker while the bubble lengthens. An immediate
+        ``scroll_end`` is kept as a best effort; when the rendered line count
+        changed (the only case that makes the stale geometry wrong), a
+        coalesced correction runs after the layout pass where geometry is fresh.
+        Steady-state flushes with an unchanged line count skip the correction.
+        """
+        self.scroll_end(animate=False)
+        if rendered_lines == self._last_rendered_lines:
+            return
+        self._last_rendered_lines = rendered_lines
+        if not self._bottom_scroll_pending:
+            self._bottom_scroll_pending = True
+            self.call_after_refresh(self._correct_bottom_scroll)
+
+    def _correct_bottom_scroll(self) -> None:
+        """Post-layout correction: scroll to the now-accurate bottom."""
+        self._bottom_scroll_pending = False
+        self.scroll_end(animate=False)
 
     def compose(self) -> ComposeResult:
         yield Static("🧠 [bold]Thought[/bold]", id="thought-header", markup=True)
@@ -204,7 +253,7 @@ class ThoughtBubble(VerticalScroll):
         was_hidden = self.styles.display != "block"
         self.styles.display = "block"
         if not self._collapsed:
-            self.query_one("#thought-header", Static).update("🧠 [bold]Thinking...[/bold]")
+            self._set_header("🧠 [bold]Thinking...[/bold]")
             body = self.query_one("#thought-text", Static)
             body.styles.display = "block"
             body.update(rendered_text)
@@ -212,7 +261,7 @@ class ThoughtBubble(VerticalScroll):
                 self.styles.height = 6
             else:
                 self.styles.height = "auto"
-            self.scroll_end(animate=False)
+            self._schedule_bottom_scroll(rendered_text.count("\n") + 1)
         else:
             self.query_one("#thought-text", Static).update(rendered_text)
         if was_hidden:
@@ -280,16 +329,15 @@ class ThoughtBubble(VerticalScroll):
         """Update display heights and text based on collapsed state."""
         if not self.is_mounted:
             return
-        header = self.query_one("#thought-header", Static)
         body = self.query_one("#thought-text", Static)
 
         if self._collapsed:
             body.styles.display = "none"
             self.styles.height = 1
-            header.update("🧠 [bold]Thought[/bold] [dim](click to expand)[/dim]")
+            self._set_header("🧠 [bold]Thought[/bold] [dim](click to expand)[/dim]")
         else:
             body.styles.display = "block"
-            header.update("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
+            self._set_header("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
             if self.virtual_size.height > 6:
                 self.styles.height = 6
             else:
