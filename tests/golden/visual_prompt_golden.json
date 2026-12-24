@@ -1,0 +1,18 @@
+{
+  "short": {
+    "file": "visual_prompt_golden_short.png",
+    "width": 691,
+    "height": 60,
+    "mode": "L",
+    "pixel_sha256": "f6c3c718e8fbdda9fbfffbd5deb5047b376192b9cabbf1e041cd0c594b3edc21",
+    "font_size": 16
+  },
+  "wrapped": {
+    "file": "visual_prompt_golden_wrapped.png",
+    "width": 941,
+    "height": 260,
+    "mode": "L",
+    "pixel_sha256": "a2a4245c8a290eab72536d8227b2f8ff97635b916be8ba7d1c2097f061a47f80",
+    "font_size": 16
+  }
+}
