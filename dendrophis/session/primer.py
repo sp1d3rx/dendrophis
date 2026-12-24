@@ -232,9 +232,7 @@ def _enforce_primer_token_budget(primer: ProjectPrimer) -> dict[str, int]:
     fixed_tokens = count_tokens(primer.understanding) + sum(
         count_tokens(file_entry.structure) for file_entry in primer.key_files
     )
-    summary_tokens = sum(
-        count_tokens(file_entry.summary) for file_entry in primer.key_files if file_entry.summary
-    )
+    summary_tokens = sum(count_tokens(file_entry.summary) for file_entry in primer.key_files if file_entry.summary)
     if summary_tokens > 0:
         available_tokens = max(0, _PRIMER_TOKEN_BUDGET - fixed_tokens)
         scale = min(1.0, available_tokens / summary_tokens)
@@ -433,7 +431,7 @@ def _strip_rust_comments(raw_line: str, in_block_comment: bool) -> tuple[str, bo
                     break
                 index += 1
             continue
-        if char == "r" and index + 1 < line_length and raw_line[index + 1] in "\"#":
+        if char == "r" and index + 1 < line_length and raw_line[index + 1] in '"#':
             hash_count = 0
             probe_index = index + 1
             while probe_index < line_length and raw_line[probe_index] == "#":
@@ -631,18 +629,14 @@ def _rust_structure_evidence(source_text: str) -> str:
             if joined.endswith(";"):
                 label = _rust_item_label("use", joined)
                 doc_suffix = f" — {pending_doc}" if pending_doc else ""
-                structure_lines.append(
-                    f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}"
-                )
+                structure_lines.append(f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}")
                 pending_doc = None
                 pending_item = None
             continue
         if joined.endswith(";") and opens == 0:
             label = _rust_item_label(pending_item["kind"], joined)
             doc_suffix = f" — {pending_doc}" if pending_doc else ""
-            structure_lines.append(
-                f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}"
-            )
+            structure_lines.append(f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}")
             pending_doc = None
             pending_item = None
         elif opens > 0:

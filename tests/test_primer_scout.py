@@ -156,10 +156,10 @@ def test_rust_structure_evidence_captures_items():
         "    }\n"
         "}\n"
         "macro_rules! log_it {\n"
-        "    ($e:expr) => { println!(\"{}\", $e) };\n"
+        '    ($e:expr) => { println!("{}", $e) };\n'
         "}\n"
         "fn main() {\n"
-        "    println!(\"// not a comment\");\n"
+        '    println!("// not a comment");\n'
         "}\n"
     )
     evidence = _rust_structure_evidence(source)
@@ -226,12 +226,7 @@ def test_rust_file_gets_structure_evidence_in_primer(primer_dir, project_root):
     """A tracked .rs file carries structure evidence through save/reload."""
     from dendrophis.memory.project import load_primer
 
-    (project_root / "lib.rs").write_text(
-        "//! Rust lib.\n"
-        "pub fn add(a: i32, b: i32) -> i32 {\n"
-        "    a + b\n"
-        "}\n"
-    )
+    (project_root / "lib.rs").write_text("//! Rust lib.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
     manager, _ = make_manager(project_root)
     project_id = manager.save_project_primer(extra_files=["lib.rs"])
     assert project_id is not None
@@ -777,8 +772,7 @@ def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root
     primer_messages = [
         message
         for message in context.messages
-        if isinstance(message.get("content"), str)
-        and message["content"].startswith(("[Primer:", "[Scout directive"))
+        if isinstance(message.get("content"), str) and message["content"].startswith(("[Primer:", "[Scout directive"))
     ]
     assert len(primer_messages) == 1
     assert primer_messages[0]["role"] == "system"
@@ -933,10 +927,7 @@ async def test_refresh_persists_primer_within_token_budget(primer_dir, project_r
     executor = MagicMock(spec=SubagentExecutor)
 
     async def fake_execute(agent, payload, context=None):
-        files = [
-            {"path": evidence["path"], "summary": long_summary}
-            for evidence in payload.get("files", [])
-        ]
+        files = [{"path": evidence["path"], "summary": long_summary} for evidence in payload.get("files", [])]
         return ExecutionResult(
             success=True,
             response=SubagentResponse(
