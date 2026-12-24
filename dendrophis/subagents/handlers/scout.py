@@ -12,7 +12,7 @@ from dendrophis.events import ErrorEvent, TextDeltaEvent
 from dendrophis.llm.client import LLMClient
 
 from ..messages import SubagentRequest, SubagentResponse
-from .planner import _extract_json
+from .json_extract import extract_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,31 @@ Output format:
   "understanding": "3-6 sentence project narrative",
   "files": [
     {"path": "relative/path.py", "summary": "what it does and why it matters"}
+  ]
+}
+"""
+
+SCOUT_QUERY_SYSTEM_PROMPT = """You are the Scout subagent for Dendrophis.
+
+You are given a project manifest (one-line summaries of tracked files) and a
+task description. Identify the files the task actually needs.
+
+Rules:
+1. Return only files that matter for the task — typically 1 to 8. Order by
+   relevance. Never pad the list.
+2. Each "reason" is ONE sentence, at most 120 characters: why this file is
+   needed for the task.
+3. Ground every choice in the manifest. Never invent paths that are not
+   listed.
+4. If no listed file is relevant, return an empty "files" list.
+
+CRITICAL: You must respond with ONLY valid JSON. No markdown, no explanations,
+no code blocks. Just raw JSON.
+
+Output format:
+{
+  "files": [
+    {"path": "relative/path.py", "reason": "why the task needs it"}
   ]
 }
 """
@@ -95,25 +120,18 @@ class ScoutHandler:
         self._owned_llm_clients.clear()
 
     async def execute(self, request: SubagentRequest) -> SubagentResponse:
-        """Execute a scout snapshot task."""
+        """Execute a scout snapshot task, or a query task when the payload carries 'query'."""
+        payload = request.payload or {}
+        if payload.get("query"):
+            return await self._execute_query(request, payload)
+
         client = self.llm
         if client is None:
-            return SubagentResponse(
-                agent=request.agent,
-                task_id=request.task_id,
-                status="failure",
-                result={"error": "LLM client not available for scout subagent"},
-            )
+            return self._failure(request, "LLM client not available for scout subagent")
 
-        payload = request.payload or {}
         file_entries = payload.get("files") or []
         if not file_entries:
-            return SubagentResponse(
-                agent=request.agent,
-                task_id=request.task_id,
-                status="failure",
-                result={"error": "No files provided to scout"},
-            )
+            return self._failure(request, "No files provided to scout")
 
         user_prompt = self._build_user_prompt(payload, file_entries)
         messages = [
@@ -121,6 +139,61 @@ class ScoutHandler:
             {"role": "user", "content": user_prompt},
         ]
 
+        response_text, error_messages = await self._stream_to_text(client, messages)
+        if error_messages:
+            return self._failure(request, "; ".join(error_messages))
+        if not response_text.strip():
+            return self._failure(request, "No response from LLM")
+
+        parsed = extract_json_dict(response_text)
+        if parsed is None:
+            return self._failure(request, "Scout response was not valid JSON")
+
+        return SubagentResponse(
+            agent=request.agent,
+            task_id=request.task_id,
+            status="success",
+            result=parsed,
+        )
+
+    async def _execute_query(self, request: SubagentRequest, payload: dict[str, Any]) -> SubagentResponse:
+        """Answer 'which files does this task need?' against the stored manifest."""
+        client = self.llm
+        if client is None:
+            return self._failure(request, "LLM client not available for scout subagent")
+
+        messages = [
+            {"role": "system", "content": SCOUT_QUERY_SYSTEM_PROMPT},
+            {"role": "user", "content": self._build_query_prompt(payload)},
+        ]
+        response_text, error_messages = await self._stream_to_text(client, messages)
+        if error_messages:
+            return self._failure(request, "; ".join(error_messages))
+        if not response_text.strip():
+            return self._failure(request, "No response from LLM")
+
+        parsed = extract_json_dict(response_text)
+        if parsed is None:
+            return self._failure(request, "Scout response was not valid JSON")
+
+        return SubagentResponse(
+            agent=request.agent,
+            task_id=request.task_id,
+            status="success",
+            result=parsed,
+        )
+
+    @staticmethod
+    def _failure(request: SubagentRequest, error: str) -> SubagentResponse:
+        return SubagentResponse(
+            agent=request.agent,
+            task_id=request.task_id,
+            status="failure",
+            result={"error": error},
+        )
+
+    async def _stream_to_text(self, client: LLMClient, messages: list[dict[str, str]]) -> tuple[str, list[str]]:
+        """Stream the LLM to completion, collecting text deltas and error messages."""
         response_text = ""
         error_messages: list[str] = []
         try:
@@ -131,38 +204,7 @@ class ScoutHandler:
                     error_messages.append(event.message)
         except Exception as execution_error:
             error_messages.append(f"LLM endpoint unreachable: {execution_error}")
-
-        if error_messages:
-            return SubagentResponse(
-                agent=request.agent,
-                task_id=request.task_id,
-                status="failure",
-                result={"error": "; ".join(error_messages)},
-            )
-
-        if not response_text.strip():
-            return SubagentResponse(
-                agent=request.agent,
-                task_id=request.task_id,
-                status="failure",
-                result={"error": "No response from LLM"},
-            )
-
-        parsed = _extract_json(response_text)
-        if parsed is None:
-            return SubagentResponse(
-                agent=request.agent,
-                task_id=request.task_id,
-                status="failure",
-                result={"error": "Scout response was not valid JSON"},
-            )
-
-        return SubagentResponse(
-            agent=request.agent,
-            task_id=request.task_id,
-            status="success",
-            result=parsed,
-        )
+        return response_text, error_messages
 
     def _build_user_prompt(self, payload: dict[str, Any], file_entries: list[dict[str, Any]]) -> str:
         """Build the scout user prompt from file evidence."""
@@ -199,6 +241,23 @@ class ScoutHandler:
             prompt_parts.append(f"Prior understanding (update if stale): {prior_understanding}")
         prompt_parts.append(f"Files to scout ({len(file_entries)}):\n\n" + "\n\n".join(evidence_blocks))
         prompt_parts.append("Produce the JSON object with 'understanding' and a summary for every file listed above.")
+        return "\n\n".join(prompt_parts)
+
+    def _build_query_prompt(self, payload: dict[str, Any]) -> str:
+        """Build the scout query prompt from the stored manifest and a task description."""
+        project_name = payload.get("project_name", "")
+        understanding = str(payload.get("understanding") or "")
+        manifest = str(payload.get("manifest") or "")
+        query = str(payload.get("query") or "")
+
+        prompt_parts = [
+            f"Project: {project_name}" if project_name else "Project: (unnamed)",
+        ]
+        if understanding:
+            prompt_parts.append(f"Project understanding: {understanding}")
+        prompt_parts.append(f"Project manifest:\n{manifest}")
+        prompt_parts.append(f"Task: {query}")
+        prompt_parts.append("Return the JSON object listing the files this task needs, each with a reason.")
         return "\n\n".join(prompt_parts)
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import re
 
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
@@ -13,6 +12,7 @@ from dendrophis.events import ErrorEvent, TextDeltaEvent
 from dendrophis.llm.client import LLMClient
 
 from ..messages import SubagentRequest, SubagentResponse
+from .json_extract import extract_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -67,35 +67,6 @@ Output format:
 
 Keep "risks" to the 3-5 highest-impact risks, not an exhaustive catalogue.
 """
-
-
-def _extract_json(text: str) -> dict | None:
-    """Extract JSON from text using multiple strategies."""
-    text = text.strip()
-
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    patterns = [
-        r"```json\s*(\{.*?\})\s*```",
-        r"```\s*(\{.*?\})\s*```",
-        r"(\{[\s\S]*\})",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group(1))
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-
-    return None
 
 
 class PlannerHandler:
@@ -199,7 +170,7 @@ Provide a plan with steps, agent assignments, dependencies, and risk assessment.
                 result={"error": "No response from LLM"},
             )
 
-        plan = _extract_json(response_text)
+        plan = extract_json_dict(response_text)
         if plan is None:
             plan = {
                 "steps": [{"order": 1, "agent": "code-writer", "instruction": response_text[:500]}],
