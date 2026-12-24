@@ -7,6 +7,7 @@ public ones so existing imports keep working."""
 
 from __future__ import annotations
 
+import contextlib
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -318,6 +319,26 @@ class ChatView(VerticalScroll):
     def max_scrollback(self) -> int:
         """Maximum number of message widgets tracked (live + flattened)."""
         return self._max_scrollback
+
+    def apply_max_scrollback(self, limit: int) -> None:
+        """Adopt a new scrollback cap at runtime (config hot-apply).
+
+        Lowering the limit evicts the oldest widgets immediately; raising it
+        takes effect on the next eviction pass. deque maxlen is immutable, so
+        the tracking deque is rebuilt to carry the new cap.
+        """
+        limit = max(1, int(limit))
+        if limit == self._max_scrollback:
+            return
+        self._max_scrollback = limit
+        excess_count = len(self._message_widgets) - limit
+        if excess_count > 0:
+            for oldest_widget in list(self._message_widgets)[:excess_count]:
+                with contextlib.suppress(Exception):
+                    oldest_widget.remove()
+            self._message_widgets = deque(list(self._message_widgets)[-limit:], maxlen=limit)
+        else:
+            self._message_widgets = deque(self._message_widgets, maxlen=limit)
 
     def add_flattened_message(self, widget: FlattenedMessage) -> None:
         """Mount a pre-flattened history message (session-replay fast path).

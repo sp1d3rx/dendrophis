@@ -591,6 +591,18 @@ class MainScreenEventHandler:
     def _on_config_reloaded(self, event: ConfigReloadedEvent) -> None:
         """Rebuild the sidebar only when its layout-affecting config changed."""
         self.call_later(self._rebuild_sidebar_if_changed)
+        self.call_later(self._apply_scrollback_limit)
+
+    def _apply_scrollback_limit(self) -> None:
+        """Hot-apply ui.scrollback_limit so edits take effect without a restart."""
+        if not self.is_mounted:
+            return
+        try:
+            chat = self.query_one(ChatView)
+        except NoMatches:
+            return
+        with contextlib.suppress(Exception):
+            chat.apply_max_scrollback(self._session.config.ui.scrollback_limit)
 
     @staticmethod
     def _sidebar_layout_snapshot(sidebar_config) -> tuple[str, int, tuple[str, ...]]:

@@ -75,6 +75,7 @@ ui:
     surface: "#14171C"
     text: "#D8DEE9"
     neutral: "#9CA3AF"
+  # Maximum message widgets kept in the chat log (oldest evicted past this cap; hot-applies on config reload)
   scrollback_limit: 200
   sidebar:
     # left | right | disabled (hides the sidebar entirely)
