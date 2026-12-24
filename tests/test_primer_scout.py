@@ -12,7 +12,7 @@ import pytest
 import dendrophis.memory.project as project_module
 import dendrophis.session.primer as primer_module
 from dendrophis.memory.project import FileEntry, ProjectPrimer, save_primer
-from dendrophis.session.primer import PrimerManager, _python_structure_evidence
+from dendrophis.session.primer import PrimerManager, _python_structure_evidence, _rust_structure_evidence
 from dendrophis.subagents.executor import ExecutionResult, SubagentExecutor
 from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
@@ -116,6 +116,130 @@ def test_python_structure_evidence_captures_classes_and_signatures():
 
 def test_python_structure_evidence_handles_syntax_error():
     assert _python_structure_evidence("def broken(:") == ""
+
+
+def test_rust_structure_evidence_captures_items():
+    source = (
+        "//! Module doc.\n"
+        "use std::collections::HashMap;\n"
+        "pub use crate::prelude::*;\n"
+        "pub mod config;\n"
+        "mod helpers {\n"
+        "    fn helper() -> u32 {\n"
+        "        1\n"
+        "    }\n"
+        "}\n"
+        "#[derive(Debug)]\n"
+        "/// The widget doc.\n"
+        "pub struct Widget<T: Clone> {\n"
+        "    /// The name field.\n"
+        "    pub name: String,\n"
+        "    tags: Vec<T>,\n"
+        "}\n"
+        "struct Point(i32, i32);\n"
+        "enum Color {\n"
+        "    Red,\n"
+        "    Rgb(u8, u8, u8),\n"
+        "}\n"
+        "pub trait Shape<'a> {\n"
+        "    /// Area doc.\n"
+        "    fn area(&self) -> f64;\n"
+        "}\n"
+        "impl<T: Clone> Widget<T> {\n"
+        "    pub async fn new(name: String) -> Self {\n"
+        "        Self { name, tags: Vec::new() }\n"
+        "    }\n"
+        "}\n"
+        "impl Default for Color {\n"
+        "    fn default() -> Self {\n"
+        "        Color::Red\n"
+        "    }\n"
+        "}\n"
+        "macro_rules! log_it {\n"
+        "    ($e:expr) => { println!(\"{}\", $e) };\n"
+        "}\n"
+        "fn main() {\n"
+        "    println!(\"// not a comment\");\n"
+        "}\n"
+    )
+    evidence = _rust_structure_evidence(source)
+    assert "module docstring: Module doc." in evidence
+    assert "use std::collections::HashMap: L2" in evidence
+    assert "use crate::prelude::*: L3" in evidence
+    assert "mod config: L4" in evidence
+    assert "mod helpers: L5-9" in evidence
+    assert "  fn helper() -> u32: L6-8" in evidence
+    assert "struct Widget<T: Clone>: L12-16 — The widget doc." in evidence
+    assert "  name: String: L14 — The name field." in evidence
+    assert "  tags: Vec<T>: L15" in evidence
+    assert "struct Point: L17" in evidence
+    assert "enum Color: L18-21" in evidence
+    assert "  Red: L19" in evidence
+    assert "  Rgb: L20" in evidence
+    assert "trait Shape<'a>: L22-25" in evidence
+    assert "  fn area(&self) -> f64: L24 — Area doc." in evidence
+    assert "impl Widget<T>: L26-30" in evidence
+    assert "  async fn new(name: String) -> Self: L27-29" in evidence
+    assert "impl Default for Color: L31-35" in evidence
+    assert "  fn default() -> Self: L32-34" in evidence
+    assert "macro log_it: L36" in evidence
+    assert "fn main(): L39-41" in evidence
+
+
+def test_rust_structure_evidence_handles_multiline_signatures_and_comments():
+    source = (
+        "fn wrapped(\n"
+        "    first: i32,\n"
+        "    second: String,\n"
+        ") -> Result<(), Error> {\n"
+        "    /* block\n"
+        "       comment */\n"
+        "    Ok(())\n"
+        "}\n"
+        "use std::io::{\n"
+        "    Read,\n"
+        "    Write,\n"
+        "};\n"
+    )
+    evidence = _rust_structure_evidence(source)
+    assert "fn wrapped(first: i32, second: String) -> Result<(), Error>: L1-8" in evidence
+    assert "use std::io::{Read, Write}: L9" in evidence
+
+
+def test_rust_structure_evidence_never_raises_on_broken_input():
+    assert isinstance(_rust_structure_evidence("fn broken( {{{"), str)
+    assert isinstance(_rust_structure_evidence("struct"), str)
+    assert isinstance(_rust_structure_evidence(""), str)
+
+
+def test_structure_evidence_dispatches_by_extension():
+    from dendrophis.session.primer import _structure_evidence_for_file
+
+    rust_source = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"
+    assert "fn add(a: i32, b: i32) -> i32" in _structure_evidence_for_file("src/lib.rs", rust_source)
+    assert "def top" in _structure_evidence_for_file("mod.py", "def top():\n    pass\n")
+    assert _structure_evidence_for_file("notes.md", rust_source) == ""
+    assert _structure_evidence_for_file("script.js", "function f() {}") == ""
+
+
+def test_rust_file_gets_structure_evidence_in_primer(primer_dir, project_root):
+    """A tracked .rs file carries structure evidence through save/reload."""
+    from dendrophis.memory.project import load_primer
+
+    (project_root / "lib.rs").write_text(
+        "//! Rust lib.\n"
+        "pub fn add(a: i32, b: i32) -> i32 {\n"
+        "    a + b\n"
+        "}\n"
+    )
+    manager, _ = make_manager(project_root)
+    project_id = manager.save_project_primer(extra_files=["lib.rs"])
+    assert project_id is not None
+    reloaded = load_primer(project_id)
+    rust_entry = next(entry for entry in reloaded.key_files if entry.path == "lib.rs")
+    assert rust_entry.language == "rust"
+    assert "module docstring: Rust lib." in rust_entry.structure
+    assert "fn add(a: i32, b: i32) -> i32" in rust_entry.structure
 
 
 # ── Save + background scout refresh ─────────────────────────────────────────
@@ -253,7 +377,9 @@ def test_file_marker_with_timestamp_prefix_is_tracked(primer_dir, project_root):
 
     project_id = manager.save_project_primer()
     reloaded = load_primer(project_id)
-    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+    # The repo scan also tracks beta.py; the marker's contract is that alpha.py
+    # is captured from the [File: ...] marker itself.
+    assert "alpha.py" in [entry.path for entry in reloaded.key_files]
 
 
 @pytest.mark.asyncio
@@ -737,13 +863,17 @@ def test_temp_files_never_enter_primer(primer_dir, project_root):
     project_id = manager.save_project_primer(extra_files=["alpha.py", "tmp_repro.py"])
 
     reloaded = load_primer(project_id)
-    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+    tracked = [entry.path for entry in reloaded.key_files]
+    assert "tmp_repro.py" not in tracked
+    assert "alpha.py" in tracked
 
     # Deleted temp file: still absent, and verify is a no-op for it.
     temp_file.unlink()
     changed_paths = reloaded.verify_files(project_root)
     assert "tmp_repro.py" not in changed_paths
-    assert [entry.path for entry in reloaded.key_files] == ["alpha.py"]
+    tracked = [entry.path for entry in reloaded.key_files]
+    assert "tmp_repro.py" not in tracked
+    assert "alpha.py" in tracked
 
 
 def test_is_excluded_from_primer_patterns():
@@ -996,4 +1126,7 @@ def test_save_project_primer_extra_files_rejects_traversal_and_normalizes(primer
     reloaded = load_primer(project_id)
     assert reloaded is not None
     tracked_paths = [entry.path for entry in reloaded.key_files]
-    assert tracked_paths == ["alpha.py"]
+    # Traversal rejected, './alpha.py' normalized; the repo scan also tracks
+    # beta.py, so the contract is membership, not an exact list.
+    assert "alpha.py" in tracked_paths
+    assert "outside_secret.py" not in tracked_paths

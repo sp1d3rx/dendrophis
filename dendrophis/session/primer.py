@@ -14,6 +14,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import re
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from dendrophis.context.tokenizer import count_tokens
 from dendrophis.events.protocol import IEventBus
 from dendrophis.events.types import ToolExecutionFinishedEvent
 from dendrophis.memory.project import (
+    _EXTENSION_MAP,
     FileEntry,
     ProjectPrimer,
     _hash_file,
@@ -113,17 +116,42 @@ _MANIFEST_BUDGET_CHARS = 24000
 # progress survives cancellation or mid-loop failure.
 _SCOUT_CHUNK_MAX_FILES = 10
 _SCOUT_CHUNK_MAX_EVIDENCE_CHARS = 48000
+# Bounded full-repo scan on save: scout tracks the whole project, not just
+# files the session touched. Deterministic walk order, capped file count and
+# per-file size keep the save bounded on huge repos.
+_REPO_SCAN_MAX_FILES = 400
+_REPO_SCAN_MAX_FILE_BYTES = 512 * 1024
+_REPO_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".tox",
+        ".nox",
+        ".idea",
+        ".vscode",
+        "target",
+        "vendor",
+        "node_modules",
+        "__pycache__",
+    }
+)
+# Extensionless files that are still meaningful primer material.
+_REPO_SCAN_EXTRA_NAMES = frozenset({"Dockerfile", "Makefile", "LICENSE", "CHANGELOG"})
 
 
 def _structure_evidence_for_file(path: str, source_text: str) -> str:
-    """Derive cached structural evidence for a file (Python only, LLM-free)."""
-    if not path.endswith(".py"):
-        return ""
+    """Derive cached structural evidence for a file (Python and Rust, LLM-free)."""
     try:
-        return _python_structure_evidence(source_text)[:_SCOUT_STRUCTURE_CAP]
+        if path.endswith(".py"):
+            return _python_structure_evidence(source_text)[:_SCOUT_STRUCTURE_CAP]
+        if path.endswith(".rs"):
+            return _rust_structure_evidence(source_text)[:_SCOUT_STRUCTURE_CAP]
     except Exception as structure_error:
         logger.debug("Structure evidence failed for %s: %s", path, structure_error)
-        return ""
+    return ""
 
 
 def _python_structure_evidence(source_text: str) -> str:
@@ -198,6 +226,331 @@ def _format_signature(function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
         return f"def {function_node.name}(...)"
 
 
+# ── Rust structural evidence ────────────────────────────────────────────────
+
+_RUST_USE_RE = re.compile(r"^(?:pub\s+)?use\s+(.+)$")
+_RUST_MOD_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\b")
+_RUST_FN_RE = re.compile(
+    r"^(?:(?:pub(?:\([^)]*\))?\s+|async\s+|unsafe\s+|extern\s+(?:\"[^\"]*\"\s+|'\w+\s+)?|const\s+|default\s+)*)(fn\s+.*)$"
+)
+_RUST_STRUCT_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(struct\s+\w+\b.*)$")
+_RUST_ENUM_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(enum\s+\w+\b.*)$")
+_RUST_TRAIT_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(trait\s+\w+\b.*)$")
+_RUST_IMPL_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(impl\b.*)$")
+_RUST_MACRO_RULES_RE = re.compile(r"^macro_rules!\s*(\w+)")
+_RUST_STRUCT_FIELD_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*([^;{}]+?)\s*,?$")
+_RUST_ENUM_VARIANT_RE = re.compile(r"^(\w+)\s*(?:\(|=|\{|,|$)")
+_RUST_FN_PREFIX_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+|unsafe\s+|extern\s+(?:\"[^\"]*\"\s+|'\w+\s+)?|const\s+|default\s+)+"
+)
+
+
+def _structure_eligible(path: str) -> bool:
+    """True when a tracked file path can yield cached structural evidence."""
+    return path.endswith((".py", ".rs"))
+
+
+def _strip_rust_comments(raw_line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Strip line/block comments from one Rust source line.
+
+    Skips over string and raw-string literals so comment markers inside them
+    are not mistaken for comments. Returns (code_without_comments,
+    still_in_block_comment) — block comments may span lines.
+    """
+    code_chars: list[str] = []
+    index = 0
+    line_length = len(raw_line)
+    while index < line_length:
+        if in_block_comment:
+            comment_end = raw_line.find("*/", index)
+            if comment_end == -1:
+                return "", True
+            index = comment_end + 2
+            in_block_comment = False
+            continue
+        char = raw_line[index]
+        if char == "/" and index + 1 < line_length:
+            next_char = raw_line[index + 1]
+            if next_char == "/":
+                break
+            if next_char == "*":
+                in_block_comment = True
+                index += 2
+                continue
+        if char == '"':
+            code_chars.append(char)
+            index += 1
+            while index < line_length:
+                code_chars.append(raw_line[index])
+                if raw_line[index] == "\\" and index + 1 < line_length:
+                    index += 1
+                    code_chars.append(raw_line[index])
+                elif raw_line[index] == '"':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "r" and index + 1 < line_length and raw_line[index + 1] in "\"#":
+            hash_count = 0
+            probe_index = index + 1
+            while probe_index < line_length and raw_line[probe_index] == "#":
+                hash_count += 1
+                probe_index += 1
+            if probe_index < line_length and raw_line[probe_index] == '"':
+                terminator = '"' + "#" * hash_count
+                code_chars.append("r" + "#" * hash_count + '"')
+                index = probe_index + 1
+                while index < line_length:
+                    if raw_line.startswith(terminator, index):
+                        code_chars.append(terminator)
+                        index += len(terminator)
+                        break
+                    code_chars.append(raw_line[index])
+                    index += 1
+                continue
+        code_chars.append(char)
+        index += 1
+    return "".join(code_chars), in_block_comment
+
+
+def _rust_fn_label(signature_text: str) -> str:
+    """Strip visibility/unsafe/extern/const prefixes from a fn signature.
+
+    Keeps ``async`` (mirroring the Python evidence, which keeps ``async def``)
+    and the full signature text including generics and lifetimes.
+    """
+    label = signature_text.strip()
+    while True:
+        stripped_prefix = _RUST_FN_PREFIX_RE.sub("", label, count=1)
+        if stripped_prefix == label:
+            return label
+        label = stripped_prefix
+
+
+def _rust_impl_label(header_text: str) -> str:
+    """Render an impl header as its target type, stripping the generic list."""
+    body = header_text[len("impl") :].strip()
+    if body.startswith("<"):
+        angle_depth = 0
+        for char_index, char in enumerate(body):
+            if char == "<":
+                angle_depth += 1
+            elif char == ">":
+                angle_depth -= 1
+            if angle_depth == 0:
+                body = body[char_index + 1 :].strip()
+                break
+    return body
+
+
+def _rust_item_label(kind: str, joined_text: str) -> str:
+    """Render the evidence label for a (possibly multi-line) Rust item."""
+    if kind == "use":
+        match = _RUST_USE_RE.match(joined_text)
+        path_text = match.group(1) if match else joined_text
+        path_text = " ".join(path_text.split()).rstrip(";").strip()
+        path_text = path_text.replace("{ ", "{").replace(" }", "}").replace(",}", "}")
+        return f"use {path_text}"
+    if kind == "mod":
+        match = _RUST_MOD_RE.match(joined_text)
+        return f"mod {match.group(1)}" if match else joined_text
+    if kind == "fn":
+        signature = joined_text.split("{", 1)[0].split(";", 1)[0]
+        signature = " ".join(signature.split())
+        signature = signature.replace("( ", "(").replace(" )", ")").replace(",)", ")")
+        return _rust_fn_label(signature)
+    if kind == "impl":
+        header = joined_text.split("{", 1)[0]
+        return f"impl {_rust_impl_label(header)}"
+    if kind == "struct":
+        match = _RUST_STRUCT_RE.match(joined_text)
+        name_part = match.group(1) if match else joined_text
+        cut_index = len(name_part)
+        for delimiter in ("{", "("):
+            delimiter_index = name_part.find(delimiter)
+            if delimiter_index != -1:
+                cut_index = min(cut_index, delimiter_index)
+        return name_part[:cut_index].strip()
+    if kind == "enum":
+        match = _RUST_ENUM_RE.match(joined_text)
+        return (match.group(1) if match else joined_text).split("{", 1)[0].strip()
+    if kind == "trait":
+        match = _RUST_TRAIT_RE.match(joined_text)
+        return (match.group(1) if match else joined_text).split("{", 1)[0].strip()
+    return joined_text
+
+
+def _rust_structure_evidence(source_text: str) -> str:
+    """Build compact structural evidence for a Rust file via a line scanner.
+
+    Mirrors the Python evidence shape: one plain-text line per item with a
+    ``: L<line>`` suffix (``: L<start>-<end>`` for block items), two-space
+    indentation for members (struct fields, enum variants, trait/impl
+    methods), and `` — <doc>`` for ``///`` doc comments. Handles visibility,
+    generics, lifetimes, ``#[...]`` attributes, ``macro_rules!``, and
+    multi-line signatures. Never raises: unparseable input yields whatever
+    items were recognized before the problem.
+    """
+    structure_lines: list[str] = []
+    module_doc_lines: list[str] = []
+    pending_doc: str | None = None
+    in_block_comment = False
+    current_depth = 0
+    block_stack: list[dict[str, Any]] = []
+    pending_item: dict[str, Any] | None = None
+
+    for line_number, raw_line in enumerate(source_text.splitlines(), start=1):
+        # Doc comments must be inspected on the raw line: the comment stripper
+        # below would otherwise eat /// and //! like any other line comment.
+        if not in_block_comment:
+            raw_stripped = raw_line.strip()
+            if raw_stripped.startswith("///"):
+                pending_doc = raw_stripped[3:].strip()
+                continue
+            if raw_stripped.startswith("//!"):
+                module_doc_lines.append(raw_stripped[3:].strip())
+                continue
+        code, in_block_comment = _strip_rust_comments(raw_line, in_block_comment)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#[") or stripped.startswith("#!["):
+            continue
+
+        if pending_item is None:
+            item_kind: str | None = None
+            if _RUST_USE_RE.match(stripped):
+                item_kind = "use"
+            elif _RUST_MOD_RE.match(stripped):
+                item_kind = "mod"
+            elif _RUST_FN_RE.match(stripped):
+                item_kind = "fn"
+            elif _RUST_STRUCT_RE.match(stripped):
+                item_kind = "struct"
+            elif _RUST_ENUM_RE.match(stripped):
+                item_kind = "enum"
+            elif _RUST_TRAIT_RE.match(stripped):
+                item_kind = "trait"
+            elif _RUST_IMPL_RE.match(stripped):
+                item_kind = "impl"
+            if item_kind is None:
+                macro_match = _RUST_MACRO_RULES_RE.match(stripped)
+                if macro_match:
+                    doc_suffix = f" — {pending_doc}" if pending_doc else ""
+                    structure_lines.append(f"macro {macro_match.group(1)}: L{line_number}{doc_suffix}")
+                    pending_doc = None
+                else:
+                    top_block = block_stack[-1] if block_stack else None
+                    if top_block is not None and current_depth >= top_block["depth"]:
+                        if top_block["kind"] == "struct":
+                            field_match = _RUST_STRUCT_FIELD_RE.match(stripped)
+                            if field_match:
+                                field_doc_suffix = f" — {pending_doc}" if pending_doc else ""
+                                structure_lines.append(
+                                    f"  {field_match.group(1)}: {field_match.group(2)}: L{line_number}{field_doc_suffix}"
+                                )
+                                pending_doc = None
+                                continue
+                        elif top_block["kind"] == "enum":
+                            variant_match = _RUST_ENUM_VARIANT_RE.match(stripped)
+                            if variant_match:
+                                variant_doc_suffix = f" — {pending_doc}" if pending_doc else ""
+                                structure_lines.append(f"  {variant_match.group(1)}: L{line_number}{variant_doc_suffix}")
+                                pending_doc = None
+                                # Fall through: struct-variant bodies contain braces.
+                # Shared brace tracking for macro bodies and plain code lines.
+                current_depth += stripped.count("{") - stripped.count("}")
+                while block_stack and block_stack[-1]["depth"] > current_depth:
+                    finished_block = block_stack.pop()
+                    if finished_block["line_index"] is not None:
+                        start_line = finished_block["start_line"]
+                        structure_lines[finished_block["line_index"]] = structure_lines[
+                            finished_block["line_index"]
+                        ].replace(f": L{start_line}", f": L{start_line}-{line_number}", 1)
+                continue
+            pending_item = {
+                "kind": item_kind,
+                "parts": [stripped],
+                "start_line": line_number,
+                "indent": "  " * current_depth,
+            }
+        else:
+            pending_item["parts"].append(stripped)
+
+        joined = " ".join(pending_item["parts"])
+        opens = joined.count("{")
+        closes = joined.count("}")
+        if pending_item["kind"] == "use":
+            # A use item ends at its semicolon; braces inside are path syntax.
+            if joined.endswith(";"):
+                label = _rust_item_label("use", joined)
+                doc_suffix = f" — {pending_doc}" if pending_doc else ""
+                structure_lines.append(
+                    f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}"
+                )
+                pending_doc = None
+                pending_item = None
+            continue
+        if joined.endswith(";") and opens == 0:
+            label = _rust_item_label(pending_item["kind"], joined)
+            doc_suffix = f" — {pending_doc}" if pending_doc else ""
+            structure_lines.append(
+                f"{pending_item['indent']}{label}: L{pending_item['start_line']}{doc_suffix}"
+            )
+            pending_doc = None
+            pending_item = None
+        elif opens > 0:
+            kind = pending_item["kind"]
+            start_line = pending_item["start_line"]
+            label = _rust_item_label(kind, joined)
+            doc_suffix = f" — {pending_doc}" if pending_doc else ""
+            line_index = len(structure_lines)
+            structure_lines.append(f"{pending_item['indent']}{label}: L{start_line}{doc_suffix}")
+            pending_doc = None
+            pending_item = None
+            current_depth += opens - closes
+            block_stack.append(
+                {
+                    "kind": kind,
+                    "start_line": start_line,
+                    "line_index": line_index,
+                    "depth": current_depth,
+                }
+            )
+
+    if module_doc_lines:
+        structure_lines.insert(0, f"module docstring: {module_doc_lines[0]}")
+    return "\n".join(structure_lines)[:_SCOUT_STRUCTURE_CAP]
+
+
+def _iter_repo_scan_files(root: Path) -> list[str]:
+    """Deterministic, bounded candidate list for the full-repo scan.
+
+    Walks the project root pruning hidden and heavy directories, keeps only
+    known text extensions (plus a few extensionless staples) and files under
+    the per-file size cap. Returns project-relative posix paths in sorted
+    order, capped at _REPO_SCAN_MAX_FILES.
+    """
+    candidates: list[str] = []
+    for dir_path, dir_names, file_names in os.walk(root):
+        dir_names[:] = sorted(
+            dir_name for dir_name in dir_names if not dir_name.startswith(".") and dir_name not in _REPO_SCAN_SKIP_DIRS
+        )
+        for file_name in sorted(file_names):
+            if len(candidates) >= _REPO_SCAN_MAX_FILES:
+                return candidates
+            if file_name not in _REPO_SCAN_EXTRA_NAMES and Path(file_name).suffix.lstrip(".") not in _EXTENSION_MAP:
+                continue
+            full_path = Path(dir_path) / file_name
+            try:
+                if full_path.stat().st_size > _REPO_SCAN_MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            candidates.append(str(full_path.relative_to(root)))
+    return candidates
+
+
 class PrimerManager:
     """Manages project primer creation, loading, and manifest injection for sessions.
 
@@ -218,6 +571,7 @@ class PrimerManager:
         saver: Callable[[list[str] | None], str | None] | None = None,
         tool_registry: Any | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        manifest_injection: bool = True,
     ) -> None:
         self._context = context
         self._understanding_detector = understanding_detector
@@ -227,6 +581,9 @@ class PrimerManager:
         # on the built-in noise patterns; injected by SessionFactory so every
         # capture path and load-primer prune honors them.
         self._exclude_patterns: tuple[str, ...] = tuple(exclude_patterns or ())
+        # Full-manifest injection vs one-line pointer (caching.primer_manifest_injection).
+        # Default True keeps legacy behavior for callers that do not pass the flag.
+        self._manifest_injection = manifest_injection
         # Invoked after a background scout refresh completes (success or
         # failure) so the UI can refresh primer state. Set by the factory.
         self._scout_refresh_done_callback = scout_refresh_done_callback
@@ -371,14 +728,14 @@ class PrimerManager:
                         and existing_entry.mtime_ns > 0
                         and existing_entry.mtime_ns == stat_info.st_mtime_ns
                         and existing_entry.size_bytes == stat_info.st_size
-                        and (not relative_path.endswith(".py") or existing_entry.structure)
+                        and (not _structure_eligible(relative_path) or existing_entry.structure)
                     ):
                         return
                     text = full_file_path.read_text(encoding="utf-8", errors="replace")
                     if (
                         existing_entry is not None
                         and existing_entry.content_hash == _hash_file(full_file_path)
-                        and (not relative_path.endswith(".py") or existing_entry.structure)
+                        and (not _structure_eligible(relative_path) or existing_entry.structure)
                     ):
                         existing_entry.mtime_ns = stat_info.st_mtime_ns
                         existing_entry.size_bytes = stat_info.st_size
@@ -438,6 +795,13 @@ class PrimerManager:
                         relative_path = _resolve_path(str(candidate_path))
                 if relative_path:
                     _capture_file(relative_path)
+
+            # Path 4: Bounded full-repo scan — scout tracks the whole project,
+            # not just files the session touched. _capture_file dedupes against
+            # existing entries (mtime/hash fast path), so unchanged files cost
+            # a stat, not a re-read.
+            for relative_path in _iter_repo_scan_files(resolved_root):
+                _capture_file(relative_path)
 
             if self._understanding_detector.is_established():
                 primer.understanding = (
@@ -641,10 +1005,7 @@ class PrimerManager:
                     continue
                 source_text = full_path.read_text(encoding="utf-8", errors="replace")
                 evidence["content"] = source_text[:_SCOUT_CONTENT_CAP]
-                if file_entry.path.endswith(".py"):
-                    evidence["structure"] = _python_structure_evidence(source_text)
-                else:
-                    evidence["structure"] = ""
+                evidence["structure"] = _structure_evidence_for_file(file_entry.path, source_text)
             except OSError as read_error:
                 self._log(f"Scout evidence unreadable for {file_entry.path}: {read_error}")
                 evidence["content"] = ""
@@ -738,6 +1099,23 @@ class PrimerManager:
             # the manifest never presents structure data from an old revision.
             result["structure_refreshed"] = self._refresh_structure_evidence(root, primer)
 
+            if not self._manifest_injection:
+                # Pointer mode: one line in the stable prefix instead of the
+                # full manifest. The orchestrator asks scout (ask_scout tool)
+                # which files a task needs; the summaries stay on disk.
+                summarised_count = sum(1 for file_entry in primer.key_files if file_entry.summary)
+                pointer_text = (
+                    f"{_MANIFEST_PREFIX} for {primer.project_name} — {len(primer.key_files)} tracked "
+                    f"file(s), {summarised_count} summarised. Use the ask_scout tool to find the files "
+                    "a task needs, then read them in full with the read tool.]"
+                )
+                if self._context.remove_messages_with_prefix(_MANIFEST_PREFIX):
+                    self._context.recalculate_tokens()
+                self._context.insert_system_after_prompt(pointer_text)
+                result["injected"] = 1
+                result["injected_files"] = [file_entry.path for file_entry in primer.key_files]
+                return result
+
             manifest_text, omitted_count = self._build_manifest_text(primer)
             result["omitted_files"] = omitted_count
 
@@ -817,7 +1195,7 @@ class PrimerManager:
         """Re-derive structure evidence locally for stale or evidence-less entries.
 
         LLM-free: reads each file from disk and rebuilds the structural
-        evidence (Python only). Files whose content hash changed since the
+        evidence (Python and Rust). Files whose content hash changed since the
         cached evidence were derived also get their hash updated and are
         persisted, so repeated injections are hash-gated no-ops.
 
@@ -827,9 +1205,10 @@ class PrimerManager:
         hash_changed = False
         for file_entry in primer.key_files:
             full_path = root / file_entry.path
-            # Only Python files yield structural evidence; non-Python files
-            # always have structure == "" and must not be re-read every time.
-            evidence_is_missing = file_entry.path.endswith(".py") and not file_entry.structure
+            # Only structural-language files (.py/.rs) yield structural
+            # evidence; other files always have structure == "" and must not
+            # be re-read every time.
+            evidence_is_missing = _structure_eligible(file_entry.path) and not file_entry.structure
             try:
                 stat_info = full_path.stat()
             except OSError:
