@@ -547,6 +547,60 @@ async def test_refresh_chunks_large_stale_sets(primer_dir, project_root, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_refresh_publishes_progress_per_file(primer_dir, project_root):
+    """ScoutProgressEvent fires after every file, advancing the UI counter live."""
+    from dendrophis.events import ScoutProgressEvent
+    from dendrophis.memory.project import _project_id
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="p")
+    for file_index in range(3):
+        module_path = f"mod_{file_index:02d}.py"
+        (project_root / module_path).write_text("x = 1\n")
+        primer.add_file(module_path, "x = 1", summary="")
+    save_primer(primer)
+
+    async def fake_execute(agent, payload, context=None):
+        scouted_paths = [item["path"] for item in payload["files"]]
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "",
+                    "files": [{"path": path, "summary": f"Sum of {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+
+    published: list = []
+
+    class RecordingBus:
+        def publish(self, event):
+            published.append(event)
+
+        def subscribe(self, event_type, handler):
+            return MagicMock()
+
+    manager._event_bus = RecordingBus()
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["scouted"] == 3
+    progress_events = [event for event in published if isinstance(event, ScoutProgressEvent)]
+    # One event per summarised file, counter advancing 1 -> 2 -> 3.
+    assert [event.summarised_count for event in progress_events] == [1, 2, 3]
+    assert all(event.file_count == 3 for event in progress_events)
+    # stale_count drains as each changed file gets its summary.
+    assert [event.stale_count for event in progress_events] == [2, 1, 0]
+
+
+@pytest.mark.asyncio
 async def test_refresh_skipped_files_stay_stale_and_are_retried(primer_dir, project_root):
     """Files the scout silently omits keep their old hash/summary and get retried."""
     from dendrophis.memory.project import _project_id, load_primer

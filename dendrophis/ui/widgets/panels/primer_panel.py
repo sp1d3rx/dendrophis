@@ -18,6 +18,7 @@ from dendrophis.events import (
     EventBus,
     PrimerLoadedEvent,
     PrimerScreenRequest,
+    ScoutProgressEvent,
     listen,
 )
 from dendrophis.ui.widgets.panels.base import TextPanel
@@ -90,6 +91,15 @@ class PrimerPanel(TextPanel):
         self._primer_summarised_count = event.summarised_count
         self._primer_stale_count = event.stale_count
         self._primer_manifest_tokens = event.manifest_tokens
+        self.update_value()
+
+    @listen
+    def _on_scout_progress(self, event: ScoutProgressEvent) -> None:
+        """Advance the scouting progress counter as each file is summarised."""
+        self._primer_loaded = True
+        self._primer_file_count = event.file_count
+        self._primer_summarised_count = event.summarised_count
+        self._primer_stale_count = event.stale_count
         self.update_value()
 
     @staticmethod

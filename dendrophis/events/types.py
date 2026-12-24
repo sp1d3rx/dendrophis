@@ -715,6 +715,21 @@ class PrimerLoadedEvent(PrimerEvent):
     manifest_tokens: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class ScoutProgressEvent(PrimerEvent):
+    """Scout has summarised more primer files; the UI progress counter advances.
+
+    Published after every file the background scout refresh summarises, so the
+    primer panel shows live '1/N', '2/N', … progress instead of staying at
+    '0/N scouting…' until the whole refresh finishes.
+    """
+
+    project_id: str | None
+    file_count: int
+    summarised_count: int
+    stale_count: int = 0
+
+
 # =============================================================================
 # Understanding Events
 # =============================================================================

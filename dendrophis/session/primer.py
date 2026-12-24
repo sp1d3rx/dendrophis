@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from dendrophis.context.tokenizer import count_tokens
 from dendrophis.events.protocol import IEventBus
-from dendrophis.events.types import ToolExecutionFinishedEvent
+from dendrophis.events.types import ScoutProgressEvent, ToolExecutionFinishedEvent
 from dendrophis.memory.project import (
     _EXTENSION_MAP,
     FileEntry,
@@ -1068,6 +1068,33 @@ class PrimerManager:
             chunks.append(current_chunk)
         return chunks
 
+    def _publish_scout_progress(self, primer: ProjectPrimer, new_hashes_by_path: dict[str, str]) -> None:
+        """Emit ScoutProgressEvent so the UI counter advances as files are summarised.
+
+        The background refresh only republishes full primer state when it
+        finishes (via the done callback), so without this the primer panel sits
+        at '0/N scouting…' for the whole run. Publishing after every file gives
+        live '1/N', '2/N', … progress. No-op without an event bus (tests,
+        bus-less sessions).
+        """
+        if self._event_bus is None:
+            return
+        summarised_count = sum(1 for file_entry in primer.key_files if file_entry.summary)
+        stale_count = sum(
+            1
+            for file_entry in primer.key_files
+            if not file_entry.summary
+            or file_entry.content_hash != new_hashes_by_path.get(file_entry.path, file_entry.content_hash)
+        )
+        self._event_bus.publish(
+            ScoutProgressEvent(
+                project_id=primer.project_id,
+                file_count=len(primer.key_files),
+                summarised_count=summarised_count,
+                stale_count=stale_count,
+            )
+        )
+
     async def refresh_primer_summaries(self, project_id: str) -> dict[str, Any]:
         """Run the scout subagent over stale/un-summarized primer files.
 
@@ -1158,7 +1185,10 @@ class PrimerManager:
                             file_entry.content_hash = new_hashes_by_path[file_entry.path]
                         primer.mark_fresh(file_entry.path)
                         chunk_scouted += 1
-                result["scouted"] += chunk_scouted
+                        result["scouted"] += 1
+                        # Advance the UI progress counter after every file,
+                        # not just when the whole refresh finishes.
+                        self._publish_scout_progress(primer, new_hashes_by_path)
 
                 understanding_text = str(scout_result.get("understanding", "")).strip()
                 if understanding_text:
