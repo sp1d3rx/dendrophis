@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -693,6 +694,44 @@ def _iter_repo_scan_files(root: Path) -> list[str]:
     return candidates
 
 
+def _git_tracked_files(root: Path) -> list[str]:
+    """List the project's git-tracked files, bounded by the repo-scan caps.
+
+    Returns project-relative posix paths in git index order, capped at
+    _REPO_SCAN_MAX_FILES and skipping files over _REPO_SCAN_MAX_FILE_BYTES.
+    Returns an empty list when git is unavailable — no .git at the root,
+    git not installed, or ``git ls-files`` fails — so callers can seed an
+    empty primer without error handling.
+    """
+    if not (root / ".git").exists():
+        return []
+    try:
+        completed = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=root,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    tracked_files: list[str] = []
+    for raw_path in completed.stdout.decode("utf-8", errors="replace").split("\0"):
+        if not raw_path:
+            continue
+        if len(tracked_files) >= _REPO_SCAN_MAX_FILES:
+            break
+        full_path = root / raw_path
+        try:
+            if not full_path.is_file() or full_path.stat().st_size > _REPO_SCAN_MAX_FILE_BYTES:
+                continue
+        except OSError:
+            continue
+        tracked_files.append(raw_path)
+    return tracked_files
+
+
 class PrimerManager:
     """Manages project primer creation, loading, and scout-directive injection.
 
@@ -887,6 +926,16 @@ class PrimerManager:
                     )
                 except OSError as read_error:
                     self._log(f"Skipping unreadable primer file {relative_path}: {read_error}")
+
+            # Path 0: Empty-primer git seed — when the index is empty and the
+            # project is git-backed, seed from `git ls-files` so an empty
+            # primer auto-populates on first use with no manual save. Bounded
+            # by the repo-scan caps (400 files, 512 KB per file); the token
+            # budget is enforced by _save_primer_within_budget below. Git-
+            # unavailable projects keep the empty primer (no error).
+            if not primer.key_files:
+                for relative_path in _git_tracked_files(resolved_root):
+                    _capture_file(relative_path)
 
             # Path 1: [File: ...] markers in user/assistant messages (from @file autocomplete)
             # Scan full-fidelity transcript when available so pruned/compacted reads are retained.
@@ -1165,6 +1214,12 @@ class PrimerManager:
                 return None
 
             primer = load_primer(_project_id(root), self._exclude_patterns)
+            if (primer is None or not primer.key_files) and (root / ".git").exists():
+                # Empty (or missing) primer on a git-backed project: auto-seed
+                # from git so first use needs no manual save. Non-git projects
+                # keep the empty primer (no error).
+                self.save_project_primer()
+                primer = load_primer(_project_id(root), self._exclude_patterns)
             if primer is None:
                 return None
 
