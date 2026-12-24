@@ -94,22 +94,47 @@ def mutation_paths_from_tool_call(tool: Any, raw_arguments: str | None) -> list[
     return candidate_paths or None
 
 
-# Marker prefix for the injected primer manifest (used to find/replace it).
+# Marker prefix for the legacy injected primer manifest/pointer. Kept only so
+# re-injection can sweep old primer messages out of the main agent's context.
 _MANIFEST_PREFIX = "[Primer: project manifest"
+# The thin scout-first directive is the ONLY primer context injected into the
+# main agent: the scout owns file selection end to end. The agent asks the
+# scout (ask_scout tool) which files a task needs before it changes anything.
+_SCOUT_DIRECTIVE_PREFIX = "[Scout directive"
+_SCOUT_DIRECTIVE_TEXT = (
+    "[Scout directive: the scout owns file selection for this project. Before "
+    "changing any files, ask the scout (ask_scout tool) which files the task "
+    "needs — it is the authority on which files to touch. Read those files in "
+    "full with the read tool, then edit.]"
+)
 
 
 # Per-file content cap when feeding evidence to the scout subagent.
 _SCOUT_CONTENT_CAP = 12000
 # Structure evidence cap (analyze_functions-style YAML per file).
 _SCOUT_STRUCTURE_CAP = 4000
-# Hard cap on a single stored scout summary (chars). The manifest is injected
-# into every session, so a verbose model must not be able to bloat it.
-_SUMMARY_CAP = 300
+# Hard cap on a single stored scout summary (chars). Summaries are now rich
+# (purpose, key symbols, dependencies, notable behavior) and the scout answers
+# file-selection questions from them alone, so the cap is generous; the total
+# primer token budget below is the binding constraint on aggregate size.
+_SUMMARY_CAP = 1200
+# Hard token budget for the STORED primer payload the scout works from:
+# understanding + every per-file summary + every structure block. Enforced
+# before every manager-initiated save, so growing summaries can never push
+# the scout's working set past this.
+_PRIMER_TOKEN_BUDGET = 16000
+# Floor for proportional summary shrinkage: no summary is trimmed below this
+# many chars while dropping whole entries is still an option.
+_SUMMARY_FLOOR_CHARS = 120
 # Total character budget for the manifest body (summaries + fallback
 # structure blocks). Large projects (e.g. a Django install with hundreds of
 # tracked files) exceed this easily; entries beyond the budget are listed by
 # path only, and the overflow count is reported so the UI/scout can react.
-_MANIFEST_BUDGET_CHARS = 24000
+# Raised from 24000 to sit above the worst-case stored payload: with the
+# primer capped at _PRIMER_TOKEN_BUDGET tokens (~64k chars), the rendered
+# manifest must be able to carry all of it. This is a rendering backstop —
+# the token budget is the binding constraint.
+_MANIFEST_BUDGET_CHARS = 60000
 # Scout refresh chunking: stale files are sent to the scout in bounded batches
 # so a session that touched dozens of files never produces one giant prompt /
 # one long LLM call. Each chunk is persisted independently, so partial
@@ -152,6 +177,123 @@ def _structure_evidence_for_file(path: str, source_text: str) -> str:
     except Exception as structure_error:
         logger.debug("Structure evidence failed for %s: %s", path, structure_error)
     return ""
+
+
+def _primer_stored_token_count(primer: ProjectPrimer) -> int:
+    """Token count of the stored primer payload the scout works from.
+
+    Covers everything persisted for the scout's benefit: the project
+    understanding narrative, every per-file summary, and every cached
+    structure block. File contents themselves are never stored, so they are
+    not counted.
+    """
+    total_tokens = count_tokens(primer.understanding)
+    for file_entry in primer.key_files:
+        total_tokens += count_tokens(file_entry.summary) + count_tokens(file_entry.structure)
+    return total_tokens
+
+
+def _enforce_primer_token_budget(primer: ProjectPrimer) -> dict[str, int]:
+    """Shrink the stored primer payload to stay under _PRIMER_TOKEN_BUDGET tokens.
+
+    Allocation strategy (the documented choice):
+
+    1. Structure evidence goes first, but only for entries that already have a
+       scout summary — the summary supersedes the signature dump, and structure
+       is re-derived locally for free whenever the scout needs it.
+    2. Any remaining overflow is absorbed by shrinking every summary
+       proportionally toward _SUMMARY_FLOOR_CHARS, so no file loses its place
+       in the index: the scout answers 'which files exist / what does X do'
+       from the summaries alone, and a trimmed summary still beats a missing
+       one. Token counts are not linear in chars, so after the proportional
+       pass the longest summaries are shaved by 10% at a time until the
+       payload fits or every summary sits at the floor.
+    3. If the project is so large that even floor-sized summaries overflow,
+       the least informative entries are dropped first — entries with neither
+       summary nor structure, then the shortest summaries.
+
+    Mutates the primer in place. Returns {'dropped': int, 'trimmed': int}.
+    """
+    stats = {"dropped": 0, "trimmed": 0}
+    total_tokens = _primer_stored_token_count(primer)
+    if total_tokens < _PRIMER_TOKEN_BUDGET:
+        return stats
+
+    # Pass 1: drop structure that a summary already supersedes.
+    for file_entry in primer.key_files:
+        if file_entry.summary and file_entry.structure:
+            file_entry.structure = ""
+    total_tokens = _primer_stored_token_count(primer)
+    if total_tokens < _PRIMER_TOKEN_BUDGET:
+        return stats
+
+    # Pass 2: proportional shrink of every summary toward the floor.
+    fixed_tokens = count_tokens(primer.understanding) + sum(
+        count_tokens(file_entry.structure) for file_entry in primer.key_files
+    )
+    summary_tokens = sum(
+        count_tokens(file_entry.summary) for file_entry in primer.key_files if file_entry.summary
+    )
+    if summary_tokens > 0:
+        available_tokens = max(0, _PRIMER_TOKEN_BUDGET - fixed_tokens)
+        scale = min(1.0, available_tokens / summary_tokens)
+        for file_entry in primer.key_files:
+            if not file_entry.summary:
+                continue
+            target_chars = max(_SUMMARY_FLOOR_CHARS, int(len(file_entry.summary) * scale))
+            if target_chars < len(file_entry.summary):
+                file_entry.summary = file_entry.summary[:target_chars].rstrip()
+                stats["trimmed"] += 1
+        total_tokens = _primer_stored_token_count(primer)
+
+    # Shave the longest summaries until the payload fits or all sit at the floor.
+    while total_tokens >= _PRIMER_TOKEN_BUDGET:
+        shrinkable_entries = [
+            file_entry
+            for file_entry in primer.key_files
+            if file_entry.summary and len(file_entry.summary) > _SUMMARY_FLOOR_CHARS
+        ]
+        if not shrinkable_entries:
+            break
+        longest_entry = max(shrinkable_entries, key=lambda file_entry: len(file_entry.summary))
+        longest_entry.summary = longest_entry.summary[
+            : max(_SUMMARY_FLOOR_CHARS, int(len(longest_entry.summary) * 0.9))
+        ].rstrip()
+        total_tokens = _primer_stored_token_count(primer)
+
+    # Pass 3: still over — drop the least informative entries.
+    while total_tokens >= _PRIMER_TOKEN_BUDGET and primer.key_files:
+        drop_candidates = sorted(
+            primer.key_files,
+            key=lambda file_entry: (
+                bool(file_entry.summary),
+                bool(file_entry.structure),
+                len(file_entry.summary),
+            ),
+        )
+        victim = drop_candidates[0]
+        primer.key_files.remove(victim)
+        stats["dropped"] += 1
+        total_tokens = _primer_stored_token_count(primer)
+
+    return stats
+
+
+def _save_primer_within_budget(primer: ProjectPrimer) -> Path:
+    """Enforce the stored-primer token budget, then persist.
+
+    Every manager-initiated save goes through here so no write path — scout
+    summary refresh, structure re-derivation, tracking, untracking — can push
+    the scout's working set past _PRIMER_TOKEN_BUDGET tokens.
+    """
+    shrink_stats = _enforce_primer_token_budget(primer)
+    if shrink_stats["dropped"] or shrink_stats["trimmed"]:
+        logger.debug(
+            "Primer token budget enforced: dropped %d, trimmed %d entr(ies)",
+            shrink_stats["dropped"],
+            shrink_stats["trimmed"],
+        )
+    return save_primer(primer)
 
 
 def _python_structure_evidence(source_text: str) -> str:
@@ -552,12 +694,13 @@ def _iter_repo_scan_files(root: Path) -> list[str]:
 
 
 class PrimerManager:
-    """Manages project primer creation, loading, and manifest injection for sessions.
+    """Manages project primer creation, loading, and scout-directive injection.
 
     Project primers capture the state of a project's files at a point in time.
-    Instead of injecting whole file contents into the context, the primer stores
-    per-file summaries (generated by the scout subagent in the background) and
-    injects a compact manifest; the model reads full files on demand.
+    The primer stores per-file summaries (generated by the scout subagent in
+    the background); the scout owns file selection and answers ask_scout
+    queries. The main agent's context carries only a thin scout-first
+    directive — no manifest, no primer data.
     """
 
     def __init__(
@@ -571,7 +714,6 @@ class PrimerManager:
         saver: Callable[[list[str] | None], str | None] | None = None,
         tool_registry: Any | None = None,
         exclude_patterns: Sequence[str] | None = None,
-        manifest_injection: bool = True,
     ) -> None:
         self._context = context
         self._understanding_detector = understanding_detector
@@ -581,9 +723,6 @@ class PrimerManager:
         # on the built-in noise patterns; injected by SessionFactory so every
         # capture path and load-primer prune honors them.
         self._exclude_patterns: tuple[str, ...] = tuple(exclude_patterns or ())
-        # Full-manifest injection vs one-line pointer (caching.primer_manifest_injection).
-        # Default True keeps legacy behavior for callers that do not pass the flag.
-        self._manifest_injection = manifest_injection
         # Invoked after a background scout refresh completes (success or
         # failure) so the UI can refresh primer state. Set by the factory.
         self._scout_refresh_done_callback = scout_refresh_done_callback
@@ -809,7 +948,7 @@ class PrimerManager:
                     f"{self._understanding_detector.get_understanding_checkpoint_turn()}"
                 )
 
-            save_primer(primer)
+            _save_primer_within_budget(primer)
             self._log(f"Project primer saved: {primer.project_id}")
             self._schedule_scout_refresh(project_id)
             return primer.project_id
@@ -977,7 +1116,7 @@ class PrimerManager:
                 # supersedes this refresh) or a later chunk failure keeps the
                 # summaries already produced.
                 primer.updated_at = datetime.now().isoformat()
-                save_primer(primer)
+                _save_primer_within_budget(primer)
                 self._log(f"Scout chunk {result['chunks']}: summarized {chunk_scouted} of {len(chunk)} file(s)")
 
             if result["scouted"] == 0 and "error" not in result:
@@ -1047,32 +1186,33 @@ class PrimerManager:
             return None
 
     def inject_primer_files(self) -> dict[str, Any]:
-        """Inject the primer manifest (summaries, not full contents) into context.
+        """Inject the thin scout-first directive into the agent's context.
 
-        The manifest lists every tracked file with its scout-generated summary
-        and cached structural evidence so the model knows what exists without
-        the context cost of whole-file dumps. Files with no summary yet are
-        listed by path only. Full contents are read on demand via the `read`
-        tool.
+        The main agent carries no primer data: the scout owns file selection
+        end to end. The only injected message is a directive telling the agent
+        to consult the scout (ask_scout tool) before changing any files — the
+        scout answers which files a task needs from its stored per-file
+        summaries, and the agent reads those files in full with the read tool.
 
-        Before building the manifest, stale entries (content hash changed or
-        missing structure evidence) are refreshed locally: structure evidence
-        is re-derived from disk with no LLM involvement, and the new hashes
-        are persisted so the refresh is hash-gated like the scout summaries.
+        Before injecting, stale entries (content hash changed or missing
+        structure evidence) are refreshed locally: structure evidence is
+        re-derived from disk with no LLM involvement, and the new hashes are
+        persisted so the refresh is hash-gated like the scout summaries.
         Stale scout *summaries* are NOT regenerated here (that costs an LLM
-        call and happens on the next background scout refresh); the manifest
-        simply marks them as needing a re-scout.
+        call and happens on the next background scout refresh).
 
-        The manifest is placed in the stable system prefix (right after the
+        The directive is placed in the stable system prefix (right after the
         system prompt) so prompt caching can reuse it across turns, and
-        re-injection replaces the previous manifest in place instead of
-        stacking duplicates.
+        re-injection replaces the previous copy in place instead of stacking
+        duplicates. Legacy manifest/pointer messages from older builds are
+        swept out on every injection.
 
         Returns:
-            Dict with 'injected' (1 if manifest placed, else 0), 'total'
-            (file count), 'injected_files' (tracked paths, for UI display),
-            'structure_refreshed' (count of locally re-derived entries), and
-            'omitted_files' (entries dropped to path-only by the budget).
+            Dict with 'injected' (1 if the directive was placed, else 0),
+            'total' (file count), 'injected_files' (tracked paths, for UI
+            display), 'structure_refreshed' (count of locally re-derived
+            entries), and 'omitted_files' (always 0 — the manifest is no
+            longer injected).
         """
         result: dict[str, Any] = {
             "injected": 0,
@@ -1096,37 +1236,22 @@ class PrimerManager:
                 return result
 
             # Refresh stale structural evidence locally before injection so
-            # the manifest never presents structure data from an old revision.
+            # the scout never answers from structure data of an old revision.
             result["structure_refreshed"] = self._refresh_structure_evidence(root, primer)
 
-            if not self._manifest_injection:
-                # Pointer mode: one line in the stable prefix instead of the
-                # full manifest. The orchestrator asks scout (ask_scout tool)
-                # which files a task needs; the summaries stay on disk.
-                summarised_count = sum(1 for file_entry in primer.key_files if file_entry.summary)
-                pointer_text = (
-                    f"{_MANIFEST_PREFIX} for {primer.project_name} — {len(primer.key_files)} tracked "
-                    f"file(s), {summarised_count} summarised. Use the ask_scout tool to find the files "
-                    "a task needs, then read them in full with the read tool.]"
-                )
-                if self._context.remove_messages_with_prefix(_MANIFEST_PREFIX):
-                    self._context.recalculate_tokens()
-                self._context.insert_system_after_prompt(pointer_text)
-                result["injected"] = 1
-                result["injected_files"] = [file_entry.path for file_entry in primer.key_files]
-                return result
-
-            manifest_text, omitted_count = self._build_manifest_text(primer)
-            result["omitted_files"] = omitted_count
-
-            # Replace any previously injected manifest in place (idempotent
-            # re-injection, e.g. after /clear), then place the fresh copy in
-            # the stable system prefix. remove_messages_with_prefix rebases the
-            # context's turn/file-block indexes; any role counts, because
-            # pre-fix builds injected the manifest as a user message.
-            if self._context.remove_messages_with_prefix(_MANIFEST_PREFIX):
+            # The main agent carries no primer data: inject only the thin
+            # scout-first directive. Sweep any previous directive copy
+            # (idempotent re-injection, e.g. after /clear) and any legacy
+            # manifest/pointer message left by older builds, then place the
+            # fresh directive in the stable system prefix.
+            # remove_messages_with_prefix rebases the context's turn/file-block
+            # indexes; any role counts, because pre-fix builds injected the
+            # manifest as a user message.
+            removed_count = self._context.remove_messages_with_prefix(_MANIFEST_PREFIX)
+            removed_count += self._context.remove_messages_with_prefix(_SCOUT_DIRECTIVE_PREFIX)
+            if removed_count:
                 self._context.recalculate_tokens()
-            self._context.insert_system_after_prompt(manifest_text)
+            self._context.insert_system_after_prompt(_SCOUT_DIRECTIVE_TEXT)
 
             result["injected"] = 1
             result["injected_files"] = [file_entry.path for file_entry in primer.key_files]
@@ -1255,7 +1380,7 @@ class PrimerManager:
             refreshed += 1
         if refreshed and hash_changed:
             try:
-                save_primer(primer)
+                _save_primer_within_budget(primer)
             except Exception as save_error:
                 self._log(f"Failed to persist refreshed structure evidence: {save_error}")
         return refreshed
@@ -1300,7 +1425,7 @@ class PrimerManager:
                 mtime_ns=stat_info.st_mtime_ns,
             )
             primer.mark_all_fresh()
-            save_primer(primer)
+            _save_primer_within_budget(primer)
             self._log(f"Tracked file: {relative_target}")
             return True
 
@@ -1327,7 +1452,7 @@ class PrimerManager:
                 return False
 
             primer.remove_file(path)
-            save_primer(primer)
+            _save_primer_within_budget(primer)
             self._log(f"Untracked file: {path}")
             return True
 

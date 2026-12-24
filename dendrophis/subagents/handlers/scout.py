@@ -25,10 +25,13 @@ Rules:
 1. The "understanding" field is 3-6 sentences covering what the project is, its
    architecture, and the key flows between major components. Not a file catalogue.
 2. Every input file MUST appear in the "files" list with its exact path.
-3. Each summary is ONE sentence, at most 200 characters: what the file does
-   and why it matters. Dense and specific — no filler, no restating the path.
-   The manifest is injected into every session's context, so brevity is a
-   hard requirement, not a suggestion.
+3. Each summary is 2-5 sentences, at most 1000 characters, and must cover:
+   (a) the file's purpose; (b) the key symbols it defines or exports —
+   functions, classes, constants, routes, by name, without bodies; (c) the
+   dependencies or modules it mainly interacts with; (d) any notable behavior,
+   invariant, or side effect. Dense and specific — no filler, no restating the
+   path. The scout answers file-selection questions from these summaries alone,
+   so completeness matters more than prose.
 4. Ground summaries in the provided content and structural evidence. Never
    invent APIs, functions, or behaviors that are not visible in the evidence.
 5. If a file's evidence is empty or unreadable, say so in its summary.
@@ -40,15 +43,16 @@ Output format:
 {
   "understanding": "3-6 sentence project narrative",
   "files": [
-    {"path": "relative/path.py", "summary": "what it does and why it matters"}
+    {"path": "relative/path.py", "summary": "purpose; key symbols; dependencies; notable behavior"}
   ]
 }
 """
 
 SCOUT_QUERY_SYSTEM_PROMPT = """You are the Scout subagent for Dendrophis.
 
-You are given a project manifest (one-line summaries of tracked files) and a
-task description. Identify the files the task actually needs.
+You are given a project manifest (per-file summaries covering purpose, key
+symbols, dependencies, and notable behavior) and a task description. Identify
+the files the task actually needs.
 
 Rules:
 1. Return only files that matter for the task — typically 1 to 8. Order by

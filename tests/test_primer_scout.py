@@ -670,10 +670,10 @@ async def test_cancel_scout_refresh(primer_dir, project_root):
     assert manager._scout_refresh_task is None
 
 
-# ── Manifest injection ──────────────────────────────────────────────────────
+# ── Scout-directive injection ───────────────────────────────────────────────
 
 
-def test_inject_primer_files_emits_manifest_not_contents(primer_dir, project_root):
+def test_inject_primer_files_emits_directive_not_manifest(primer_dir, project_root):
     from dendrophis.memory.project import _project_id
 
     project_id = _project_id(project_root)
@@ -687,26 +687,24 @@ def test_inject_primer_files_emits_manifest_not_contents(primer_dir, project_roo
 
     assert result["injected"] == 1
     assert result["total"] == 2
-    # Manifest lands in the stable system prefix, right after the system prompt
+    # The directive lands in the stable system prefix, right after the system prompt
     assert context.messages[1]["role"] == "system"
-    assert context.messages[1]["content"].startswith("[Primer: project manifest")
-    manifest = context.messages[1]["content"]
-    assert "Alpha summary." in manifest
-    assert "(no summary yet)" in manifest
-    # Full file contents must NOT be injected anymore — only structure evidence
-    manifest_body = manifest.split("Tracked files:")[-1]
-    assert "return 1" not in manifest_body
-    assert "return str(x)" not in manifest_body
-    # Structure evidence is a fallback for unsummarised files only: Beta has
-    # no summary so its signatures appear; Alpha HAS a summary so its
-    # structure must not bloat the manifest.
-    assert "class Beta" in manifest_body
-    assert "def alpha" not in manifest_body
+    injected = context.messages[1]["content"]
+    assert injected.startswith("[Scout directive")
+    assert "ask_scout" in injected
+    # No primer data in the main agent's context: no summaries, no structure
+    # evidence, no file contents.
+    assert "Alpha summary." not in injected
+    assert "(no summary yet)" not in injected
+    assert "- alpha.py:" not in injected
+    assert "return 1" not in injected
+    assert "class Beta" not in injected
+    # Stale structure evidence is still refreshed locally for the scout.
     assert result["structure_refreshed"] == 2
 
 
 def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root):
-    """Re-injection (e.g. after /clear) replaces the manifest instead of stacking."""
+    """Re-injection (e.g. after /clear) replaces the directive instead of stacking."""
     from dendrophis.memory.project import _project_id
 
     project_id = _project_id(project_root)
@@ -716,22 +714,30 @@ def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root
 
     manager, context = make_manager(project_root)
     manager.inject_primer_files()
-    # Simulate a stale manifest already sitting in the context
+    # Simulate a stale legacy manifest and a stale directive already in context
     context.messages.insert(1, {"role": "system", "content": "[Primer: project manifest for proj — old]"})
+    context.messages.insert(2, {"role": "system", "content": "[Scout directive: stale copy]"})
     result = manager.inject_primer_files()
 
     assert result["injected"] == 1
-    manifest_messages = [
+    primer_messages = [
         message
         for message in context.messages
-        if isinstance(message.get("content"), str) and message["content"].startswith("[Primer: project manifest")
+        if isinstance(message.get("content"), str)
+        and message["content"].startswith(("[Primer:", "[Scout directive"))
     ]
-    assert len(manifest_messages) == 1
-    assert manifest_messages[0]["role"] == "system"
+    assert len(primer_messages) == 1
+    assert primer_messages[0]["role"] == "system"
+    assert primer_messages[0]["content"].startswith("[Scout directive")
 
 
-def test_inject_primer_files_budget_omits_overflow(primer_dir, project_root, monkeypatch):
-    """Large primers stay within the manifest budget; overflow is path-only."""
+def test_manifest_text_budget_omits_overflow(primer_dir, project_root, monkeypatch):
+    """Large primers stay within the manifest budget; overflow is path-only.
+
+    The manifest text is no longer injected into the agent's context, but it
+    still backs the primer's token estimate, so its budget behavior is pinned
+    here directly.
+    """
     from dendrophis.memory.project import _project_id
     from dendrophis.session.primer import _MANIFEST_BUDGET_CHARS
 
@@ -743,19 +749,158 @@ def test_inject_primer_files_budget_omits_overflow(primer_dir, project_root, mon
         primer.add_file(f"mod_{file_index:02d}.py", "content", summary=f"Summary {file_index}. " + "x" * 80)
     save_primer(primer)
 
-    manager, context = make_manager(project_root)
-    result = manager.inject_primer_files()
+    manager, _ = make_manager(project_root)
+    manifest_text, omitted_count = manager._build_manifest_text(primer)
 
-    assert result["injected"] == 1
-    assert result["total"] == 20
-    assert result["omitted_files"] > 0
-    manifest = context.messages[1]["content"]
-    assert "omitted to keep the manifest" in manifest
+    assert omitted_count > 0
+    assert "omitted to keep the manifest" in manifest_text
     # Every file is still listed by path; only detail is dropped
     for file_index in range(20):
-        assert f"mod_{file_index:02d}.py" in manifest
-    manifest_body = manifest.split("Tracked files:")[-1]
+        assert f"mod_{file_index:02d}.py" in manifest_text
+    manifest_body = manifest_text.split("Tracked files:")[-1]
     assert len(manifest_body) < _MANIFEST_BUDGET_CHARS + 2000  # generous slack for path lines + note
+
+
+# ── Summary size cap + stored-primer token budget ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_refresh_truncates_oversized_summaries_to_cap(primer_dir, project_root):
+    """A verbose scout summary is stored capped at _SUMMARY_CAP, not verbatim."""
+    from dendrophis.memory.project import _project_id, load_primer
+    from dendrophis.session.primer import _SUMMARY_CAP
+
+    root = project_root
+    project_id = _project_id(root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(root), project_name=root.name)
+    primer.add_file("alpha.py", (root / "alpha.py").read_text(), summary="")
+    save_primer(primer)
+
+    verbose_summary = "Purpose. " + ("detail " * 600)  # far beyond the cap
+    executor = MagicMock(spec=SubagentExecutor)
+
+    async def fake_execute(agent, payload, context=None):
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={"understanding": "", "files": [{"path": "alpha.py", "summary": verbose_summary}]},
+            ),
+        )
+
+    executor.execute = fake_execute
+    manager, _ = make_manager(root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["scouted"] == 1
+    refreshed = load_primer(project_id)
+    stored_summary = refreshed.key_files[0].summary
+    assert len(stored_summary) == _SUMMARY_CAP
+    assert verbose_summary.startswith(stored_summary)
+
+
+def test_enforce_primer_token_budget_shrinks_oversized_primer(primer_dir, project_root):
+    """Oversized summaries are proportionally trimmed; superseded structure goes first."""
+    from dendrophis.session.primer import (
+        _PRIMER_TOKEN_BUDGET,
+        _SUMMARY_FLOOR_CHARS,
+        _enforce_primer_token_budget,
+        _primer_stored_token_count,
+    )
+
+    primer = ProjectPrimer(project_id="proj", project_root=str(project_root), project_name="proj")
+    primer.understanding = "A large project narrative. " * 4
+    summary_text = ("Defines a handler and registers it with the router. " * 40)[:1200]
+    for file_index in range(100):
+        primer.add_file(
+            f"mod_{file_index:03d}.py",
+            "x = 1",
+            summary=summary_text,
+            structure=f"def func_{file_index:03d}(): L1-10 — " + ("detail " * 60),
+        )
+
+    assert _primer_stored_token_count(primer) > _PRIMER_TOKEN_BUDGET
+    stats = _enforce_primer_token_budget(primer)
+
+    assert _primer_stored_token_count(primer) < _PRIMER_TOKEN_BUDGET
+    assert stats["trimmed"] > 0
+    assert len(primer.key_files) == 100  # every file keeps its place in the index
+    for file_entry in primer.key_files:
+        assert file_entry.structure == ""  # summary supersedes structure evidence
+        assert len(file_entry.summary) >= _SUMMARY_FLOOR_CHARS
+
+
+def test_enforce_primer_token_budget_drops_least_informative_entries(primer_dir, project_root):
+    """When even floor-sized summaries overflow, empty entries are dropped first."""
+    from dendrophis.session.primer import (
+        _PRIMER_TOKEN_BUDGET,
+        _enforce_primer_token_budget,
+        _primer_stored_token_count,
+    )
+
+    primer = ProjectPrimer(project_id="proj", project_root=str(project_root), project_name="proj")
+    floor_summary = ("word " * 30).strip()  # ~145 chars, at the shrink floor
+    for file_index in range(800):
+        primer.add_file(f"mod_{file_index:04d}.py", "x = 1", summary=floor_summary)
+    for file_index in range(10):
+        primer.add_file(f"empty_{file_index:02d}.py", "x = 1", summary="")
+
+    assert _primer_stored_token_count(primer) > _PRIMER_TOKEN_BUDGET
+    stats = _enforce_primer_token_budget(primer)
+
+    assert _primer_stored_token_count(primer) < _PRIMER_TOKEN_BUDGET
+    remaining_paths = {file_entry.path for file_entry in primer.key_files}
+    for file_index in range(10):
+        assert f"empty_{file_index:02d}.py" not in remaining_paths  # empties dropped first
+    assert stats["dropped"] >= 10
+    assert all(file_entry.summary for file_entry in primer.key_files)
+
+
+@pytest.mark.asyncio
+async def test_refresh_persists_primer_within_token_budget(primer_dir, project_root):
+    """Scout refresh of a large stale set persists a primer under the token budget."""
+    from dendrophis.memory.project import _project_id, load_primer
+    from dendrophis.session.primer import _PRIMER_TOKEN_BUDGET, _primer_stored_token_count
+
+    root = project_root
+    file_count = 80
+    for file_index in range(file_count):
+        (root / f"mod_{file_index:03d}.py").write_text("x = 1\n")
+
+    project_id = _project_id(root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(root), project_name=root.name)
+    for file_index in range(file_count):
+        primer.add_file(f"mod_{file_index:03d}.py", "x = 1\n")
+    save_primer(primer)
+
+    long_summary = ("Handles request parsing and dispatch. " * 30)[:1200]
+    executor = MagicMock(spec=SubagentExecutor)
+
+    async def fake_execute(agent, payload, context=None):
+        files = [
+            {"path": evidence["path"], "summary": long_summary}
+            for evidence in payload.get("files", [])
+        ]
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={"understanding": "A modular project.", "files": files},
+            ),
+        )
+
+    executor.execute = fake_execute
+    manager, _ = make_manager(root, executor)
+    result = await manager.refresh_primer_summaries(project_id)
+
+    assert result["scouted"] == file_count
+    refreshed = load_primer(project_id)
+    assert _primer_stored_token_count(refreshed) < _PRIMER_TOKEN_BUDGET
+    assert len(refreshed.key_files) == file_count  # proportional shrink keeps every file
 
 
 def test_inject_primer_files_no_primer(primer_dir, monkeypatch, tmp_path):
