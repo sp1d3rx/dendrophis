@@ -160,6 +160,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
                 f"Scout loaded the primer with {primer_info['file_count']} files tracked, "
                 "and is tracking new/updated files."
             )
+            # Show where the primer file lives so the user can find/inspect it.
+            chat.add_system_message(f"Primer loaded from: {primer_info['primer_path']}")
             self._debug_widget.write(
                 f"[NOTIFY] Auto-loaded primer: {primer_info['project_name']} ({primer_info['file_count']} files)"
             )

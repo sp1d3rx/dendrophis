@@ -1,10 +1,11 @@
-"""The new-chat primer startup message must be a single concise line.
+"""The new-chat primer startup messages must be concise chat-log lines.
 
-Pins the condensed output of MainScreen._auto_load_primer: exactly one
-chat-log line reporting the tracked-file count. The per-file manifest dump
-and the understanding text are removed from the chat log — the scout's
-per-file index stays on disk, and the injected context carries only the
-thin scout-first directive (tracking is untouched).
+Pins the output of MainScreen._auto_load_primer: one chat-log line reporting
+the tracked-file count, plus one line showing the primer file path so the
+user can find/inspect it. The per-file manifest dump and the understanding
+text are removed from the chat log — the scout's per-file index stays on
+disk, and the injected context carries only the thin scout-first directive
+(tracking is untouched).
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ def make_screen(primer_info, injection_result) -> tuple[MainScreen, FakeChat]:
 PRIMER_INFO = {
     "project_id": "proj-1",
     "project_name": "boiga",
+    "primer_path": "/home/user/.config/dendrophis/primers/proj-1.primer.json",
     "file_count": 42,
     "turn_count": 3,
     "understanding": "Project understanding established at turn 3",
@@ -62,17 +64,18 @@ INJECTION_RESULT = {
 }
 
 
-def test_auto_load_primer_prints_exactly_one_concise_line():
+def test_auto_load_primer_prints_concise_lines_with_primer_path():
     screen, chat = make_screen(PRIMER_INFO, INJECTION_RESULT)
     screen._auto_load_primer()
-    assert len(chat.system_messages) == 1
-    message = chat.system_messages[0]
-    assert message == ("Scout loaded the primer with 42 files tracked, and is tracking new/updated files.")
+    assert len(chat.system_messages) == 2
+    count_message, path_message = chat.system_messages
+    assert count_message == ("Scout loaded the primer with 42 files tracked, and is tracking new/updated files.")
+    assert path_message == f"Primer loaded from: {PRIMER_INFO['primer_path']}"
     # No multi-line junk and no per-file dump in the chat log anymore.
-    assert "\n" not in message
-    assert "Tracked:" not in message
-    assert "module_0.py" not in message
-    assert "established at turn" not in message
+    assert "\n" not in count_message
+    assert "Tracked:" not in count_message
+    assert "module_0.py" not in count_message
+    assert "established at turn" not in count_message
 
 
 def test_auto_load_primer_keeps_injection_and_panel_refresh():
@@ -83,12 +86,13 @@ def test_auto_load_primer_keeps_injection_and_panel_refresh():
     assert any(isinstance(event, ContextUpdatedEvent) for event in published_events)
 
 
-def test_auto_load_primer_without_manifest_still_prints_the_line():
+def test_auto_load_primer_without_manifest_still_prints_the_lines():
     no_injection = dict(INJECTION_RESULT, injected=0)
     screen, chat = make_screen(PRIMER_INFO, no_injection)
     screen._auto_load_primer()
-    assert len(chat.system_messages) == 1
+    assert len(chat.system_messages) == 2
     assert chat.system_messages[0].startswith("Scout loaded the primer with 42 files tracked")
+    assert chat.system_messages[1] == f"Primer loaded from: {PRIMER_INFO['primer_path']}"
     # No injection happened, so no context-refresh event should be published.
     published_events = [call.args[0] for call in screen._event_bus.publish.call_args_list]
     assert not any(isinstance(event, ContextUpdatedEvent) for event in published_events)

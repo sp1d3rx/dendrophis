@@ -30,6 +30,7 @@ from dendrophis.memory.project import (
     FileEntry,
     ProjectPrimer,
     _hash_file,
+    _primer_path,
     _project_id,
     detect_project_root,
     is_excluded_from_primer,
@@ -1255,6 +1256,7 @@ class PrimerManager:
             return {
                 "project_id": primer.project_id,
                 "project_name": primer.project_name,
+                "primer_path": str(_primer_path(primer.project_id)),
                 "file_count": len(primer.key_files),
                 "turn_count": primer.turn_count,
                 "understanding": primer.understanding,

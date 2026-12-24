@@ -408,6 +408,7 @@ class AnsiApp(AnsiCommands):
                     f"Scout loaded the primer with {primer_info['file_count']} files tracked, "
                     "and is tracking new/updated files."
                 )
+                self._info(f"Primer loaded from: {primer_info['primer_path']}")
 
         self._startup_info_task = self._spawn_task(self._show_startup_info())
 
