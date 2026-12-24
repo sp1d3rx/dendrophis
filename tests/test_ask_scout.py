@@ -138,8 +138,7 @@ def test_directive_replaces_legacy_manifest_in_place(primer_dir, project_root):
     primer_messages = [
         m
         for m in context.messages
-        if isinstance(m.get("content"), str)
-        and m["content"].startswith(("[Primer:", "[Scout directive"))
+        if isinstance(m.get("content"), str) and m["content"].startswith(("[Primer:", "[Scout directive"))
     ]
     assert len(primer_messages) == 1
     assert primer_messages[0]["content"].startswith("[Scout directive")
@@ -154,9 +153,7 @@ def test_directive_reinjection_is_idempotent(primer_dir, project_root):
     directive_manager.inject_primer_files()
 
     directive_messages = [
-        m
-        for m in context.messages
-        if isinstance(m.get("content"), str) and m["content"].startswith("[Scout directive")
+        m for m in context.messages if isinstance(m.get("content"), str) and m["content"].startswith("[Scout directive")
     ]
     assert len(directive_messages) == 1
 

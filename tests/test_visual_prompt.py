@@ -412,6 +412,7 @@ _GOLDEN_SAMPLES = {
     ),
 }
 
+
 def _decode_data_uri(data_uri: str):
     import base64
 
@@ -439,12 +440,8 @@ def test_golden_freetype_renderer_matches_captured_dimensions() -> None:
 
 def test_freetype_renderer_wraps_json_tool_outputs() -> None:
     """JSON-formatted tool outputs (glob/dir/search) must render as multi-line images."""
-    glob_payload = json.dumps(
-        {"files": [f"docs/module_{index}.py" for index in range(40)] + ["a" * 120], "count": 41}
-    )
-    dir_payload = json.dumps(
-        {"path": "dendrophis/llm", "entries": [f"client_{index}.py" for index in range(30)]}
-    )
+    glob_payload = json.dumps({"files": [f"docs/module_{index}.py" for index in range(40)] + ["a" * 120], "count": 41})
+    dir_payload = json.dumps({"path": "dendrophis/llm", "entries": [f"client_{index}.py" for index in range(30)]})
     search_payload = json.dumps(
         {
             "results": [

@@ -46,8 +46,16 @@ VALID_PLAN = (
 
 def test_valid_plan_object_passes_through():
     assert extract_json_dict(VALID_PLAN) == {
-        "steps": [{"order": 1, "agent": "researcher", "instruction": "Find files",
-                   "inputs": {}, "outputs": {}, "dependencies": []}],
+        "steps": [
+            {
+                "order": 1,
+                "agent": "researcher",
+                "instruction": "Find files",
+                "inputs": {},
+                "outputs": {},
+                "dependencies": [],
+            }
+        ],
         "parallel_groups": [[1]],
         "estimated_cost": "low",
         "risks": ["R1"],
@@ -55,8 +63,7 @@ def test_valid_plan_object_passes_through():
 
 
 def test_trailing_commas_are_repaired():
-    text = ('{"steps": [{"order": 1, "agent": "researcher",},],'
-            ' "parallel_groups": [[1],], "estimated_cost": "low",}')
+    text = '{"steps": [{"order": 1, "agent": "researcher",},], "parallel_groups": [[1],], "estimated_cost": "low",}'
     assert extract_json_dict(text) == {
         "steps": [{"order": 1, "agent": "researcher"}],
         "parallel_groups": [[1]],
@@ -82,14 +89,11 @@ def test_unquoted_keys_are_repaired():
 
 def test_truncated_output_is_repaired():
     text = '{"steps": [{"order": 1, "agent": "researcher", "instruction": "Find the'
-    assert extract_json_dict(text) == {
-        "steps": [{"order": 1, "agent": "researcher", "instruction": "Find the"}]
-    }
+    assert extract_json_dict(text) == {"steps": [{"order": 1, "agent": "researcher", "instruction": "Find the"}]}
 
 
 def test_truncated_mid_array_is_repaired():
-    text = ('{"steps": [{"order": 1, "agent": "researcher"}, {"order": 2, "agent": "code-writer",'
-            ' "instruction": "Patch"')
+    text = '{"steps": [{"order": 1, "agent": "researcher"}, {"order": 2, "agent": "code-writer", "instruction": "Patch"'
     assert extract_json_dict(text) == {
         "steps": [
             {"order": 1, "agent": "researcher"},
@@ -99,7 +103,7 @@ def test_truncated_mid_array_is_repaired():
 
 
 def test_code_fenced_plan_is_extracted():
-    text = f'```json\n{VALID_PLAN}\n```'
+    text = f"```json\n{VALID_PLAN}\n```"
     assert extract_json_dict(text)["estimated_cost"] == "low"
 
 
@@ -162,9 +166,7 @@ async def test_handler_repairs_single_quoted_plan():
 @pytest.mark.asyncio
 async def test_handler_repairs_truncated_plan():
     handler = PlannerHandler(
-        llm_client=FakeStreamClient(
-            '{"steps": [{"order": 1, "agent": "researcher", "instruction": "Find the'
-        )
+        llm_client=FakeStreamClient('{"steps": [{"order": 1, "agent": "researcher", "instruction": "Find the')
     )
     response = await handler.execute(_plan_request())
     assert response.status == "success"
@@ -173,7 +175,7 @@ async def test_handler_repairs_truncated_plan():
 
 @pytest.mark.asyncio
 async def test_handler_repairs_code_fenced_plan():
-    handler = PlannerHandler(llm_client=FakeStreamClient(f'```json\n{VALID_PLAN}\n```'))
+    handler = PlannerHandler(llm_client=FakeStreamClient(f"```json\n{VALID_PLAN}\n```"))
     response = await handler.execute(_plan_request())
     assert response.status == "success"
     assert response.result["parallel_groups"] == [[1]]

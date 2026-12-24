@@ -67,9 +67,7 @@ def test_auto_load_primer_prints_exactly_one_concise_line():
     screen._auto_load_primer()
     assert len(chat.system_messages) == 1
     message = chat.system_messages[0]
-    assert message == (
-        "Scout loaded the primer with 42 files tracked, and is tracking new/updated files."
-    )
+    assert message == ("Scout loaded the primer with 42 files tracked, and is tracking new/updated files.")
     # No multi-line junk and no per-file dump in the chat log anymore.
     assert "\n" not in message
     assert "Tracked:" not in message

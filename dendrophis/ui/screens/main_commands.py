@@ -230,9 +230,7 @@ class MainScreenCommands:
         chat = self.query_one(ChatView)
         if injection_result["injected"]:
             tracked_count = len(injection_result.get("injected_files", []))
-            chat.add_system_message(
-                f"Scout directive re-injected — {tracked_count} file(s) tracked."
-            )
+            chat.add_system_message(f"Scout directive re-injected — {tracked_count} file(s) tracked.")
         self._show_help()
 
     def _fresh_chat(self) -> None:
