@@ -142,14 +142,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         if primer_info:
             # Inject primer files into context so the LLM has project knowledge
             injection_result = self._session.inject_primer_files()
-            output_parts = [
-                f"Project primer loaded: [bold]{primer_info['project_name']}[/bold] ({primer_info['file_count']} files)"
-            ]
             if injection_result["injected"]:
-                output_parts.append("[green]  Primer manifest injected into context[/green]")
-                manifest_files = injection_result.get("injected_files", [])
-                if manifest_files:
-                    output_parts.append(f"  [dim]Tracked: {', '.join(manifest_files)}[/dim]")
                 # Refresh context panels: injection bumped token_count but the
                 # panels snapshotted it on mount, before this deferred injection.
                 self._event_bus.publish(
@@ -160,10 +153,13 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
                         full_chat_restored=False,
                     )
                 )
-            if primer_info["understanding"]:
-                output_parts.append(f"  {primer_info['understanding']}")
-
-            chat.add_system_message("\n".join(output_parts))
+            # One concise line for the new-chat log. The per-file manifest list
+            # and the understanding text stay in the injected context — they
+            # are primer data, not chat-log noise.
+            chat.add_system_message(
+                f"Scout loaded the primer with {primer_info['file_count']} files tracked, "
+                "and is tracking new/updated files."
+            )
             self._debug_widget.write(
                 f"[NOTIFY] Auto-loaded primer: {primer_info['project_name']} ({primer_info['file_count']} files)"
             )

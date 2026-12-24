@@ -405,8 +405,8 @@ class AnsiApp(AnsiCommands):
                     )
                 )
                 self._info(
-                    f"Primer loaded: {primer_info['project_name']} "
-                    f"({primer_info['file_count']} file(s), manifest injected)"
+                    f"Scout loaded the primer with {primer_info['file_count']} files tracked, "
+                    "and is tracking new/updated files."
                 )
 
         self._startup_info_task = self._spawn_task(self._show_startup_info())
