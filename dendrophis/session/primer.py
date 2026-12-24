@@ -590,7 +590,8 @@ def _rust_structure_evidence(source_text: str) -> str:
                             if field_match:
                                 field_doc_suffix = f" — {pending_doc}" if pending_doc else ""
                                 structure_lines.append(
-                                    f"  {field_match.group(1)}: {field_match.group(2)}: L{line_number}{field_doc_suffix}"
+                                    f"  {field_match.group(1)}: {field_match.group(2)}: "
+                                    f"L{line_number}{field_doc_suffix}"
                                 )
                                 pending_doc = None
                                 continue
@@ -598,7 +599,9 @@ def _rust_structure_evidence(source_text: str) -> str:
                             variant_match = _RUST_ENUM_VARIANT_RE.match(stripped)
                             if variant_match:
                                 variant_doc_suffix = f" — {pending_doc}" if pending_doc else ""
-                                structure_lines.append(f"  {variant_match.group(1)}: L{line_number}{variant_doc_suffix}")
+                                structure_lines.append(
+                                    f"  {variant_match.group(1)}: L{line_number}{variant_doc_suffix}"
+                                )
                                 pending_doc = None
                                 # Fall through: struct-variant bodies contain braces.
                 # Shared brace tracking for macro bodies and plain code lines.
