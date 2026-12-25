@@ -54,6 +54,27 @@ def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) ->
     async def get_snapshot() -> JSONResponse:
         return JSONResponse(bridge.get_snapshot(), headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/chat")
+    async def post_chat(request: Request) -> JSONResponse:
+        """Non-WS fallback for submitting a chat message or slash command."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        text = str(body.get("text", ""))
+        if not text.strip():
+            return JSONResponse({"error": "Missing 'text'"}, status_code=400)
+        if text.lstrip().startswith("/"):
+            command_error = bridge.run_slash_command(text)
+            if command_error:
+                return JSONResponse({"error": command_error}, status_code=400)
+            return JSONResponse({"status": "accepted", "kind": "command"})
+        if not bridge.submit_chat(text):
+            return JSONResponse({"error": "Chat unavailable: no event bus attached"}, status_code=503)
+        return JSONResponse({"status": "accepted", "kind": "chat"})
+
     @app.get("/events")
     async def sse_endpoint(request: Request) -> StreamingResponse:
         origin = request.headers.get("origin")
@@ -106,12 +127,12 @@ def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) ->
                 await websocket.send_text(json.dumps(item))
             bridge.resume_client(websocket)
 
-            # Keep connection open and listen for incoming messages (e.g. pings/commands)
+            # Keep connection open and route inbound browser commands (chat,
+            # slash commands, interrupt, clear, session switch, ping) through
+            # the bridge, which forwards them to the EventBus or replies directly.
             while True:
                 data = await websocket.receive_text()
-                # Optional ping handling routed through the serialized client drainer
-                if data == "ping":
-                    bridge.send_to_client(websocket, "pong")
+                await bridge.handle_client_message(websocket, data)
         except WebSocketDisconnect:
             pass
         except Exception as err:

@@ -13,14 +13,22 @@ from typing import Any
 
 from dendrophis.events.bus import EventBus, Subscription
 from dendrophis.events.types import (
+    AppendApprovalEvent,
+    AppendProposalEvent,
+    AuthFailedEvent,
+    CancelStreamingRequest,
     CompactionCompletedEvent,
     CompactionFailedEvent,
     CompactionStartedEvent,
+    CompactRequest,
+    ConfigReloadedEvent,
     ContextUpdatedEvent,
+    EditApprovalEvent,
     EditProposalEvent,
     ErrorEvent,
     FileCreatedEvent,
     FileModifiedEvent,
+    HintEvent,
     McpSyncCompletedEvent,
     MemoryAssociationEvent,
     MemorySavedEvent,
@@ -29,10 +37,18 @@ from dendrophis.events.types import (
     MemoryStatsUpdatedEvent,
     MessageSentEvent,
     ModelSwitchedEvent,
+    ModelSwitchRequest,
+    MultipleChoiceRequestEvent,
+    MultipleChoiceResponseEvent,
     PrimerLoadedEvent,
+    PythonExecApprovalEvent,
+    PythonExecProposalEvent,
     ReasoningDeltaEvent,
     RetryEvent,
+    SendMessageRequest,
+    SessionLoadRequest,
     SessionResetEvent,
+    SessionResetRequest,
     StatsUpdatedEvent,
     StreamingFinishedEvent,
     StreamingStartedEvent,
@@ -42,13 +58,19 @@ from dendrophis.events.types import (
     TextDeltaEvent,
     TodoChangedEvent,
     TodoUpdatedEvent,
+    ToolCallDeltaEvent,
+    ToolCallDoneEvent,
     ToolCallStartEvent,
+    ToolConfirmationCancelledEvent,
+    ToolConfirmationRequestEvent,
+    ToolConfirmationResponseEvent,
     ToolExecutionFinishedEvent,
     ToolExecutionStartedEvent,
     ToolResultEvent,
     TrackFileRequest,
     UntrackFileRequest,
     UsageEvent,
+    WriteApprovalEvent,
     WriteProposalEvent,
 )
 
@@ -241,6 +263,25 @@ class EventBridge:
             (CompactionFailedEvent, self._handle_compaction_failed),
             (TodoUpdatedEvent, self._handle_todo_updated),
             (TodoChangedEvent, self._handle_todo_updated),
+            # Tool-call streaming (argument deltas + completed calls)
+            (ToolCallDeltaEvent, self._handle_tool_call_delta),
+            (ToolCallDoneEvent, self._handle_tool_call_done),
+            # Hints, config reload, auth failures
+            (HintEvent, self._handle_hint),
+            (ConfigReloadedEvent, self._handle_config_reloaded),
+            (AuthFailedEvent, self._handle_auth_failed),
+            # Approval / confirmation lifecycle
+            (EditApprovalEvent, self._handle_approval_response),
+            (WriteApprovalEvent, self._handle_approval_response),
+            (AppendApprovalEvent, self._handle_approval_response),
+            (PythonExecApprovalEvent, self._handle_approval_response),
+            (AppendProposalEvent, self._handle_file_append_proposal),
+            (PythonExecProposalEvent, self._handle_python_exec_proposal),
+            (ToolConfirmationRequestEvent, self._handle_tool_confirmation_request),
+            (ToolConfirmationResponseEvent, self._handle_tool_confirmation_response),
+            (ToolConfirmationCancelledEvent, self._handle_tool_confirmation_cancelled),
+            (MultipleChoiceRequestEvent, self._handle_multiple_choice_request),
+            (MultipleChoiceResponseEvent, self._handle_multiple_choice_response),
         ]
         self._subscriptions = [event_bus.subscribe(event_cls, handler_fn) for event_cls, handler_fn in handlers]
 
@@ -367,6 +408,131 @@ class EventBridge:
         client_queue.append(message)
         if websocket not in self._paused_clients:
             self._ensure_client_drainer(websocket)
+
+    # -------------------------------------------------------------------------
+    # Inbound browser commands (WS + REST)
+    # -------------------------------------------------------------------------
+
+    def submit_chat(self, text: str) -> bool:
+        """Publish a user chat message to the session through the EventBus.
+
+        Returns False when no event bus is attached or the text is blank.
+        """
+        stripped_text = text.strip()
+        if self.event_bus is None or not stripped_text:
+            return False
+        self.event_bus.publish(SendMessageRequest(text=stripped_text))
+        return True
+
+    def run_slash_command(self, command_text: str) -> str | None:
+        """Dispatch a slash command to the matching EventBus request.
+
+        Returns an error string for unknown commands, or None on success.
+        """
+        if self.event_bus is None:
+            return "No event bus attached; commands are unavailable."
+        parts = command_text.strip().split(maxsplit=1)
+        command_name = parts[0].lstrip("/").lower()
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if command_name == "clear":
+            self.event_bus.publish(SessionResetRequest())
+            self.clear_screen()
+        elif command_name == "reset":
+            self.event_bus.publish(SessionResetRequest())
+        elif command_name == "compact":
+            self.event_bus.publish(CompactRequest())
+        elif command_name == "interrupt":
+            self.event_bus.publish(CancelStreamingRequest())
+        elif command_name == "model":
+            if not argument:
+                return "Usage: /model <model-id>"
+            self.event_bus.publish(ModelSwitchRequest(model_id=argument))
+        else:
+            return f"Unknown command: /{command_name}"
+        return None
+
+    def interrupt(self) -> bool:
+        """Cancel the in-flight streaming turn (Escape equivalent)."""
+        if self.event_bus is None:
+            return False
+        self.event_bus.publish(CancelStreamingRequest())
+        return True
+
+    def clear_screen(self) -> None:
+        """Drop buffered history and tell every client to wipe its view."""
+        with self._state_lock:
+            self._history.clear()
+            self._state_history_entries.clear()
+        self.broadcast("SCREEN_CLEAR", {})
+
+    def switch_session(self, path: str) -> bool:
+        """Ask the session to load another session file."""
+        if self.event_bus is None or not path.strip():
+            return False
+        self.event_bus.publish(SessionLoadRequest(path=path.strip()))
+        return True
+
+    async def handle_client_message(self, websocket: Any, raw_message: str) -> None:
+        """Route one inbound browser message (JSON command or plain chat text).
+
+        Accepted JSON shapes: {"type": "chat"|"command"|"interrupt"|"clear"|"session_switch", ...}.
+        Non-JSON text is treated as a chat message. Errors are sent back to the
+        originating client as {"type": "ERROR", ...} packages.
+        """
+        payload: dict[str, Any] | None = None
+        stripped_message = raw_message.strip()
+        if stripped_message.startswith("{"):
+            try:
+                decoded_message = json.loads(stripped_message)
+            except json.JSONDecodeError:
+                decoded_message = None
+            if isinstance(decoded_message, dict):
+                payload = decoded_message
+
+        if payload is None:
+            # Plain text (and the legacy "ping" string) falls through as chat.
+            if stripped_message == "ping":
+                self.send_to_client(websocket, "pong")
+                return
+            if not self.submit_chat(stripped_message):
+                self._send_error(websocket, "Chat unavailable: no event bus attached.")
+            return
+
+        message_type = str(payload.get("type", ""))
+        if message_type == "ping":
+            self.send_to_client(websocket, "pong")
+        elif message_type == "chat":
+            chat_text = str(payload.get("text", ""))
+            if not self.submit_chat(chat_text):
+                self._send_error(websocket, "Chat unavailable or empty message.")
+        elif message_type == "command":
+            command_text = str(payload.get("text", ""))
+            command_error = self.run_slash_command(command_text)
+            if command_error:
+                self._send_error(websocket, command_error)
+        elif message_type == "interrupt":
+            if not self.interrupt():
+                self._send_error(websocket, "Interrupt unavailable: no event bus attached.")
+        elif message_type == "clear":
+            self.clear_screen()
+        elif message_type == "session_switch":
+            if not self.switch_session(str(payload.get("path", ""))):
+                self._send_error(websocket, "Session switch unavailable or path missing.")
+        else:
+            self._send_error(websocket, f"Unknown message type: {message_type!r}")
+
+    def _send_error(self, websocket: Any, message: str) -> None:
+        """Send an ERROR package to one client through its serialized drainer."""
+        self.send_to_client(
+            websocket,
+            json.dumps(
+                {
+                    "type": "ERROR",
+                    "payload": {"message": message},
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            ),
+        )
 
     def unregister_client(self, websocket: Any) -> None:
         """Unregister a disconnected WebSocket client."""
@@ -1306,9 +1472,157 @@ class EventBridge:
 
     def _handle_file_write_proposal(self, event: WriteProposalEvent) -> None:
         self._record_file_activity(event.file_path, "proposal", tool_name="write")
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "write",
+                "phase": "proposal",
+                "request_id": event.request_id,
+                "file_path": event.file_path,
+                "content": event.content[:4000],
+            },
+        )
 
     def _handle_file_edit_proposal(self, event: EditProposalEvent) -> None:
         self._record_file_activity(event.file_path, "proposal", diff_text=event.diff, tool_name="edit")
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "edit",
+                "phase": "proposal",
+                "request_id": event.request_id,
+                "file_path": event.file_path,
+                "diff": event.diff[:4000],
+            },
+        )
+
+    def _handle_file_append_proposal(self, event: AppendProposalEvent) -> None:
+        self._record_file_activity(event.file_path, "proposal", tool_name="append")
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "append",
+                "phase": "proposal",
+                "request_id": event.request_id,
+                "file_path": event.file_path,
+                "content": event.content[:4000],
+            },
+        )
+
+    def _handle_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "python_exec",
+                "phase": "proposal",
+                "request_id": event.request_id,
+                "code": event.code[:4000],
+            },
+        )
+
+    def _handle_approval_response(self, event: Any) -> None:
+        """Bridge Edit/Write/Append/PythonExec approval responses onto the APPROVAL wire type."""
+        kind_by_event_type = {
+            "EditApprovalEvent": "edit",
+            "WriteApprovalEvent": "write",
+            "AppendApprovalEvent": "append",
+            "PythonExecApprovalEvent": "python_exec",
+        }
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": kind_by_event_type.get(type(event).__name__, "unknown"),
+                "phase": "approved" if event.approved else "rejected",
+                "request_id": event.request_id,
+            },
+        )
+
+    def _handle_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "tool_confirmation",
+                "phase": "request",
+                "request_id": event.request_id,
+                "tool_name": event.tool_name,
+                "arguments": event.arguments[:4000],
+                "reason": event.reason,
+            },
+        )
+
+    def _handle_tool_confirmation_response(self, event: ToolConfirmationResponseEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "tool_confirmation",
+                "phase": "approved" if event.approved else "rejected",
+                "request_id": event.request_id,
+            },
+        )
+
+    def _handle_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "tool_confirmation",
+                "phase": "cancelled",
+                "request_id": event.request_id,
+                "reason": event.reason,
+            },
+        )
+
+    def _handle_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "multiple_choice",
+                "phase": "request",
+                "request_id": event.request_id,
+                "question": event.question,
+                "options": list(event.options),
+            },
+        )
+
+    def _handle_multiple_choice_response(self, event: MultipleChoiceResponseEvent) -> None:
+        self.broadcast(
+            "APPROVAL",
+            {
+                "kind": "multiple_choice",
+                "phase": "answered",
+                "request_id": event.request_id,
+                "selected_option": event.selected_option,
+            },
+        )
+
+    def _handle_tool_call_delta(self, event: ToolCallDeltaEvent) -> None:
+        if not event.arguments_delta:
+            return
+        self.broadcast("TOOL_CALL_DELTA", {"index": event.index, "delta": event.arguments_delta})
+
+    def _handle_tool_call_done(self, event: ToolCallDoneEvent) -> None:
+        tool_call = event.tool_call
+        self.broadcast(
+            "TOOL_CALL_DONE",
+            {
+                "index": tool_call.index,
+                "id": tool_call.id,
+                "name": tool_call.name,
+                "arguments": tool_call.arguments,
+            },
+        )
+
+    def _handle_hint(self, event: HintEvent) -> None:
+        self.broadcast("HINT", {"text": event.text, "icon": event.icon})
+
+    def _handle_config_reloaded(self, event: ConfigReloadedEvent) -> None:
+        self.broadcast("CONFIG_RELOADED", {"external": event.external})
+
+    def _handle_auth_failed(self, event: AuthFailedEvent) -> None:
+        self.broadcast("AUTH_FAILED", {"url": event.url})
+        self.broadcast(
+            "THOUGHT_LOG",
+            {"text": f"🔑 Authentication failed for {event.url} — check your API key.", "level": "error"},
+        )
 
     def _handle_file_created(self, event: FileCreatedEvent) -> None:
         self._record_file_activity(event.file_path, "created", tool_name="write")
