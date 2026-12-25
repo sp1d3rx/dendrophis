@@ -16,6 +16,7 @@ pytestmark = [
     pytest.mark.subsystem_skills,
 ]
 
+
 @pytest.fixture
 def skills_dir(tmp_path: Path) -> Path:
     return tmp_path

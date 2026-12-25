@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class FakeDebug:
     def __init__(self) -> None:
         self.lines: list[str] = []

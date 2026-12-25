@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def run_stream(text: str, chunk_size: int = 7):
     in_progress: dict = {}
     state = None

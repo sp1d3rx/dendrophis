@@ -22,6 +22,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 @pytest.mark.anyio
 async def test_researcher_handler_synthesis() -> None:
     mock_llm_client = MagicMock()

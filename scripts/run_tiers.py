@@ -174,13 +174,9 @@ def verify_markers() -> int:
             print(f"MISMATCH {subsystem}: expected {sorted(expected_files)}, collected {sorted(collected)}")
         else:
             print(f"ok subsystem_{subsystem}: {len(expected_files)} files")
-    exit_code, output, _ = run_pytest(
-        ["tests/", "--collect-only", "-q", "-m", "tier1"], "verify: tier1"
-    )
+    exit_code, output, _ = run_pytest(["tests/", "--collect-only", "-q", "-m", "tier1"], "verify: tier1")
     tier1_files = {
-        line.split("::")[0].split("/")[-1]
-        for line in output.splitlines()
-        if line.startswith("tests/") and "::" in line
+        line.split("::")[0].split("/")[-1] for line in output.splitlines() if line.startswith("tests/") and "::" in line
     }
     expected_tier1 = {
         test_file.name
@@ -197,9 +193,7 @@ def verify_markers() -> int:
 
 
 def run_ladder() -> int:
-    exit_code, output, wall_seconds = run_pytest(
-        ["tests/", "-m", "tier1"], "tier-1 (fast smoke set)"
-    )
+    exit_code, output, wall_seconds = run_pytest(["tests/", "-m", "tier1"], "tier-1 (fast smoke set)")
     if exit_code == 0:
         print(f"\ntier-1 green in {wall_seconds:.1f}s — done.")
         return 0

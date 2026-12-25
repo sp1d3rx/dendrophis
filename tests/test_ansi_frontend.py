@@ -54,6 +54,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _make_config_loader(tmp_path: Path) -> ConfigLoader:
     config_file = tmp_path / "dendrophis.yaml"
     memory_db = tmp_path / "memory.db"

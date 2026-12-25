@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_model_capabilities_to_from_dict():
     capabilities = ModelCapabilities(
         model_id="test-model",

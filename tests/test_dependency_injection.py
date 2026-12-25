@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_tools,
 ]
 
+
 class DummyTool(BaseTool):
     """A dummy tool for testing injection."""
 

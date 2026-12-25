@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 class _StubHttpClient:
     """Stand-in httpx client whose send() never completes in time."""
 

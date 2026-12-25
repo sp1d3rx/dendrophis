@@ -15,6 +15,7 @@ pytestmark = [
     pytest.mark.subsystem_events,
 ]
 
+
 @pytest.fixture
 def clean_state(tmp_path, monkeypatch):
     """Point hint state at a temp file so tests don't touch the real one."""

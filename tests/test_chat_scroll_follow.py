@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _FakePrompt(FollowPrompt):
     """FollowPrompt stub usable without a Textual runtime."""
 

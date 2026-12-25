@@ -26,6 +26,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def test_caching_config():
     """Test that CachingConfig can be created and has correct defaults."""
     config = CachingConfig()

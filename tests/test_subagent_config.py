@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 @pytest.fixture
 def mock_llm_client() -> LLMClient:
     mock_client = MagicMock(spec=LLMClient)

@@ -28,6 +28,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 def _config(writer_model: str | None = None, reviewer_model: str | None = None) -> DendrophisConfig:
     llm = LLMConfig(
         model="test-model",

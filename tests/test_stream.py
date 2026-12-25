@@ -35,6 +35,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_extract_delta_text() -> None:
     """Test text extraction from delta dictionaries."""
     assert _extract_delta_text({}) is None

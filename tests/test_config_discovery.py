@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_config,
 ]
 
+
 @pytest.fixture
 def fake_home(tmp_path, monkeypatch):
     """Point Path.home() and PROFILE_CONFIG_DIR at a tmp profile."""

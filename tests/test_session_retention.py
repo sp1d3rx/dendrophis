@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 def _make_session_file(sessions_dir: Path, session_id: str, age_seconds: float) -> Path:
     """Write a minimal valid session file and backdate its mtime."""
     filepath = sessions_dir / f"session-{session_id}.json.xz"

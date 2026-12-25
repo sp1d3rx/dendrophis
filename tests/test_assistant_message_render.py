@@ -16,6 +16,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _BubbleApp(App):
     def __init__(self, bubble: AssistantMessage) -> None:
         super().__init__()

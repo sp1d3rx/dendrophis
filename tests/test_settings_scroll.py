@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _FakeSession:
     """Minimal session stand-in for SettingsScreen composition."""
 

@@ -13,6 +13,7 @@ pytestmark = [
     pytest.mark.subsystem_config,
 ]
 
+
 def test_load_explicit_missing_config_raises_file_not_found(tmp_path: Path) -> None:
     nonexistent_path = str(tmp_path / "does_not_exist.yaml")
     with pytest.raises(FileNotFoundError, match="Config file not found"):

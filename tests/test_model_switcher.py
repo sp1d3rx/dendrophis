@@ -20,6 +20,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _make_model(model_id: str, context_window: int = 131072) -> ModelInfo:
     return ModelInfo(id=model_id, context_window=context_window, owned_by="test")
 

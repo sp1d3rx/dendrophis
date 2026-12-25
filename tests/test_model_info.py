@@ -13,6 +13,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def test_model_info_from_api_with_max_model_len() -> None:
     """Test that max_model_len is parsed correctly from model API response."""
     raw_model_data = {

@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.subsystem_cli,
 ]
 
+
 class _FakeResponse:
     def __init__(self, payload, status_code: int = 200):
         self._payload = payload

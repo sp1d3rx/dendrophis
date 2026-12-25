@@ -31,6 +31,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _bash_args(command: str) -> str:
     return json.dumps({"command": command})
 

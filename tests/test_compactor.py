@@ -27,6 +27,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def test_messages_to_text_excludes_system_and_raw_read_bodies() -> None:
     file_read_payload = json.dumps({"type": "file", "path": "src/model.py", "content": "RAW_FILE_BODY_SECRET"})
     unchanged_stub_payload = json.dumps({"status": "unchanged_since_last_read", "path": "src/model.py"})

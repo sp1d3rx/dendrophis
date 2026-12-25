@@ -13,6 +13,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     """A fake project tree; the helper walks the CWD, so chdir into it."""

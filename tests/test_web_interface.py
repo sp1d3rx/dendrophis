@@ -27,6 +27,7 @@ pytestmark = [
     pytest.mark.subsystem_web,
 ]
 
+
 def test_cli_web_parser_flags() -> None:
     """Test that --web and --web-port flags are properly parsed by CLI parser."""
     parser = build_parser()

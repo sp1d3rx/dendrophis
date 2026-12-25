@@ -9,6 +9,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 def test_clarification_default_empty():
     """Clarification should default to empty list."""
     response = SubagentResponse(agent="code-writer", task_id="test", status="success", result={})

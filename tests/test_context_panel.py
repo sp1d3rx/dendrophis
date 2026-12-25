@@ -17,6 +17,7 @@ pytestmark = [
     pytest.mark.subsystem_web,
 ]
 
+
 def _make_fake_session(token_count: int, context_limit: int) -> SimpleNamespace:
     config = SimpleNamespace(llm=SimpleNamespace(context_limit=context_limit))
     context = SimpleNamespace(

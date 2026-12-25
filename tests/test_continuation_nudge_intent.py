@@ -27,6 +27,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 def signals(text: str) -> bool:
     return ChatOrchestrator._signals_unfinished_intent(text)
 

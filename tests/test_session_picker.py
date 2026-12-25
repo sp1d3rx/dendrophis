@@ -12,6 +12,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 @pytest.mark.asyncio
 async def test_session_picker_loading(tmp_path: Path):
     """Test that SessionPickerScreen correctly loads and parses session files."""

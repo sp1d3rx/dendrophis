@@ -14,6 +14,7 @@ pytestmark = [
     pytest.mark.subsystem_config,
 ]
 
+
 def test_config_loader_default_system_prompt(tmp_path: Path) -> None:
     config_file_path = tmp_path / "config.yaml"
     config_file_path.write_text("llm:\n  model: test-model\n", encoding="utf-8")

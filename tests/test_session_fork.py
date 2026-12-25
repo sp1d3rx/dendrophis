@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 @pytest.fixture
 def mock_config() -> DendrophisConfig:
     config = DendrophisConfig()

@@ -25,6 +25,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 class _Recorder:
     """Event-bus stub that records published events in order."""
 

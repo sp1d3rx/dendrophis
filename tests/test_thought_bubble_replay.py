@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _ChatApp(App):
     def __init__(self, chat: ChatView) -> None:
         super().__init__()

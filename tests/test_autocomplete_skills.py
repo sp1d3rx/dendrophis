@@ -20,6 +20,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _SuggestionRecorder:
     def __init__(self) -> None:
         self.suggestions: list[str] = []

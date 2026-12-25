@@ -22,6 +22,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _ToastApp(App):
     """Minimal App exercising the real notify mirror logic."""
 

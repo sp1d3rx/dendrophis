@@ -42,6 +42,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 @pytest.mark.anyio
 async def test_glob_tool_matches_dotfiles_and_dotdirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)

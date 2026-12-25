@@ -24,6 +24,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 class _Recorder:
     def __init__(self) -> None:
         self.events: list[object] = []

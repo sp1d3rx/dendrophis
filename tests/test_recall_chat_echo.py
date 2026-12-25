@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class FakeConfig:
     def __init__(self) -> None:
         self.ui = type(

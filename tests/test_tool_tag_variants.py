@@ -26,6 +26,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def make_sse(payload: str, event_id: str):
     from httpx_sse import ServerSentEvent
 

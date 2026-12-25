@@ -18,6 +18,7 @@ pytestmark = [
     pytest.mark.subsystem_memory,
 ]
 
+
 def _association(confidence: str) -> MemoryAssociationEvent:
     return MemoryAssociationEvent(
         trigger="fix the scroll bug",

@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_events,
 ]
 
+
 def test_sample_ready_reads_deque_length() -> None:
     fake_loop = SimpleNamespace(_ready=[])
     assert LoopBacklogProbe._sample_ready(fake_loop) == 0  # type: ignore[arg-type]

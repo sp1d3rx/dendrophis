@@ -25,6 +25,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_mcp_config_schema() -> None:
     """Verify that MCP server configs are correctly parsed in DendrophisConfig."""
     config = DendrophisConfig.from_dict(

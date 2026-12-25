@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _BubbleApp(App):
     def __init__(self, bubble: ThoughtBubble) -> None:
         super().__init__()

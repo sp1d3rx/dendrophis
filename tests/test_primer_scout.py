@@ -27,6 +27,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 @pytest.fixture
 def primer_dir(tmp_path, monkeypatch):
     """Redirect the primer storage directory into tmp_path."""

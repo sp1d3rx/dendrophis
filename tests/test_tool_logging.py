@@ -9,6 +9,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 def test_tool_log_disabled_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("DENDROPHIS_TOOL_LOG", raising=False)
     monkeypatch.chdir(tmp_path)

@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_events,
 ]
 
+
 def _association(memory_id: str = "abcdef1234567890") -> MemoryAssociationEvent:
     return MemoryAssociationEvent(
         trigger="fix the scroll bug",

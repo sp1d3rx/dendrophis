@@ -15,6 +15,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _make_session(theme: str = CUSTOM_THEME_NAME):
     session_mock = MagicMock()
     session_mock.config.ui = UIConfig(colors=UIColors(), theme=theme)

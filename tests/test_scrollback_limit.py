@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _FakeMessageWidget:
     """Minimal stand-in for a mounted message widget."""
 

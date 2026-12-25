@@ -16,6 +16,7 @@ pytestmark = [
     pytest.mark.subsystem_tools,
 ]
 
+
 class TestHeredocWritePattern:
     """is_heredoc_write_pattern is a UX guard: steer heredoc/redirect writes to the write tool."""
 

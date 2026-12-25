@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _make_session(**ui_fields):
     """A session mock whose config.ui carries the given UI fields."""
     ui_defaults = {"colors": UIColors(), "theme": CUSTOM_THEME_NAME}

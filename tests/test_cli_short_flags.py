@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 @pytest.mark.parametrize(
     ("short_form", "long_form", "expected_dest"),
     [

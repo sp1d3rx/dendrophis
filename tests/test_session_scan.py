@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 @pytest.fixture(autouse=True)
 def _clear_scan_cache():
     persister_module._SCAN_CACHE.clear()

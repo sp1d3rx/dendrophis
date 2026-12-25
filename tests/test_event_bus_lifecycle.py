@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_events,
 ]
 
+
 @pytest.fixture(autouse=True)
 def _reset_global_bus():
     """Ensure each test starts and ends with a clean global bus state."""

@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_tools,
 ]
 
+
 class FakeBus:
     """Minimal event bus double: records published events."""
 

@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_tools,
 ]
 
+
 def _make_manager(mcp_servers: dict) -> MCPManager:
     config = DendrophisConfig.from_dict({"mcp_servers": mcp_servers})
     config.debug_log = None  # Avoid opening a real log file for stdio servers

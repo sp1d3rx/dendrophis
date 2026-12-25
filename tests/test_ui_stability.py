@@ -37,6 +37,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _StubContext:
     def __init__(self) -> None:
         self.token_count = 0

@@ -58,6 +58,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_config_loader_save_suppresses_spurious_external_reload(tmp_path: Path) -> None:
     """Internal ConfigLoader.save() must not trigger external reload on check_config_changes()."""
     config_file = tmp_path / "dendrophis.yaml"
@@ -497,8 +498,10 @@ def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_
     # Switch back to model-alpha -> model-alpha's top_k=20, temp=0.25, etc. are restored!
     session.switch_model("model-alpha")
     _wait_for_dispatched(
-        lambda: any(ev.temperature == 0.25 for ev in temp_events)
-        and any(ev.reasoning_effort is None for ev in reasoning_events)
+        lambda: (
+            any(ev.temperature == 0.25 for ev in temp_events)
+            and any(ev.reasoning_effort is None for ev in reasoning_events)
+        )
     )
     assert session.config.llm.model == "model-alpha"
     assert session.config.llm.top_k == 20

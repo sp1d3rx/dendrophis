@@ -23,6 +23,7 @@ pytestmark = [
     pytest.mark.subsystem_primer,
 ]
 
+
 class FakeChat:
     """Records every system message the screen posts to the chat log."""
 

@@ -16,6 +16,7 @@ pytestmark = [
     pytest.mark.subsystem_events,
 ]
 
+
 @dataclass
 class DummyEvent:
     """Test event for verification."""

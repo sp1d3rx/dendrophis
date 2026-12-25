@@ -17,6 +17,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_debug_panel_is_auto_discovered() -> None:
     PanelRegistry.discover()
     assert "debug" in PanelRegistry.ids(), "DebugPanel not registered under panel_id 'debug'"

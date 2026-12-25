@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 class _FakeSession:
     """Minimal session stand-in for PrimerScreen composition and Save."""
 

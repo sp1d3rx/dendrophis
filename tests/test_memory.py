@@ -40,6 +40,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 @pytest.fixture
 def store(tmp_path):
     """Create a MemoryStore instance without spaCy model."""

@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 async def test_session_cancellation(tmp_path: Path) -> None:
     config_file = tmp_path / "dendrophis.yaml"
     memory_db_path = tmp_path / "memory.db"

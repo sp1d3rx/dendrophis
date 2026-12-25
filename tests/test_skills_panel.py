@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _build_manager(tmp_path: Path, *skill_files: tuple[str, str]) -> SkillManager:
     """Create a SkillManager loaded with the given (filename, content) pairs."""
     for filename, content in skill_files:

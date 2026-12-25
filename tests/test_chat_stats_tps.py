@@ -17,6 +17,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 class _FakeMonotonic:
     """Deterministic monotonic clock so tests don't sleep."""
 

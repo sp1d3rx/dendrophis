@@ -29,6 +29,7 @@ pytestmark = [
     pytest.mark.subsystem_session,
 ]
 
+
 def make_context() -> ContextManager:
     return ContextManager(DendrophisConfig())
 

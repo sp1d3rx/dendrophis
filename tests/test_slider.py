@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_slider_detents_generation() -> None:
     """Test that the slider correctly generates step-based detents."""
     slider = Slider(value=65536, min_value=4096, max_value=131072)

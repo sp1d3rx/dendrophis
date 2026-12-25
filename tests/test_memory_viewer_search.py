@@ -19,6 +19,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def _build_screen_with_mock_searcher() -> tuple[MemoryViewerScreen, MagicMock]:
     mock_session = MagicMock(spec=Session)
     mock_store = MagicMock()

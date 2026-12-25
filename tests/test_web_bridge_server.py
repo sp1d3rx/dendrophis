@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_web,
 ]
 
+
 class _FakeWS:
     """Minimal websocket stand-in: send_text is async, like FastAPI's."""
 

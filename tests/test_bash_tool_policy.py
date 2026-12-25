@@ -30,6 +30,7 @@ pytestmark = [
     pytest.mark.subsystem_tools,
 ]
 
+
 class FakePolicy:
     """Policy stub that returns a fixed (decision, reason) for check_bash."""
 

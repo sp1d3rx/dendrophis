@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.subsystem_llm,
 ]
 
+
 def test_build_payload_includes_sampling_params_for_local_provider() -> None:
     """Verify that sampling parameters are sent to local OpenAI-compatible providers."""
     local_configuration = LLMConfig(

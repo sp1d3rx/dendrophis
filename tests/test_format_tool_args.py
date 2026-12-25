@@ -14,6 +14,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 def test_format_tool_args_bash() -> None:
     arguments_json = json.dumps({"command": "pytest tests/"})
     formatted_result = _format_tool_args("bash", arguments_json)

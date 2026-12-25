@@ -22,6 +22,7 @@ pytestmark = [
     pytest.mark.subsystem_ui,
 ]
 
+
 @pytest.fixture
 def event_bus() -> EventBus:
     bus = EventBus()

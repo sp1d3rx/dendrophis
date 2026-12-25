@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.subsystem_subagents,
 ]
 
+
 class FakeStreamClient:
     """LLM client stub yielding a canned response text."""
 
