@@ -53,6 +53,7 @@
   const drawerCloseBtn = document.getElementById('drawer-close-btn');
 
   let hasConnectedBefore = false;
+  let wsConnected = false;
 
   function resetStreamBeforeSnapshot() {
     if (!hasConnectedBefore) {
@@ -63,6 +64,9 @@
       thoughtStreamEl.innerHTML = '';
     }
     streamEntriesById.clear();
+    // The reconnect snapshot replays event history, which rebuilds the chat
+    // conversation from scratch — wipe the stale view first so nothing doubles.
+    clearChatPanel();
   }
 
   // Initialize WebSocket Connection with automatic SSE (/events) fallback
@@ -71,6 +75,7 @@
       sseSource.close();
       sseSource = null;
     }
+    wsConnected = false;
     updateStatus('CONNECTING', false);
     sseSource = new EventSource('/events');
 
@@ -108,6 +113,7 @@
 
     socket.onopen = () => {
       openedOnce = true;
+      wsConnected = true;
       resetStreamBeforeSnapshot();
       updateStatus('CONNECTED', true);
     };
@@ -122,6 +128,7 @@
     };
 
     socket.onclose = () => {
+      wsConnected = false;
       if (!openedOnce) {
         // Server does not have WebSocket upgrade support or blocked; fall back to HTTP SSE
         connectSSEFallback();
@@ -157,6 +164,7 @@
     switch (type) {
       case 'THOUGHT_LOG':
         appendOrUpdateThoughtLog(payload, timestamp);
+        handleChatThoughtLog(payload);
         break;
       case 'SUBAGENT_STATE':
         updateSubagentGraph(payload);
@@ -172,6 +180,21 @@
         break;
       case 'SESSION_STATS':
         updateSessionStats(payload);
+        break;
+      case 'TOOL_CALL_DELTA':
+        handleChatToolCallDelta(payload);
+        break;
+      case 'TOOL_CALL_DONE':
+        handleChatToolCallDone(payload);
+        break;
+      case 'SCREEN_CLEAR':
+        clearChatPanel();
+        break;
+      case 'ERROR':
+        appendChatSystemLine('error', payload.message || 'Unknown error');
+        break;
+      case 'HINT':
+        appendChatSystemLine('hint', `${payload.icon || '💡'} ${payload.text || ''}`.trim());
         break;
     }
   }
@@ -1033,9 +1056,439 @@
     drawerEl.classList.remove('hidden');
   }
 
+  // 6. Chat Console — message list, streaming bubbles, slash commands, input bar
+  const chatMessagesEl = document.getElementById('chat-messages');
+  const chatInputEl = document.getElementById('chat-input');
+  const chatSendBtn = document.getElementById('chat-send-btn');
+  const chatInterruptBtn = document.getElementById('chat-interrupt-btn');
+  const chatClearBtn = document.getElementById('chat-clear-btn');
+  const chatSlashMenuEl = document.getElementById('chat-slash-menu');
+  const chatTurnBadgeEl = document.getElementById('chat-turn-badge');
+
+  const SLASH_COMMANDS = [
+    { name: '/clear', description: 'Reset session and clear the view' },
+    { name: '/reset', description: 'Reset the session' },
+    { name: '/compact', description: 'Compact the context window' },
+    { name: '/interrupt', description: 'Cancel the in-flight turn' },
+    { name: '/model', description: 'Switch model — /model <model-id>' },
+  ];
+
+  // stream_id -> { textEl } for live assistant/reasoning bubbles
+  const chatStreamsById = new Map();
+  // tool_call_id -> tool line element, for in-place result updates
+  const chatToolLinesById = new Map();
+  // streaming tool-call index -> { lineEl, nameEl, argsEl, statusEl, argumentText }
+  const chatToolArgLinesByIndex = new Map();
+  let chatFollowing = true;
+  let chatStreaming = false;
+  let lastLocalUserText = '';
+  let slashMenuItems = [];
+  let slashMenuIndex = 0;
+
+  function removeChatEmptyState() {
+    if (!chatMessagesEl) return;
+    const emptyStateEl = chatMessagesEl.querySelector('.chat-empty-state');
+    if (emptyStateEl) emptyStateEl.remove();
+  }
+
+  function chatScrollToBottom() {
+    if (!chatMessagesEl || !chatFollowing) return;
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  }
+
+  function createChatMessage(kind) {
+    removeChatEmptyState();
+    const msgEl = document.createElement('div');
+    msgEl.className = `chat-msg ${kind}`;
+    const authorEl = document.createElement('div');
+    authorEl.className = 'chat-msg-author';
+    authorEl.textContent =
+      kind === 'user' ? 'YOU' : kind === 'assistant' ? 'DENDROPHIS' : 'SYSTEM';
+    const textEl = document.createElement('div');
+    textEl.className = 'chat-msg-text';
+    msgEl.appendChild(authorEl);
+    msgEl.appendChild(textEl);
+    chatMessagesEl.appendChild(msgEl);
+    chatScrollToBottom();
+    return { msgEl, textEl };
+  }
+
+  function createChatReasoning() {
+    removeChatEmptyState();
+    const detailsEl = document.createElement('details');
+    detailsEl.className = 'chat-reasoning';
+    detailsEl.open = true;
+    const summaryEl = document.createElement('summary');
+    summaryEl.textContent = '💭 reasoning';
+    const textEl = document.createElement('div');
+    textEl.className = 'chat-msg-text';
+    detailsEl.appendChild(summaryEl);
+    detailsEl.appendChild(textEl);
+    chatMessagesEl.appendChild(detailsEl);
+    chatScrollToBottom();
+    return { detailsEl, textEl };
+  }
+
+  function createChatToolLine(iconText, toolName) {
+    removeChatEmptyState();
+    const lineEl = document.createElement('div');
+    lineEl.className = 'chat-tool-line';
+    const iconEl = document.createElement('span');
+    iconEl.className = 'chat-tool-icon';
+    iconEl.textContent = iconText;
+    const nameEl = document.createElement('span');
+    nameEl.className = 'chat-tool-name';
+    nameEl.textContent = toolName;
+    const argsEl = document.createElement('span');
+    argsEl.className = 'chat-tool-args';
+    const statusEl = document.createElement('span');
+    statusEl.className = 'chat-tool-status';
+    statusEl.textContent = 'running';
+    lineEl.appendChild(iconEl);
+    lineEl.appendChild(nameEl);
+    lineEl.appendChild(argsEl);
+    lineEl.appendChild(statusEl);
+    chatMessagesEl.appendChild(lineEl);
+    chatScrollToBottom();
+    return { lineEl, iconEl, nameEl, argsEl, statusEl };
+  }
+
+  function appendChatSystemLine(variant, textContent) {
+    if (!chatMessagesEl || !textContent) return;
+    const { msgEl, textEl } = createChatMessage('system');
+    if (variant === 'error') {
+      msgEl.classList.add('system-error');
+      setChatStreaming(false);
+    } else if (variant === 'hint') {
+      msgEl.classList.add('system-hint');
+    }
+    textEl.textContent = textContent;
+  }
+
+  function setChatStreaming(isStreaming) {
+    chatStreaming = isStreaming;
+    if (chatTurnBadgeEl) {
+      chatTurnBadgeEl.textContent = isStreaming ? 'STREAMING' : 'IDLE';
+      chatTurnBadgeEl.classList.toggle('streaming', isStreaming);
+    }
+    if (chatInterruptBtn) {
+      chatInterruptBtn.classList.toggle('hidden', !(isStreaming && wsConnected));
+    }
+    if (!isStreaming && chatMessagesEl) {
+      // Collapse any still-open reasoning bubbles once the turn ends.
+      chatMessagesEl.querySelectorAll('details.chat-reasoning[open]').forEach((detailsEl) => {
+        detailsEl.open = false;
+      });
+    }
+  }
+
+  function clearChatPanel() {
+    if (!chatMessagesEl) return;
+    chatMessagesEl.innerHTML = '<div class="chat-empty-state">No messages yet — send a prompt below.</div>';
+    chatStreamsById.clear();
+    chatToolLinesById.clear();
+    chatToolArgLinesByIndex.clear();
+    hideSlashMenu();
+  }
+
+  // Route one THOUGHT_LOG package into the chat column (user/assistant/reasoning/
+  // tool/system lines), coalescing streaming deltas by stream_id like the stream panel.
+  function handleChatThoughtLog(payload) {
+    if (!chatMessagesEl || !payload) return;
+    const levelName = payload.level || 'info';
+    const streamId = payload.stream_id || null;
+    const hasFullText = typeof payload.text === 'string' && payload.text.length > 0;
+    const deltaText = typeof payload.delta === 'string' ? payload.delta : '';
+    const fullText = String(payload.text || '');
+
+    if (levelName === 'assistant' || levelName === 'thought') {
+      if (streamId && chatStreamsById.has(streamId)) {
+        const streamEntry = chatStreamsById.get(streamId);
+        if (hasFullText) {
+          streamEntry.textEl.textContent = payload.text;
+        } else if (deltaText) {
+          streamEntry.textEl.textContent += deltaText;
+        }
+        chatScrollToBottom();
+        return;
+      }
+      if (!hasFullText && !deltaText) return;
+      const createdEntry =
+        levelName === 'assistant' ? createChatMessage('assistant') : createChatReasoning();
+      createdEntry.textEl.textContent = hasFullText ? payload.text : deltaText;
+      if (streamId) chatStreamsById.set(streamId, createdEntry);
+      return;
+    }
+
+    if (levelName === 'user') {
+      const displayText = fullText.startsWith('💬 User: ') ? fullText.slice('💬 User: '.length) : fullText;
+      if (!displayText) return;
+      // Skip the server echo of a message we already rendered optimistically.
+      if (displayText === lastLocalUserText) {
+        lastLocalUserText = '';
+        return;
+      }
+      createChatMessage('user').textEl.textContent = displayText;
+      return;
+    }
+
+    if (levelName === 'tool') {
+      const toolCallId = payload.tool_call_id || null;
+      if (toolCallId && chatToolLinesById.has(toolCallId)) {
+        const existingLine = chatToolLinesById.get(toolCallId);
+        existingLine.argsEl.textContent = fullText;
+        chatScrollToBottom();
+        return;
+      }
+      const toolLine = createChatToolLine('⚡', payload.tool_name || 'tool');
+      toolLine.argsEl.textContent = fullText;
+      toolLine.statusEl.textContent = '';
+      if (toolCallId) chatToolLinesById.set(toolCallId, toolLine);
+      return;
+    }
+
+    if (levelName === 'info' && fullText.startsWith('🚀 Turn started')) {
+      setChatStreaming(true);
+      return;
+    }
+    if (levelName === 'success' && fullText.startsWith('✅ Turn completed')) {
+      setChatStreaming(false);
+      return;
+    }
+    if (levelName === 'error') {
+      appendChatSystemLine('error', fullText);
+      return;
+    }
+    if (levelName === 'warning') {
+      appendChatSystemLine('hint', fullText);
+      return;
+    }
+    appendChatSystemLine('info', fullText);
+  }
+
+  // Streaming tool-call argument deltas (TOOL_CALL_DELTA) accumulate into one line.
+  function handleChatToolCallDelta(payload) {
+    if (!chatMessagesEl || !payload) return;
+    const callIndex = Number(payload.index || 0);
+    let argEntry = chatToolArgLinesByIndex.get(callIndex);
+    if (!argEntry) {
+      const toolLine = createChatToolLine('⚙', 'tool call');
+      argEntry = {
+        lineEl: toolLine.lineEl,
+        nameEl: toolLine.nameEl,
+        argsEl: toolLine.argsEl,
+        statusEl: toolLine.statusEl,
+        argumentText: '',
+      };
+      chatToolArgLinesByIndex.set(callIndex, argEntry);
+    }
+    argEntry.argumentText += payload.delta || '';
+    argEntry.argsEl.textContent = argEntry.argumentText.slice(-240);
+    chatScrollToBottom();
+  }
+
+  // Completed streaming tool call (TOOL_CALL_DONE) finalizes its line in place.
+  function handleChatToolCallDone(payload) {
+    if (!chatMessagesEl || !payload) return;
+    const callIndex = Number(payload.index || 0);
+    const argEntry = chatToolArgLinesByIndex.get(callIndex);
+    chatToolArgLinesByIndex.delete(callIndex);
+    const toolName = payload.name || 'tool';
+    const argumentsText = String(payload.arguments || '');
+    if (argEntry) {
+      argEntry.nameEl.textContent = toolName;
+      argEntry.argsEl.textContent = argumentsText.slice(0, 240);
+      argEntry.statusEl.textContent = '✓';
+      argEntry.lineEl.classList.add('done');
+      if (payload.id) chatToolLinesById.set(payload.id, argEntry.lineEl);
+      return;
+    }
+    const toolLine = createChatToolLine('✓', toolName);
+    toolLine.argsEl.textContent = argumentsText.slice(0, 240);
+    toolLine.statusEl.textContent = 'done';
+    toolLine.lineEl.classList.add('done');
+    if (payload.id) chatToolLinesById.set(payload.id, toolLine.lineEl);
+  }
+
+  function hideSlashMenu() {
+    if (!chatSlashMenuEl) return;
+    chatSlashMenuEl.classList.add('hidden');
+    chatSlashMenuEl.innerHTML = '';
+    slashMenuItems = [];
+    slashMenuIndex = 0;
+  }
+
+  function renderSlashMenu() {
+    if (!chatSlashMenuEl) return;
+    chatSlashMenuEl.innerHTML = '';
+    slashMenuItems.forEach((commandEntry, itemIndex) => {
+      const itemEl = document.createElement('div');
+      itemEl.className = `chat-slash-item${itemIndex === slashMenuIndex ? ' selected' : ''}`;
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'slash-name';
+      nameSpan.textContent = commandEntry.name;
+      const descSpan = document.createElement('span');
+      descSpan.className = 'slash-desc';
+      descSpan.textContent = commandEntry.description;
+      itemEl.appendChild(nameSpan);
+      itemEl.appendChild(descSpan);
+      itemEl.addEventListener('mousedown', (mouseEvent) => {
+        mouseEvent.preventDefault();
+        applySlashCompletion(commandEntry);
+      });
+      chatSlashMenuEl.appendChild(itemEl);
+    });
+    chatSlashMenuEl.classList.remove('hidden');
+  }
+
+  function updateSlashMenu() {
+    if (!chatInputEl) return;
+    const matchResult = chatInputEl.value.match(/^\/([a-zA-Z]*)$/);
+    if (!matchResult) {
+      hideSlashMenu();
+      return;
+    }
+    const prefixText = matchResult[1].toLowerCase();
+    slashMenuItems = SLASH_COMMANDS.filter((commandEntry) =>
+      commandEntry.name.slice(1).startsWith(prefixText)
+    );
+    if (slashMenuItems.length === 0) {
+      hideSlashMenu();
+      return;
+    }
+    slashMenuIndex = 0;
+    renderSlashMenu();
+  }
+
+  function applySlashCompletion(commandEntry) {
+    if (!chatInputEl) return;
+    chatInputEl.value = commandEntry.name === '/model' ? '/model ' : `${commandEntry.name} `;
+    hideSlashMenu();
+    chatInputEl.focus();
+    autoResizeChatInput();
+  }
+
+  function autoResizeChatInput() {
+    if (!chatInputEl) return;
+    chatInputEl.style.height = 'auto';
+    chatInputEl.style.height = `${Math.min(chatInputEl.scrollHeight, 120)}px`;
+  }
+
+  function dispatchChatMessage(text, isCommand) {
+    const envelope = isCommand ? { type: 'command', text } : { type: 'chat', text };
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(envelope));
+      return;
+    }
+    // REST fallback for SSE-only mode or a dropped WebSocket.
+    fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+      .then((response) => {
+        if (response.ok) return null;
+        return response
+          .json()
+          .catch(() => null)
+          .then((errorBody) => {
+            throw new Error((errorBody && errorBody.error) || `HTTP ${response.status}`);
+          });
+      })
+      .catch((fetchError) => {
+        appendChatSystemLine('error', `Send failed: ${fetchError.message}`);
+      });
+  }
+
+  function sendChatInput() {
+    if (!chatInputEl) return;
+    const rawText = chatInputEl.value.trim();
+    if (!rawText) return;
+    hideSlashMenu();
+    const isCommand = rawText.startsWith('/');
+    createChatMessage('user').textEl.textContent = rawText;
+    lastLocalUserText = isCommand ? '' : rawText;
+    chatInputEl.value = '';
+    autoResizeChatInput();
+    dispatchChatMessage(rawText, isCommand);
+    chatInputEl.focus();
+  }
+
+  function interruptChatTurn() {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'interrupt' }));
+    }
+  }
+
+  if (chatMessagesEl) {
+    chatMessagesEl.addEventListener('scroll', () => {
+      const distanceFromBottom =
+        chatMessagesEl.scrollHeight - chatMessagesEl.scrollTop - chatMessagesEl.clientHeight;
+      chatFollowing = distanceFromBottom < 40;
+    });
+  }
+
+  if (chatInputEl) {
+    chatInputEl.addEventListener('input', () => {
+      autoResizeChatInput();
+      updateSlashMenu();
+    });
+    chatInputEl.addEventListener('keydown', (keyEvent) => {
+      if (!chatSlashMenuEl.classList.contains('hidden') && slashMenuItems.length > 0) {
+        if (keyEvent.key === 'ArrowDown') {
+          keyEvent.preventDefault();
+          slashMenuIndex = (slashMenuIndex + 1) % slashMenuItems.length;
+          renderSlashMenu();
+          return;
+        }
+        if (keyEvent.key === 'ArrowUp') {
+          keyEvent.preventDefault();
+          slashMenuIndex = (slashMenuIndex - 1 + slashMenuItems.length) % slashMenuItems.length;
+          renderSlashMenu();
+          return;
+        }
+        if (keyEvent.key === 'Tab' || keyEvent.key === 'Enter') {
+          keyEvent.preventDefault();
+          applySlashCompletion(slashMenuItems[slashMenuIndex]);
+          return;
+        }
+        if (keyEvent.key === 'Escape') {
+          keyEvent.preventDefault();
+          hideSlashMenu();
+          return;
+        }
+      }
+      if (keyEvent.key === 'Enter' && !keyEvent.shiftKey) {
+        keyEvent.preventDefault();
+        sendChatInput();
+        return;
+      }
+      if (keyEvent.key === 'Escape' && chatStreaming) {
+        keyEvent.preventDefault();
+        interruptChatTurn();
+      }
+    });
+  }
+
+  if (chatSendBtn) {
+    chatSendBtn.addEventListener('click', sendChatInput);
+  }
+
+  if (chatInterruptBtn) {
+    chatInterruptBtn.addEventListener('click', interruptChatTurn);
+  }
+
+  if (chatClearBtn) {
+    chatClearBtn.addEventListener('click', () => {
+      clearChatPanel();
+      if (chatInputEl) chatInputEl.focus();
+    });
+  }
+
   // Start WebSocket on Load
   window.addEventListener('DOMContentLoaded', () => {
     renderD3MemoryNebula();
     connectWebSocket();
+    autoResizeChatInput();
   });
 })();

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Dendrophis — Cognitive Observability Interface</title>
-  <link rel="stylesheet" href="/static/style.css?v=0.7.6">
+  <link rel="stylesheet" href="/static/style.css?v=0.8.0">
   <!-- D3.js for visual rendering -->
   <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
 </head>
@@ -165,6 +165,36 @@
           <div class="empty-state">No active todo items.</div>
         </div>
       </section>
+
+      <!-- Panel 5: Chat Console -->
+      <section class="panel chat-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="panel-icon">💬</span>
+            <h2>Chat Console</h2>
+          </div>
+          <div class="panel-actions">
+            <span id="chat-turn-badge" class="badge">IDLE</span>
+            <button id="chat-clear-btn" class="btn-icon" title="Clear Conversation">🧹</button>
+          </div>
+        </div>
+        <div class="panel-body chat-body" id="chat-messages">
+          <div class="chat-empty-state">No messages yet — send a prompt below.</div>
+        </div>
+        <div class="chat-input-bar">
+          <div id="chat-slash-menu" class="chat-slash-menu hidden"></div>
+          <textarea
+            id="chat-input"
+            class="chat-input"
+            rows="1"
+            placeholder="Send a message… (/ for commands, Shift+Enter for newline)"
+            spellcheck="false"
+            autocomplete="off"
+          ></textarea>
+          <button id="chat-interrupt-btn" class="chat-interrupt-btn hidden" title="Interrupt turn (Esc)">■</button>
+          <button id="chat-send-btn" class="chat-send-btn" title="Send (Enter)">➤</button>
+        </div>
+      </section>
     </main>
 
     <!-- Slide-Over Detail Inspector Drawer -->
@@ -181,6 +211,6 @@
     </aside>
   </div>
 
-  <script src="/static/app.js?v=0.7.6"></script>
+  <script src="/static/app.js?v=0.8.0"></script>
 </body>
 </html>
