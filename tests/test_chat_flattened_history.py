@@ -22,6 +22,7 @@ from dendrophis.ui.widgets.chat.flattened_history import (
     flatten_widget,
 )
 from dendrophis.ui.widgets.chat.message_widgets import UserMessage
+from dendrophis.ui.widgets.chat.system_widgets import SystemMessage
 from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
 from dendrophis.ui.widgets.chat_view import ChatView
 
@@ -159,6 +160,18 @@ def test_flatten_widget_tool_result_keeps_full_output() -> None:
     # the flattened static keeps every line.
     assert "output line 49" in text
     assert "output line 0" in text
+
+
+def test_flatten_widget_system_message_round_trips_content() -> None:
+    """Flatten reads the widget's durable text, not str(render()).
+
+    render() returns a Content whose str() drops markup tags (and control
+    characters), so flattening through it would not round-trip the message
+    content. The flattened static must hold the exact source text.
+    """
+    original = "switched to [bold]gpt-5[/bold] model"
+    flat = flatten_widget(SystemMessage(original))
+    assert _flattened_text(flat) == f"⚙ {original}"
 
 
 def test_flatten_widget_unsupported_type_raises() -> None:

@@ -203,8 +203,9 @@ class ChatView(VerticalScroll):
         """Keyboard scroll keys: up/pageup/home are intent away; pagedown/end
         re-arm sticky when the view is (or moves to) the bottom.
 
-        Up/down arrows are deliberately absent: arrow-key focus navigation
-        inside the focused InputBar must never toggle scroll-follow state.
+        Up/down arrows are handled here as well: up marks the view
+        scrolled-away (stopping auto-follow), and down re-arms sticky once
+        the view reaches the bottom.
         """
         if event.key in ("pageup", "home", "up"):
             self._user_scrolled_away = True

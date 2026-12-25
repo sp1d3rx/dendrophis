@@ -42,6 +42,9 @@ class SystemMessage(Static):
 
     def __init__(self, text: str) -> None:
         super().__init__(f"⚙ {text}")
+        # Durable copy for the flatten path: str(render()) would lose markup
+        # and control characters, so flattening reads this instead.
+        self._text = text
 
 
 class HintBanner(Static):

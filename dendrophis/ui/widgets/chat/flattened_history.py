@@ -156,7 +156,9 @@ def flatten_widget(widget: Any) -> FlattenedMessage:
     if isinstance(widget, ErrorMessage):
         return FlattenedMessage(Text.assemble(("⚠ Error\n", "bold red"), (widget._text,)))
     if isinstance(widget, SystemMessage):
-        return FlattenedMessage(Text(str(widget.render()), style="dim italic"))
+        # Read the durable text, not str(render()): render() returns a Content
+        # whose str() drops markup tags and control characters.
+        return FlattenedMessage(Text(f"⚙ {widget._text}", style="dim italic"))
     if isinstance(widget, ToolResultMessage):
         processed = ProcessedToolResult(widget._full_output_content, widget._is_error, widget._parsed_bash)
         return FlattenedMessage(
