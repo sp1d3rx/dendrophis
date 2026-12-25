@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
@@ -431,6 +433,21 @@ async def test_python_exec_isolates_parent_stdio_and_cancels_cleanly() -> None:
         await asyncio.wait_for(hanging_task, timeout=3.0)
 
 
+def _wait_for_dispatched(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Block until the event bus has delivered the state described by *condition*.
+
+    A bare EventBus has no event loop attached, so publish() dispatches handlers
+    on its fallback thread pool; assertions made immediately after a publish race
+    the worker thread. Waiting on the real condition (rather than a fixed sleep)
+    keeps the test deterministic and fails loudly instead of hanging.
+    """
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"event bus dispatch did not settle within {timeout}s")
+        time.sleep(0.001)
+
+
 def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_path: Path) -> None:
     """Switching models snapshots outgoing LLM settings and restores the incoming model's saved profile."""
     config_file = tmp_path / "dendrophis.yaml"
@@ -467,6 +484,9 @@ def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_
     session.apply_loaded_config(external=False)
     event_bus.publish(TemperatureChangeRequest(temperature=0.7))
     event_bus.publish(ReasoningEffortChangeRequest(reasoning_effort="high"))
+    _wait_for_dispatched(
+        lambda: session.config.llm.temperature == 0.7 and session.config.llm.reasoning_effort == "high"
+    )
 
     assert session.config.llm.top_k == 64
     assert session.config.llm.temperature == 0.7
@@ -476,6 +496,10 @@ def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_
 
     # Switch back to model-alpha -> model-alpha's top_k=20, temp=0.25, etc. are restored!
     session.switch_model("model-alpha")
+    _wait_for_dispatched(
+        lambda: any(ev.temperature == 0.25 for ev in temp_events)
+        and any(ev.reasoning_effort is None for ev in reasoning_events)
+    )
     assert session.config.llm.model == "model-alpha"
     assert session.config.llm.top_k == 20
     assert session.config.llm.top_p == 0.9
