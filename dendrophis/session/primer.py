@@ -1242,16 +1242,31 @@ class PrimerManager:
                 return None
 
             primer = load_primer(_project_id(root), self._exclude_patterns)
+            seeded_now = False
             if (primer is None or not primer.key_files) and (root / ".git").exists():
                 # Empty (or missing) primer on a git-backed project: auto-seed
                 # from git so first use needs no manual save. Non-git projects
-                # keep the empty primer (no error).
+                # keep the empty primer (no error). The seed save schedules its
+                # own scout refresh, so the load-time check below skips it.
                 self.save_project_primer()
                 primer = load_primer(_project_id(root), self._exclude_patterns)
+                seeded_now = True
             if primer is None:
                 return None
 
             changed_paths = primer.verify_files(root)  # updates content hashes for changed files
+
+            # Self-healing scout refresh: the background refresh is only
+            # scheduled on save, so a session that exits before the refresh
+            # completes (e.g. the first run that seeds the primer) leaves the
+            # remaining files un-summarised, and later launches never
+            # re-trigger it because the primer is no longer empty. Re-schedule
+            # on load whenever entries lack a summary or went stale.
+            if not seeded_now and primer.key_files:
+                unsummarised_count = sum(1 for file_entry in primer.key_files if not file_entry.summary)
+                if unsummarised_count or changed_paths:
+                    self._schedule_scout_refresh(primer.project_id)
+
             manifest_text, _ = self._build_manifest_text(primer)
             return {
                 "project_id": primer.project_id,

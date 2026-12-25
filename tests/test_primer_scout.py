@@ -1190,6 +1190,69 @@ def test_load_primer_prunes_excluded_entries(tmp_path, monkeypatch):
     assert [entry["path"] for entry in raw_data["key_files"]] == ["alpha.py"]
 
 
+@pytest.mark.asyncio
+async def test_load_primer_reschedules_refresh_for_unsummarised_files(primer_dir, project_root):
+    """Loading a primer with un-summarised files re-schedules the background refresh.
+
+    The refresh is only scheduled on save, so a session that exits before it
+    completes would otherwise leave the files un-summarised forever: later
+    loads see a non-empty primer and never re-trigger the scout.
+    """
+    from dendrophis.memory.project import _project_id, load_primer
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="project")
+    primer.add_file("alpha.py", "def alpha() -> int:\n    'Alpha helper.'\n    return 1\n", summary="")
+    save_primer(primer)
+
+    scout_calls: list[list[str]] = []
+
+    async def fake_execute(agent, payload, context=None):
+        scouted_paths = [item["path"] for item in payload["files"]]
+        scout_calls.append(scouted_paths)
+        return ExecutionResult(
+            success=True,
+            response=SubagentResponse(
+                agent="scout",
+                task_id="t1",
+                status="success",
+                result={
+                    "understanding": "",
+                    "files": [{"path": path, "summary": f"Summary of {path}"} for path in scouted_paths],
+                },
+            ),
+        )
+
+    executor = MagicMock(spec=SubagentExecutor)
+    executor.execute = fake_execute
+    manager, _ = make_manager(project_root, executor)
+
+    manager.load_project_primer()
+    assert manager._scout_refresh_task is not None, "load must re-schedule the scout refresh"
+    await manager._scout_refresh_task
+    assert scout_calls == [["alpha.py"]]
+
+    reloaded = load_primer(project_id)
+    assert reloaded.key_files[0].summary == "Summary of alpha.py"
+
+
+@pytest.mark.asyncio
+async def test_load_primer_does_not_reschedule_when_all_summarised(primer_dir, project_root):
+    """A fully summarised, unchanged primer loads without scheduling a refresh."""
+    from dendrophis.memory.project import _project_id
+
+    project_id = _project_id(project_root)
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="project")
+    primer.add_file("alpha.py", "def alpha() -> int:\n    'Alpha helper.'\n    return 1\n", summary="Alpha helper.")
+    save_primer(primer)
+
+    executor = MagicMock(spec=SubagentExecutor)
+    manager, _ = make_manager(project_root, executor)
+
+    manager.load_project_primer()
+    assert manager._scout_refresh_task is None, "no refresh needed when every file is summarised"
+
+
 def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
     """A tracked file that exists but cannot be read must stay stale.
 
