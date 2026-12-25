@@ -51,6 +51,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from textual.timer import Timer
     from textual.widget import Widget
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,10 @@ class ChatView(VerticalScroll):
         # forced jump) clears it. The banner is therefore reserved for real
         # scroll-away, never for in-flight layout churn.
         self._is_following = True
+        # Timers owned by this view; cancelled on turn teardown and clear()
+        # so a stale callback never fires against a new turn or empty log.
+        self._throttle_timer: Timer | None = None
+        self._force_follow_timer: Timer | None = None
 
     def _throttled_scroll_end(self) -> None:
         """Throttled follow request during high-speed streaming.
@@ -114,10 +119,11 @@ class ChatView(VerticalScroll):
         """
         if not self._scroll_pending:
             self._scroll_pending = True
-            self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._on_throttled_scroll)
+            self._throttle_timer = self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._on_throttled_scroll)
 
     def _on_throttled_scroll(self) -> None:
         """Throttle window elapsed: request one coalesced post-layout follow."""
+        self._throttle_timer = None
         self._scroll_pending = False
         self._schedule_follow_check()
 
@@ -306,7 +312,11 @@ class ChatView(VerticalScroll):
         if self._follow_prompt is not None:
             prompt_to_hide = self._follow_prompt
             self._follow_prompt = None
-            prompt_to_hide.remove()
+            # The prompt may already be gone (removed without the cache being
+            # cleared, e.g. removal racing an async teardown); removing an
+            # unmounted widget raises, so only remove when still mounted.
+            if prompt_to_hide.is_mounted:
+                prompt_to_hide.remove()
 
     def _flatten_old_messages(self) -> None:
         """Flatten messages beyond the keep-window into full-content statics.
@@ -422,6 +432,9 @@ class ChatView(VerticalScroll):
 
     def start_assistant_message(self, model_id: str = "", loading: bool = True) -> None:
         self.remove_retry_status()
+        # A new turn invalidates any pending turn-end force-follow from the
+        # previous turn; letting it fire would force-scroll the new bubble.
+        self._cancel_force_follow_timer()
         self._evict_if_needed()
         bubble = AssistantMessage(model_id=model_id, loading=loading)
         self._active_bubble = bubble
@@ -448,11 +461,32 @@ class ChatView(VerticalScroll):
             self._active_bubble.finalize()
             self._active_bubble = None
         self.post_message(self.StreamingFinished())
-        self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._force_follow)
+        # Replace any pending force-follow timer: a stale one would fire
+        # against the next turn's first message and force-scroll it.
+        self._cancel_force_follow_timer()
+        self._force_follow_timer = self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._force_follow)
 
     def _force_follow(self) -> None:
         """Jump back to the bottom when a turn ends (timer callback)."""
+        self._force_follow_timer = None
         self._follow_scroll_end(force=True)
+
+    def _cancel_force_follow_timer(self) -> None:
+        """Stop a pending turn-end force-follow timer, if any."""
+        if self._force_follow_timer is not None:
+            self._force_follow_timer.stop()
+            self._force_follow_timer = None
+
+    def _cancel_pending_timers(self) -> None:
+        """Stop every timer this view owns (throttle + force-follow).
+
+        remove_children() does not touch timers, so clear() must cancel them
+        itself or a stale callback fires against the emptied log.
+        """
+        if self._throttle_timer is not None:
+            self._throttle_timer.stop()
+            self._throttle_timer = None
+        self._cancel_force_follow_timer()
 
     def add_system_message(self, text: str) -> None:
         self._mount_message(SystemMessage(text), force=True)
@@ -549,6 +583,10 @@ class ChatView(VerticalScroll):
         self._mount_message(ErrorMessage(message), force=True)
 
     def clear(self) -> None:
+        # Cancel owned timers before emptying the log: remove_children()
+        # leaves them running, and a stale throttle/force-follow callback
+        # would otherwise fire against the fresh (empty) chat.
+        self._cancel_pending_timers()
         self.remove_children()
         self._active_bubble = None
         self._retry_status = None
