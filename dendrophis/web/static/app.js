@@ -5,6 +5,7 @@
   let eventCount = 0;
   let trackedFiles = {};
   let fileDetails = {};
+  let primerInfo = null;
   let memoryNodesMap = new Map();
   let toolExecutions = [];
   let activeStreamFilter = 'all';
@@ -43,6 +44,33 @@
   const cacheHitValEl = document.getElementById('cache-hit-val');
   const costValEl = document.getElementById('cost-val');
   const turnCountValEl = document.getElementById('turn-count-val');
+
+  // Sidebar panels (TUI parity: status, model, context, cache, tokens, speed, primer, todo)
+  const sidebarStatusDotEl = document.getElementById('sidebar-status-dot');
+  const sidebarStatusTextEl = document.getElementById('sidebar-status-text');
+  const sidebarStatusDetailEl = document.getElementById('sidebar-status-detail');
+  const sidebarModelValEl = document.getElementById('sidebar-model-val');
+  const sidebarModelDetailEl = document.getElementById('sidebar-model-detail');
+  const sidebarContextPctEl = document.getElementById('sidebar-context-pct');
+  const sidebarContextFillEl = document.getElementById('sidebar-context-fill');
+  const sidebarContextValEl = document.getElementById('sidebar-context-val');
+  const sidebarCompactionValEl = document.getElementById('sidebar-compaction-val');
+  const sidebarCachePctEl = document.getElementById('sidebar-cache-pct');
+  const sidebarCacheValEl = document.getElementById('sidebar-cache-val');
+  const sidebarCacheDetailEl = document.getElementById('sidebar-cache-detail');
+  const sidebarTokensValEl = document.getElementById('sidebar-tokens-val');
+  const sidebarTokensDetailEl = document.getElementById('sidebar-tokens-detail');
+  const sidebarSpeedValEl = document.getElementById('sidebar-speed-val');
+  const sidebarSpeedDetailEl = document.getElementById('sidebar-speed-detail');
+  const sidebarPrimerCountEl = document.getElementById('sidebar-primer-count');
+  const sidebarPrimerValEl = document.getElementById('sidebar-primer-val');
+  const sidebarPrimerFilesEl = document.getElementById('sidebar-primer-files');
+  const sidebarTodoCountEl = document.getElementById('sidebar-todo-count');
+  const sidebarTodoListEl = document.getElementById('sidebar-todo-list');
+
+  // Subagent graph (design doc §4.2) — D3 force layout over SUBAGENT_STATE agents
+  const subagentGraphViewEl = document.getElementById('orchestrator-graph-view');
+  const subagentTooltipEl = document.getElementById('subagent-tooltip');
 
   // Inspector Drawer elements
   const drawerEl = document.getElementById('inspector-drawer');
@@ -149,8 +177,14 @@
     if (textEl) textEl.textContent = statusText;
     if (isConnected) {
       statusEl.classList.add('connected');
+      if (sidebarActivityState === 'connecting') {
+        setSidebarActivity('idle', 'Event stream connected');
+      }
     } else {
       statusEl.classList.remove('connected');
+      if (statusText === 'DISCONNECTED') {
+        setSidebarActivity('disconnected', 'Reconnecting…');
+      }
     }
   }
 
@@ -165,6 +199,7 @@
       case 'THOUGHT_LOG':
         appendOrUpdateThoughtLog(payload, timestamp);
         handleChatThoughtLog(payload);
+        trackSidebarActivityFromThoughtLog(payload);
         break;
       case 'SUBAGENT_STATE':
         updateSubagentGraph(payload);
@@ -183,19 +218,48 @@
         break;
       case 'TOOL_CALL_DELTA':
         handleChatToolCallDelta(payload);
+        setSidebarActivity('tool', `Tool call streaming (#${Number(payload.index || 0)})`);
         break;
       case 'TOOL_CALL_DONE':
         handleChatToolCallDone(payload);
+        setSidebarActivity('streaming', 'Tool call finished');
         break;
       case 'SCREEN_CLEAR':
         clearChatPanel();
         break;
       case 'ERROR':
         appendChatSystemLine('error', payload.message || 'Unknown error');
+        setSidebarActivity('error', payload.message || 'Unknown error');
         break;
       case 'HINT':
         appendChatSystemLine('hint', `${payload.icon || '💡'} ${payload.text || ''}`.trim());
         break;
+    }
+  }
+
+  // Derive sidebar activity state from THOUGHT_LOG levels and turn markers.
+  function trackSidebarActivityFromThoughtLog(payload) {
+    if (!payload) return;
+    const levelName = payload.level || 'info';
+    const fullText = String(payload.text || '');
+    if (levelName === 'assistant' || levelName === 'thought') {
+      setSidebarActivity('streaming', 'Generating response');
+      return;
+    }
+    if (levelName === 'tool') {
+      setSidebarActivity('tool', payload.tool_name ? `Tool: ${payload.tool_name}` : 'Tool call');
+      return;
+    }
+    if (levelName === 'info' && fullText.startsWith('🚀 Turn started')) {
+      setSidebarActivity('streaming', 'Turn in progress');
+      return;
+    }
+    if (levelName === 'success' && fullText.startsWith('✅ Turn completed')) {
+      setSidebarActivity('idle', 'Turn completed');
+      return;
+    }
+    if (levelName === 'error') {
+      setSidebarActivity('error', fullText.slice(0, 60));
     }
   }
 
@@ -268,6 +332,116 @@
 
     if (Array.isArray(statsPayload.todos)) {
       renderTodoInspector(statsPayload.todos);
+      renderSidebarTodo(statsPayload.todos);
+    }
+
+    updateSidebarStats(statsPayload);
+  }
+
+  // Sidebar panels fed by SESSION_STATS: cache, context, model, tokens, speed.
+  function updateSidebarStats(statsPayload) {
+    const contextTokens = Number(statsPayload.context_tokens || 0);
+    const contextLimit = Number(statsPayload.context_limit || 0);
+    const contextPct = Number(
+      statsPayload.context_pct || (contextLimit > 0 ? (contextTokens / contextLimit) * 100 : 0)
+    );
+
+    if (sidebarModelValEl && statsPayload.model) {
+      const shortModel = String(statsPayload.model).split('/').pop();
+      sidebarModelValEl.textContent = shortModel;
+      sidebarModelValEl.title = statsPayload.model;
+    }
+    if (sidebarModelDetailEl) {
+      sidebarModelDetailEl.textContent = contextLimit > 0
+        ? `Context: ${contextLimit.toLocaleString()} tokens`
+        : 'Context: —';
+    }
+
+    if (sidebarContextPctEl) sidebarContextPctEl.textContent = `${contextPct.toFixed(1)}%`;
+    if (sidebarContextFillEl) {
+      const clampedPct = Math.min(100, Math.max(0, contextPct));
+      sidebarContextFillEl.style.width = `${clampedPct}%`;
+      sidebarContextFillEl.classList.toggle('warn', clampedPct >= 80);
+    }
+    if (sidebarContextValEl) {
+      sidebarContextValEl.textContent = `${contextTokens.toLocaleString()} / ${contextLimit.toLocaleString()} tokens`;
+    }
+    if (sidebarCompactionValEl) {
+      const compactionsCount = Number(statsPayload.compactions_count || 0);
+      const reclaimedTokens = Number(statsPayload.tokens_reclaimed || 0);
+      sidebarCompactionValEl.textContent = compactionsCount > 0
+        ? `Compactions: ${compactionsCount} (-${reclaimedTokens.toLocaleString()} tok)`
+        : 'Compactions: 0';
+    }
+
+    const promptTokens = Number(statsPayload.prompt_tokens || 0);
+    const completionTokens = Number(statsPayload.completion_tokens || 0);
+    const cachedTokens = Number(statsPayload.cached_tokens || 0);
+    const cachePct = Number(statsPayload.cache_hit_pct || 0);
+    if (sidebarCachePctEl) sidebarCachePctEl.textContent = `${cachePct.toFixed(1)}%`;
+    if (sidebarCacheValEl) sidebarCacheValEl.textContent = `${cachedTokens.toLocaleString()} cached tokens`;
+    if (sidebarCacheDetailEl) {
+      const savingsPct = promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0;
+      sidebarCacheDetailEl.textContent = `Hit rate: ${cachePct.toFixed(1)}% · Savings: ${savingsPct.toFixed(1)}%`;
+    }
+
+    const totalTokens = promptTokens + completionTokens;
+    if (sidebarTokensValEl) sidebarTokensValEl.textContent = `${totalTokens.toLocaleString()} total`;
+    if (sidebarTokensDetailEl) {
+      sidebarTokensDetailEl.textContent = `P: ${promptTokens.toLocaleString()} · C: ${completionTokens.toLocaleString()}`;
+    }
+
+    const tokPerSec = Number(statsPayload.tokens_per_sec || 0);
+    const ttftSeconds = Number(statsPayload.time_to_first_token || 0);
+    if (sidebarSpeedValEl) sidebarSpeedValEl.textContent = `${tokPerSec.toFixed(1)} tok/s`;
+    if (sidebarSpeedDetailEl) {
+      sidebarSpeedDetailEl.textContent = ttftSeconds > 0
+        ? `TTFT: ${ttftSeconds.toFixed(2)}s`
+        : 'TTFT: —';
+    }
+  }
+
+  // Sidebar todo panel — compact mirror of the workspace Todos tab.
+  function renderSidebarTodo(todosList) {
+    if (sidebarTodoCountEl) sidebarTodoCountEl.textContent = String(todosList.length);
+    if (!sidebarTodoListEl) return;
+    if (todosList.length === 0) {
+      sidebarTodoListEl.innerHTML = '<div class="empty-state">No active todo items.</div>';
+      return;
+    }
+    sidebarTodoListEl.innerHTML = '';
+    todosList.forEach((todoItem) => {
+      const isDone = Boolean(todoItem.completed || todoItem.done);
+      const rowEl = document.createElement('div');
+      rowEl.className = `sidebar-todo-item ${isDone ? 'completed' : ''}`;
+      const checkEl = document.createElement('span');
+      checkEl.className = 'sidebar-todo-check';
+      checkEl.textContent = isDone ? '☑' : '☐';
+      const textEl = document.createElement('span');
+      textEl.className = 'sidebar-todo-text';
+      textEl.textContent = todoItem.text || todoItem.title || '';
+      textEl.title = todoItem.text || todoItem.title || '';
+      rowEl.appendChild(checkEl);
+      rowEl.appendChild(textEl);
+      sidebarTodoListEl.appendChild(rowEl);
+    });
+  }
+
+  // Sidebar status panel — activity state machine driven by wire events.
+  let sidebarActivityState = 'connecting';
+  let sidebarActivityDetail = 'Awaiting event stream';
+
+  function setSidebarActivity(state, detail) {
+    sidebarActivityState = state;
+    if (detail) sidebarActivityDetail = detail;
+    renderSidebarStatus();
+  }
+
+  function renderSidebarStatus() {
+    if (sidebarStatusTextEl) sidebarStatusTextEl.textContent = sidebarActivityState.toUpperCase();
+    if (sidebarStatusDetailEl) sidebarStatusDetailEl.textContent = sidebarActivityDetail;
+    if (sidebarStatusDotEl) {
+      sidebarStatusDotEl.className = `status-dot ${sidebarActivityState}`;
     }
   }
 
@@ -431,13 +605,12 @@
       orchestratorTabs.querySelectorAll('.tab-btn').forEach((btn) => btn.classList.remove('active'));
       tabBtn.classList.add('active');
       const selectedTab = tabBtn.dataset.tab;
-      if (selectedTab === 'breakdown') {
-        timelineViewEl.classList.add('hidden');
-        breakdownViewEl.classList.remove('hidden');
-      } else {
-        breakdownViewEl.classList.add('hidden');
-        timelineViewEl.classList.remove('hidden');
+      timelineViewEl.classList.toggle('hidden', selectedTab !== 'timeline');
+      breakdownViewEl.classList.toggle('hidden', selectedTab !== 'breakdown');
+      if (subagentGraphViewEl) {
+        subagentGraphViewEl.classList.toggle('hidden', selectedTab !== 'graph');
       }
+      if (selectedTab === 'graph') renderSubagentGraph();
     });
   }
 
@@ -471,19 +644,172 @@
     return String(execItem.arguments).slice(0, 90);
   }
 
+  // Subagent graph state (design doc §4.2): agents keyed by id, plus the
+  // persistent D3 force simulation so nodes settle instead of re-jumping.
+  const subagentAgentsById = new Map();
+  let subagentSimulation = null;
+  let subagentGraphInitialized = false;
+
   function updateSubagentGraph(payload) {
-    if (!payload || !activeAgentPillEl) return;
-    const agentsList = payload.agents || [];
-    const activeNode = agentsList.find(
-      (agentItem) => agentItem.status === 'executing' || agentItem.status === 'thinking'
-    );
-    if (activeNode) {
-      activeAgentPillEl.textContent = `${activeNode.name.toUpperCase()}: ${String(
-        activeNode.task || 'RUNNING'
-      ).slice(0, 28)}`;
-    } else {
-      activeAgentPillEl.textContent = 'IDLE';
+    if (!payload) return;
+    const agentsList = Array.isArray(payload.agents) ? payload.agents : [];
+    subagentAgentsById.clear();
+    agentsList.forEach((agentItem) => {
+      if (agentItem && agentItem.id) subagentAgentsById.set(agentItem.id, agentItem);
+    });
+
+    if (activeAgentPillEl) {
+      const activeNode = agentsList.find(
+        (agentItem) => agentItem.status === 'executing' || agentItem.status === 'thinking'
+      );
+      if (activeNode) {
+        activeAgentPillEl.textContent = `${activeNode.name.toUpperCase()}: ${String(
+          activeNode.task || 'RUNNING'
+        ).slice(0, 28)}`;
+      } else {
+        activeAgentPillEl.textContent = 'IDLE';
+      }
     }
+
+    renderSubagentGraph();
+  }
+
+  function subagentNodeRadius(agentDatum) {
+    if (agentDatum.kind === 'core') return 15;
+    const callBoost = Math.min(5, Number(agentDatum.calls || 0));
+    return (agentDatum.kind === 'subagent' ? 10 : 7) + callBoost;
+  }
+
+  function subagentNodeColor(agentDatum) {
+    if (agentDatum.kind === 'core') return '#38bdf8';
+    if (agentDatum.status === 'executing') return '#22c55e';
+    if (agentDatum.status === 'thinking') return '#f59e0b';
+    if (agentDatum.status === 'error') return '#f43f5e';
+    return '#64748b';
+  }
+
+  function renderSubagentGraph() {
+    const svgEl = document.getElementById('subagent-graph');
+    if (!svgEl || typeof d3 === 'undefined') return;
+
+    const svg = d3.select(svgEl);
+    const width = svgEl.clientWidth || 480;
+    const height = svgEl.clientHeight || 320;
+
+    // Root node plus one node per reported agent; edges follow agent.parent.
+    const rootNode = {
+      id: 'dendrophis-core',
+      name: 'Dendrophis Core',
+      kind: 'core',
+      status: 'active',
+      task: 'Orchestrator',
+      calls: 0,
+    };
+    const nodeArray = [rootNode, ...Array.from(subagentAgentsById.values())];
+    const nodeIds = new Set(nodeArray.map((agentDatum) => agentDatum.id));
+    const linkArray = nodeArray
+      .filter((agentDatum) => agentDatum.id !== rootNode.id)
+      .map((agentDatum) => ({
+        source: nodeIds.has(agentDatum.parent) ? agentDatum.parent : rootNode.id,
+        target: agentDatum.id,
+      }));
+
+    if (!subagentGraphInitialized) {
+      subagentGraphInitialized = true;
+      svg.selectAll('*').remove();
+      const linkGroup = svg.append('g').attr('class', 'subagent-links');
+      const nodeGroup = svg.append('g').attr('class', 'subagent-nodes');
+      subagentSimulation = d3
+        .forceSimulation()
+        .force(
+          'link',
+          d3
+            .forceLink()
+            .id((agentDatum) => agentDatum.id)
+            .distance(70)
+            .strength(0.6)
+        )
+        .force('charge', d3.forceManyBody().strength(-220))
+        .force('center', d3.forceCenter(width / 2, height / 2))
+        .force('collide', d3.forceCollide().radius((agentDatum) => subagentNodeRadius(agentDatum) + 14))
+        .on('tick', () => {
+          linkGroup
+            .selectAll('line')
+            .attr('x1', (linkDatum) => linkDatum.source.x)
+            .attr('y1', (linkDatum) => linkDatum.source.y)
+            .attr('x2', (linkDatum) => linkDatum.target.x)
+            .attr('y2', (linkDatum) => linkDatum.target.y);
+          nodeGroup
+            .selectAll('g.subagent-node')
+            .attr('transform', (agentDatum) => `translate(${agentDatum.x},${agentDatum.y})`);
+        });
+      svg.datum({ linkGroup, nodeGroup });
+    }
+
+    const { linkGroup, nodeGroup } = svg.datum();
+    subagentSimulation.nodes(nodeArray);
+    subagentSimulation.force('link').links(linkArray);
+    subagentSimulation.force('center', d3.forceCenter(width / 2, height / 2));
+    subagentSimulation.alpha(0.6).restart();
+
+    linkGroup
+      .selectAll('line')
+      .data(linkArray)
+      .join('line')
+      .attr('class', 'subagent-link')
+      .attr('stroke', 'rgba(148, 163, 184, 0.25)')
+      .attr('stroke-width', 1.4);
+
+    const nodeSelection = nodeGroup
+      .selectAll('g.subagent-node')
+      .data(nodeArray, (agentDatum) => agentDatum.id)
+      .join((enterSelection) => {
+        const groupEl = enterSelection
+          .append('g')
+          .attr('class', 'subagent-node')
+          .style('cursor', 'pointer');
+        groupEl.append('circle').attr('class', 'subagent-node-circle');
+        groupEl.append('text').attr('class', 'subagent-node-label').attr('text-anchor', 'middle');
+        return groupEl;
+      });
+
+    nodeSelection
+      .on('mouseenter', (mouseEvent, agentDatum) => {
+        if (!subagentTooltipEl) return;
+        const callLabel = agentDatum.calls ? ` · ${agentDatum.calls} call(s)` : '';
+        subagentTooltipEl.textContent = `${agentDatum.name} [${agentDatum.status}]${callLabel}: ${
+          agentDatum.task || '—'
+        }`;
+        subagentTooltipEl.classList.remove('hidden');
+        const boundsEl = subagentGraphViewEl.getBoundingClientRect();
+        subagentTooltipEl.style.left = `${Math.min(boundsEl.width - 240, mouseEvent.clientX - boundsEl.left + 12)}px`;
+        subagentTooltipEl.style.top = `${Math.max(8, mouseEvent.clientY - boundsEl.top - 10)}px`;
+      })
+      .on('mouseleave', () => {
+        if (subagentTooltipEl) subagentTooltipEl.classList.add('hidden');
+      })
+      .on('click', (_clickEvent, agentDatum) => {
+        openNodeInspector(agentDatum);
+      });
+
+    nodeSelection
+      .select('circle')
+      .attr('r', (agentDatum) => subagentNodeRadius(agentDatum))
+      .attr('fill', (agentDatum) => subagentNodeColor(agentDatum))
+      .attr('stroke', '#e2e8f0')
+      .attr('stroke-width', 1)
+      .attr('opacity', 0.9)
+      .classed('pulse', (agentDatum) =>
+        agentDatum.status === 'executing' || agentDatum.status === 'thinking'
+      );
+
+    nodeSelection
+      .select('text')
+      .text((agentDatum) => String(agentDatum.name).slice(0, 18))
+      .attr('y', (agentDatum) => subagentNodeRadius(agentDatum) + 11)
+      .attr('fill', '#94a3b8')
+      .attr('font-size', '9px')
+      .attr('font-family', 'monospace');
   }
 
   function updateToolTimeline(payload) {
@@ -710,6 +1036,13 @@
       coordY: coords.coordY,
     });
 
+    // Primer panel source: the bridge emits a MEMORY_RETRIEVAL with action
+    // "primer" carrying the project name and tracked-file count.
+    if (payload.action === 'primer') {
+      primerInfo = { content: payload.content || 'Project primer', loadedAt: Date.now() };
+      renderSidebarPrimer();
+    }
+
     if (memoryCountEl) {
       memoryCountEl.textContent = `${memoryNodesMap.size} Nodes`;
     }
@@ -845,6 +1178,35 @@
     }
 
     renderFilesList();
+    renderSidebarPrimer();
+  }
+
+  // Sidebar primer panel: project primer line + the tracked file manifest.
+  function renderSidebarPrimer() {
+    const trackedPaths = Object.keys(trackedFiles);
+    if (sidebarPrimerCountEl) sidebarPrimerCountEl.textContent = String(trackedPaths.length);
+    if (sidebarPrimerValEl) {
+      sidebarPrimerValEl.textContent = primerInfo
+        ? primerInfo.content
+        : trackedPaths.length > 0
+          ? `${trackedPaths.length} file(s) tracked`
+          : 'No primer loaded';
+    }
+    if (!sidebarPrimerFilesEl) return;
+    sidebarPrimerFilesEl.innerHTML = '';
+    trackedPaths.slice(0, 40).forEach((filePath) => {
+      const fileEl = document.createElement('div');
+      fileEl.className = 'sidebar-primer-file';
+      fileEl.textContent = filePath;
+      fileEl.title = filePath;
+      sidebarPrimerFilesEl.appendChild(fileEl);
+    });
+    if (trackedPaths.length > 40) {
+      const moreEl = document.createElement('div');
+      moreEl.className = 'sidebar-primer-file dim';
+      moreEl.textContent = `… ${trackedPaths.length - 40} more`;
+      sidebarPrimerFilesEl.appendChild(moreEl);
+    }
   }
 
   function renderFilesList() {
@@ -1488,7 +1850,28 @@
   // Start WebSocket on Load
   window.addEventListener('DOMContentLoaded', () => {
     renderD3MemoryNebula();
+    renderSubagentGraphEmptyState();
     connectWebSocket();
     autoResizeChatInput();
   });
+
+  // Placeholder until the first SUBAGENT_STATE snapshot arrives.
+  function renderSubagentGraphEmptyState() {
+    const svgEl = document.getElementById('subagent-graph');
+    if (!svgEl || typeof d3 === 'undefined') return;
+    d3.select(svgEl)
+      .selectAll('*')
+      .remove();
+    const width = svgEl.clientWidth || 480;
+    const height = svgEl.clientHeight || 320;
+    d3.select(svgEl)
+      .append('text')
+      .attr('x', width / 2)
+      .attr('y', height / 2)
+      .attr('text-anchor', 'middle')
+      .attr('fill', '#64748b')
+      .attr('font-size', '12px')
+      .attr('font-family', 'monospace')
+      .text('Awaiting subagent activity…');
+  }
 })();

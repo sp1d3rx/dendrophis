@@ -202,7 +202,7 @@ body {
 /* Dashboard Grid Layout */
 .dashboard-grid {
   display: grid;
-  grid-template-columns: 1.15fr 0.85fr 0.92fr;
+  grid-template-columns: 1.15fr 0.85fr 0.92fr 0.42fr;
   grid-template-rows: 1fr 1fr;
   gap: 10px;
   flex: 1;
@@ -994,6 +994,221 @@ body {
   background: rgba(34, 197, 94, 0.15);
   color: var(--accent-green);
   border-color: rgba(34, 197, 94, 0.35);
+}
+
+/* Right Sidebar — TUI parity panels (status, model, context, cache, tokens, speed, primer, todo) */
+.sidebar {
+  grid-column: 4;
+  grid-row: 1 / 3;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.sidebar-panel {
+  background: var(--panel-bg);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.sidebar-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.sidebar-panel-header h3 {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  flex: 1;
+}
+
+.sidebar-panel-icon {
+  font-size: 0.75rem;
+}
+
+.sidebar-panel-num {
+  font-size: 0.66rem;
+  color: var(--accent-cyan);
+  font-family: var(--font-mono);
+}
+
+.sidebar-panel-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sidebar-value {
+  font-size: 0.78rem;
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-value.accent-purple {
+  color: var(--accent-purple);
+}
+
+.sidebar-subvalue {
+  font-size: 0.66rem;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-gauge-track {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.sidebar-gauge-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple));
+  transition: width 0.3s ease;
+}
+
+.sidebar-gauge-fill.warn {
+  background: linear-gradient(90deg, var(--accent-amber), var(--accent-rose));
+}
+
+/* Status panel indicator dots */
+.sidebar-panel-header .status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.sidebar-panel-header .status-dot.idle {
+  background: var(--accent-green);
+  box-shadow: 0 0 6px var(--accent-green);
+}
+
+.sidebar-panel-header .status-dot.streaming,
+.sidebar-panel-header .status-dot.tool {
+  background: var(--accent-amber);
+  box-shadow: 0 0 6px var(--accent-amber);
+  animation: sidebar-pulse 1s ease-in-out infinite;
+}
+
+.sidebar-panel-header .status-dot.error {
+  background: var(--accent-rose);
+  box-shadow: 0 0 6px var(--accent-rose);
+}
+
+.sidebar-panel-header .status-dot.disconnected {
+  background: var(--text-dim);
+}
+
+@keyframes sidebar-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* Primer panel file manifest */
+.sidebar-file-list {
+  max-height: 120px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar-primer-file {
+  font-size: 0.62rem;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-primer-file.dim {
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+/* Todo panel compact list */
+.sidebar-todo-list {
+  max-height: 160px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidebar-todo-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.sidebar-todo-item.completed {
+  color: var(--text-dim);
+  text-decoration: line-through;
+}
+
+.sidebar-todo-check {
+  flex-shrink: 0;
+}
+
+.sidebar-todo-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Subagent graph (design doc §4.2) */
+.graph-body {
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+
+.graph-body svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.subagent-node-circle.pulse {
+  animation: subagent-node-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes subagent-node-pulse {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.4; }
 }
 
 .hidden { display: none !important; }
