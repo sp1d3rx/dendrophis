@@ -7,8 +7,14 @@ import threading
 import time
 from dataclasses import dataclass
 
+import pytest
+
 from dendrophis.events import EventBus
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_events,
+]
 
 @dataclass
 class DummyEvent:

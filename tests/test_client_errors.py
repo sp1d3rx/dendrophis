@@ -9,7 +9,13 @@ try:
 except ImportError:
     respx = None
 
-pytestmark = pytest.mark.skipif(respx is None, reason="respx is required for mock http client error tests")
+pytestmark = [
+    pytest.mark.skipif(respx is None, reason="respx is required for mock http client error tests"),
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 from dendrophis.config.schema import LLMConfig
 from dendrophis.events import ErrorEvent

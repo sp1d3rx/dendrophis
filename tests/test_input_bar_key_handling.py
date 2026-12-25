@@ -20,10 +20,15 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import pytest
 from textual.events import Key as TextualKey
 
 from dendrophis.ui.widgets.input_bar import InputBar
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

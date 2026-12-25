@@ -17,6 +17,10 @@ from textual.app import App
 
 from dendrophis.ui.app import DendrophisApp
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _ToastApp(App):
     """Minimal App exercising the real notify mirror logic."""

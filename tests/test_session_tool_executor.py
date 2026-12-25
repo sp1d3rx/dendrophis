@@ -19,6 +19,14 @@ from dendrophis.events import (
 from dendrophis.permissions import Decision, PermissionPolicy
 from dendrophis.session.tools import SessionToolExecutor
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_permissions,
+    pytest.mark.subsystem_primer,
+    pytest.mark.subsystem_tools,
+]
 
 class MockTool:
     """Mock tool implementation for testing."""

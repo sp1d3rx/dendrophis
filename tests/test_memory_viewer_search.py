@@ -10,6 +10,14 @@ from textual.widgets import Input
 from dendrophis.session.session import Session
 from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_ui,
+]
 
 def _build_screen_with_mock_searcher() -> tuple[MemoryViewerScreen, MagicMock]:
     mock_session = MagicMock(spec=Session)

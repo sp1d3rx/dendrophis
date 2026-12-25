@@ -8,8 +8,14 @@ and produced absurd readings that polluted SpeedPanel's session average.
 
 import time
 
+import pytest
+
 from dendrophis.session.chat_stats import MIN_TPS_WINDOW_SECONDS, SessionStats, StreamTimer
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_session,
+]
 
 class _FakeMonotonic:
     """Deterministic monotonic clock so tests don't sleep."""

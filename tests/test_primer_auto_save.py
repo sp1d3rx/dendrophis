@@ -19,6 +19,11 @@ import pytest
 from dendrophis.events import EventBus, ToolExecutionFinishedEvent
 from dendrophis.session.primer import PrimerManager
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_primer,
+]
 
 class FakeTool:
     def __init__(self, name: str, mutates_files: bool, file_path_params=("file_path",)) -> None:

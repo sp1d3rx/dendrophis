@@ -30,6 +30,12 @@ from dendrophis.ui.widgets.chat.tool_result_widgets import RetryStatus
 from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 class _StubContext:
     def __init__(self) -> None:

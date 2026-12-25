@@ -21,6 +21,14 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.ui.screens.primer_screen import PrimerScreen
 from dendrophis.ui.widgets.input_bar import FileAutocomplete
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_primer,
+    pytest.mark.subsystem_ui,
+]
 
 class _FakeSession:
     """Minimal session stand-in for PrimerScreen composition and Save."""

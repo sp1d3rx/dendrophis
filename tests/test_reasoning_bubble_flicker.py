@@ -25,6 +25,10 @@ from textual.app import App
 from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble
 from dendrophis.ui.widgets.chat_view import ChatView
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _BubbleApp(App):
     def __init__(self, bubble: ThoughtBubble) -> None:

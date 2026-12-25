@@ -16,6 +16,10 @@ import pytest
 import dendrophis.config.loader as loader_mod
 from dendrophis.config.loader import ConfigLoader, discover_config_files
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+]
 
 @pytest.fixture
 def fake_home(tmp_path, monkeypatch):

@@ -16,6 +16,13 @@ from dendrophis.session.chat import ChatOrchestrator
 from dendrophis.session.events import SessionEventHandler
 from dendrophis.session.session import Session
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+]
 
 class _Recorder:
     def __init__(self) -> None:

@@ -23,6 +23,12 @@ from dendrophis.session import persister as persister_module
 from dendrophis.session.chat import SessionStats
 from dendrophis.session.persister import SessionPersister, prune_old_sessions
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+]
 
 def _make_session_file(sessions_dir: Path, session_id: str, age_seconds: float) -> Path:
     """Write a minimal valid session file and backdate its mtime."""

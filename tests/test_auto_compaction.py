@@ -26,6 +26,12 @@ from dendrophis.events import (
 )
 from dendrophis.session.chat import ChatOrchestrator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+]
 THRESHOLD_TOKENS = 850
 
 

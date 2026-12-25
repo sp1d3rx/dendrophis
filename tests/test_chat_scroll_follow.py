@@ -10,10 +10,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble
 from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _FakePrompt(FollowPrompt):
     """FollowPrompt stub usable without a Textual runtime."""

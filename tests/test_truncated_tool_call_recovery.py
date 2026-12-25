@@ -27,6 +27,12 @@ from dendrophis.config.schema import DendrophisConfig, LLMConfig
 from dendrophis.events import ErrorEvent, ToolCall, TurnResult, WaitingForInputEvent
 from dendrophis.session.chat import ChatOrchestrator, _is_truncated_tool_call_error
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+]
 OMLX_HTTP_500 = (
     "HTTP 500 from http://127.0.0.1:8000/v1/chat/completions - "
     "Model output contains an unrecoverable tool call. "

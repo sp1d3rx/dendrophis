@@ -13,6 +13,11 @@ import pytest
 
 from dendrophis.ui.screens.main_events import MainScreenEventHandler
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 class FakeDebug:
     def __init__(self) -> None:

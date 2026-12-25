@@ -23,6 +23,12 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.tools.mcp import MCPManager
 from dendrophis.tools.registry import ToolRegistry
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_tools,
+]
 
 def _make_manager(mcp_servers: dict) -> MCPManager:
     config = DendrophisConfig.from_dict({"mcp_servers": mcp_servers})

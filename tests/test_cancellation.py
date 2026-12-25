@@ -5,11 +5,19 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.events import EventBus
 from dendrophis.events.types import DoneEvent, StreamingFinishedEvent, StreamingStartedEvent, TextDeltaEvent
 from dendrophis.session.factory import SessionFactory
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+]
 
 async def test_session_cancellation(tmp_path: Path) -> None:
     config_file = tmp_path / "dendrophis.yaml"

@@ -4,6 +4,10 @@ import pytest
 
 from dendrophis.session.chat import _tool_log
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_session,
+]
 
 def test_tool_log_disabled_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("DENDROPHIS_TOOL_LOG", raising=False)

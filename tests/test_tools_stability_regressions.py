@@ -36,6 +36,11 @@ from dendrophis.tools.interactive.python_exec import InteractivePythonExecTool
 from dendrophis.tools.interactive.write import InteractiveWriteTool
 from dendrophis.tools.registry import ToolRegistry
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_subagents,
+]
 
 @pytest.mark.anyio
 async def test_glob_tool_matches_dotfiles_and_dotdirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -16,6 +16,12 @@ from dendrophis.config.schema import LLMConfig
 from dendrophis.events import ErrorEvent
 from dendrophis.llm.client import LLMClient, _ProviderContext
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 class _StubHttpClient:
     """Stand-in httpx client whose send() never completes in time."""

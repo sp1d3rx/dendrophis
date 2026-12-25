@@ -34,6 +34,11 @@ from dendrophis.memory.search import MemorySearcher
 from dendrophis.ui.screens.main import MainScreen
 from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_ui,
+]
 
 @pytest.fixture
 def store(tmp_path):

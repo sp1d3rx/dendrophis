@@ -9,6 +9,11 @@ import pytest
 from dendrophis import hints
 from dendrophis.config.schema import DendrophisConfig, MemoryConfig
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+]
 
 @pytest.fixture
 def clean_state(tmp_path, monkeypatch):

@@ -33,6 +33,18 @@ from dendrophis.session.session import SessionStats
 from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.handlers.researcher import ResearcherHandler
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_subagents,
+    pytest.mark.subsystem_tools,
+]
 # --- F11: SessionPersister ----------------------------------------------------
 
 

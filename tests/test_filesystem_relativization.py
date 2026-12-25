@@ -7,6 +7,10 @@ import pytest
 from dendrophis.tools.builtins.filesystem.glob import GlobTool
 from dendrophis.tools.builtins.filesystem.ripgrep import RipgrepTool
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_tools,
+]
 
 @pytest.fixture
 def temporary_test_directory():
@@ -104,6 +108,7 @@ async def test_glob_tool_returns_relative_paths(temporary_test_directory):
 
 
 @pytest.mark.anyio
+@pytest.mark.tier3
 async def test_glob_tool_default_path_returns_relative_paths(temporary_test_directory):
     # Create a file within temporary_test_directory
     test_file_path = temporary_test_directory / "glob_target_default.py"

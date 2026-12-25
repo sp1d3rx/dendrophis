@@ -24,6 +24,12 @@ from dendrophis.ui.screens.main import MainScreen
 from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.panels.skills_panel import SkillsPanel
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_skills,
+    pytest.mark.subsystem_ui,
+]
 
 class FakeConfig:
     def __init__(self) -> None:

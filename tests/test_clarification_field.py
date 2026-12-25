@@ -1,7 +1,13 @@
 """Test that the clarification field works on SubagentResponse."""
 
+import pytest
+
 from dendrophis.subagents.messages import SubagentResponse
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_subagents,
+]
 
 def test_clarification_default_empty():
     """Clarification should default to empty list."""

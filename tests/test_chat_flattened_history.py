@@ -25,6 +25,10 @@ from dendrophis.ui.widgets.chat.message_widgets import UserMessage
 from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
 from dendrophis.ui.widgets.chat_view import ChatView
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _ChatApp(App):
     def __init__(self, chat_view: ChatView) -> None:

@@ -8,6 +8,11 @@ import pytest
 
 from dendrophis.llm.client import LLMClient
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+]
 
 @pytest.fixture
 def mock_deepinfra_config():

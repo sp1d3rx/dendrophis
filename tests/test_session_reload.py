@@ -19,6 +19,13 @@ import dendrophis.session.session as session_module
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.session.session import Session
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_primer,
+    pytest.mark.subsystem_session,
+]
 CONFIG_ENV_VARS = ("DENDROPHIS_API_KEY", "DENDROPHIS_BASE_URL", "DENDROPHIS_MODEL", "DENDROPHIS_CONFIG")
 
 

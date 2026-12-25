@@ -12,9 +12,16 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from dendrophis.events import ContextUpdatedEvent
 from dendrophis.ui.screens.main import MainScreen
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_primer,
+]
 
 class FakeChat:
     """Records every system message the screen posts to the chat log."""

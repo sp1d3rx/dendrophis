@@ -4,6 +4,12 @@ import pytest
 
 from dendrophis.cli import build_parser
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_ui,
+]
 
 @pytest.mark.parametrize(
     ("short_form", "long_form", "expected_dest"),

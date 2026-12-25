@@ -12,6 +12,12 @@ from dendrophis.tools.builtins.filesystem.patch import PatchTool
 from dendrophis.tools.discovery import discover_tool_classes, resolve_dependencies_and_instantiate
 from dendrophis.tools.interactive.patch import InteractivePatchTool
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_tools,
+]
 
 @pytest.fixture
 def local_tmp_dir():

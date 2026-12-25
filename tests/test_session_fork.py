@@ -13,6 +13,13 @@ from dendrophis.context.manager import ContextManager
 from dendrophis.session.persister import SessionPersister
 from dendrophis.session.session import SessionStats
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_session,
+]
 
 @pytest.fixture
 def mock_config() -> DendrophisConfig:

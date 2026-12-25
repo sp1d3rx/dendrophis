@@ -4,8 +4,13 @@
 import asyncio
 import os
 
+import pytest
+
 from dendrophis.debug_chat import run_single_chat
 
+pytestmark = [
+    pytest.mark.tier3,
+]
 
 async def test_multi_turn():
     print("=== Testing Multi-Turn Conversation ===")

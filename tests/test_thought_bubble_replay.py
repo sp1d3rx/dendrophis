@@ -21,6 +21,14 @@ from dendrophis.ui.screens.main_events import MainScreenEventHandler
 from dendrophis.ui.widgets.chat.message_widgets import ThoughtBubble
 from dendrophis.ui.widgets.chat_view import ChatView
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_ui,
+]
 
 class _ChatApp(App):
     def __init__(self, chat: ChatView) -> None:

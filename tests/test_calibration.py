@@ -15,6 +15,13 @@ from dendrophis.llm.calibration import (
     is_param_rejected,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_ui,
+]
 
 def test_model_capabilities_to_from_dict():
     capabilities = ModelCapabilities(

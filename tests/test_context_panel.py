@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from dendrophis.events import ConfigReloadedEvent, ContextUpdatedEvent, EventBus, ModelSwitchedEvent
 from dendrophis.ui.widgets.panels.context_panel import ContextPanel
 from dendrophis.web.bridge import EventBridge
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+    pytest.mark.subsystem_web,
+]
 
 def _make_fake_session(token_count: int, context_limit: int) -> SimpleNamespace:
     config = SimpleNamespace(llm=SimpleNamespace(context_limit=context_limit))

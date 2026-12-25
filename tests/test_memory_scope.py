@@ -18,6 +18,11 @@ from dendrophis.memory.scope import (
 )
 from dendrophis.memory.search import MemorySearcher
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_tools,
+]
 
 def make_git_repo(base: Path, name: str, remote_url: str) -> Path:
     """Create a minimal fake git repo (just enough for _project_id)."""

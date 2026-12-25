@@ -6,6 +6,10 @@ import pytest
 
 from dendrophis.cli import _cmd_doctor, _print_doctor_results
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_cli,
+]
 
 class _FakeResponse:
     def __init__(self, payload, status_code: int = 200):

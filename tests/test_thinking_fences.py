@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from httpx_sse import ServerSentEvent
 
 from dendrophis.events import ReasoningDeltaEvent, TextDeltaEvent, ToolCallDoneEvent
 from dendrophis.llm.stream import parse_sse_event
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 def run_stream(text: str, chunk_size: int = 7):
     in_progress: dict = {}

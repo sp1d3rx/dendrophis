@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from dendrophis.config.schema import DendrophisConfig, MemoryConfig
 from dendrophis.events import MemoryAssociationEvent, TurnResult
 from dendrophis.session.chat import (
@@ -20,6 +22,11 @@ from dendrophis.session.chat import (
     _parse_memory_verdicts,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+]
 MEMORY_ID_A = "a1b2c3d4e5f60718"
 MEMORY_ID_B = "f0e1d2c3b4a59687"
 

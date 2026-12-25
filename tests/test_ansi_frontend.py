@@ -44,6 +44,15 @@ from dendrophis.ui.ansi.styles import (
     truncate_ansi_line,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 
 def _make_config_loader(tmp_path: Path) -> ConfigLoader:
     config_file = tmp_path / "dendrophis.yaml"

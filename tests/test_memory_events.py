@@ -14,6 +14,12 @@ from dendrophis.memory.events import stats_updated_event
 from dendrophis.memory.memory import MemoryStore
 from dendrophis.tools.builtins.memory import DeleteMemoryTool, SaveMemoryTool, SearchMemoryTool
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_tools,
+]
 
 class FakeBus:
     """Minimal event bus double: records published events."""

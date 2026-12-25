@@ -15,6 +15,12 @@ from dendrophis.subagents.handlers import (
 )
 from dendrophis.subagents.messages import SubagentRequest
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_subagents,
+]
 
 @pytest.mark.anyio
 async def test_researcher_handler_synthesis() -> None:

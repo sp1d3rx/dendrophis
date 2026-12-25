@@ -17,6 +17,13 @@ from dendrophis.tools.registry import ToolRegistry
 from dendrophis.ui.screens.settings import McpServerEntryRow, McpServerListEditor
 from dendrophis.ui.widgets.panels.mcp_status_panel import McpStatusPanel
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 
 def test_mcp_config_schema() -> None:
     """Verify that MCP server configs are correctly parsed in DendrophisConfig."""

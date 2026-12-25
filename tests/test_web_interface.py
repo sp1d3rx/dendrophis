@@ -20,6 +20,12 @@ from dendrophis.events.types import (
 from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import create_app
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_web,
+]
 
 def test_cli_web_parser_flags() -> None:
     """Test that --web and --web-port flags are properly parsed by CLI parser."""

@@ -12,9 +12,16 @@ and the broad except silently dropped every custom color.
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from dendrophis.config.schema import UIColors, UIConfig
 from dendrophis.ui.app import CUSTOM_THEME_NAME, DendrophisApp
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_ui,
+]
 
 def _make_session(**ui_fields):
     """A session mock whose config.ui carries the given UI fields."""

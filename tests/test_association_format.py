@@ -7,9 +7,16 @@ complete id).
 
 from __future__ import annotations
 
+import pytest
+
 from dendrophis.events import MemoryAssociationEvent
 from dendrophis.memory.association import MemoryAssociationGenerator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_memory,
+]
 
 def _association(confidence: str) -> MemoryAssociationEvent:
     return MemoryAssociationEvent(

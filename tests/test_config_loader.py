@@ -9,6 +9,10 @@ import pytest
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+]
 
 def test_config_loader_default_system_prompt(tmp_path: Path) -> None:
     config_file_path = tmp_path / "config.yaml"

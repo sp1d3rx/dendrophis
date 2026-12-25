@@ -2,6 +2,10 @@ import pytest
 
 from dendrophis.tools.builtins.python_exec import LOCAL_VAR_MAX_CHARS, OUTPUT_MAX_CHARS, execute_code
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_tools,
+]
 
 @pytest.mark.anyio
 async def test_python_exec_tool_success() -> None:

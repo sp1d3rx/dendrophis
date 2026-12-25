@@ -21,6 +21,11 @@ from dendrophis.llm.client import LLMClient
 from dendrophis.subagents.handlers.code_writer import CodeWriterHandler
 from dendrophis.subagents.messages import SubagentRequest
 
+pytestmark = [
+    pytest.mark.tier3,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+]
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("code_writer_e2e")
 

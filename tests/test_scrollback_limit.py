@@ -2,8 +2,14 @@
 
 from collections import deque
 
+import pytest
+
 from dendrophis.ui.widgets.chat_view import ChatView
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _FakeMessageWidget:
     """Minimal stand-in for a mounted message widget."""

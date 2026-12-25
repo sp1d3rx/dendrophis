@@ -13,6 +13,8 @@ import json
 import threading
 from typing import Any, ClassVar
 
+import pytest
+
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events import ToolConfirmationRequestEvent
 from dendrophis.permissions import PermissionPolicy, explain_confirmation
@@ -20,6 +22,14 @@ from dendrophis.permissions.policy import Decision
 from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.tools.bash_sandbox import BashSandbox
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_permissions,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 
 def _bash_args(command: str) -> str:
     return json.dumps({"command": command})

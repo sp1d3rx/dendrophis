@@ -14,10 +14,17 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from dendrophis.events import ToolCallDoneEvent
 from dendrophis.llm.stream import parse_sse_event
 from dendrophis.llm.tag_parser import parse_text_tool_calls
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 def make_sse(payload: str, event_id: str):
     from httpx_sse import ServerSentEvent

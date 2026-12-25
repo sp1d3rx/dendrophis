@@ -15,6 +15,11 @@ from dendrophis.config.schema import DendrophisConfig, MemoryConfig
 from dendrophis.events import MemoryAssociationEvent
 from dendrophis.session.chat import ChatOrchestrator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+]
 
 def _association(memory_id: str = "abcdef1234567890") -> MemoryAssociationEvent:
     return MemoryAssociationEvent(

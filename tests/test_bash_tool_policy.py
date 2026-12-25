@@ -23,6 +23,12 @@ from dendrophis.permissions.policy import Decision, PermissionPolicy
 from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.tools.bash_sandbox import BashSandbox
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_permissions,
+    pytest.mark.subsystem_tools,
+]
 
 class FakePolicy:
     """Policy stub that returns a fixed (decision, reason) for check_bash."""

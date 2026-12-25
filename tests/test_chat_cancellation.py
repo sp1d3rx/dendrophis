@@ -18,6 +18,12 @@ from dendrophis.config.schema import DendrophisConfig, LLMConfig
 from dendrophis.events import ErrorEvent, WaitingForInputEvent
 from dendrophis.session.chat import ChatOrchestrator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_session,
+]
 
 class _Recorder:
     """Event-bus stub that records published events in order."""

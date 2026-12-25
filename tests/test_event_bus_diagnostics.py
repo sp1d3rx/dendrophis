@@ -16,6 +16,10 @@ from dendrophis.events.diagnostics import (
     stop_loop_backlog_probe,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+]
 
 def test_sample_ready_reads_deque_length() -> None:
     fake_loop = SimpleNamespace(_ready=[])

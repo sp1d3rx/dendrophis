@@ -44,6 +44,17 @@ from dendrophis.tools.mcp import MCPManager
 from dendrophis.tools.registry import ToolRegistry
 from dendrophis.ui.screens.settings.widgets import Slider
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_subagents,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 
 def test_config_loader_save_suppresses_spurious_external_reload(tmp_path: Path) -> None:
     """Internal ConfigLoader.save() must not trigger external reload on check_config_changes()."""

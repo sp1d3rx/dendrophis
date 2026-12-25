@@ -16,6 +16,10 @@ import dendrophis.events.bus as bus_module
 from dendrophis.events import EventBus, get_event_bus, set_event_bus, shutdown_global_event_bus
 from dendrophis.events.types import ConfigEvent
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+]
 
 @pytest.fixture(autouse=True)
 def _reset_global_bus():

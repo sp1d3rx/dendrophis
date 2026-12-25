@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from dendrophis.config.schema import LLMConfig
 from dendrophis.llm.client import WELL_KNOWN_MODELS, LLMClient, ModelInfo
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+]
 
 def test_model_info_from_api_with_max_model_len() -> None:
     """Test that max_model_len is parsed correctly from model API response."""

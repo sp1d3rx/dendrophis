@@ -25,6 +25,12 @@ from dendrophis.subagents.handlers.code_writer import CodeWriterHandler
 from dendrophis.tools import executor as executor_module
 from dendrophis.tools.executor import ToolExecutor, is_tool_error
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_subagents,
+]
 # --- Canonical predicate -----------------------------------------------------
 
 

@@ -11,6 +11,10 @@ from dendrophis.skills.manager import (
     ensure_user_skills_dir,
 )
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_skills,
+]
 
 @pytest.fixture
 def skills_dir(tmp_path: Path) -> Path:

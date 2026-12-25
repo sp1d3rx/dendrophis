@@ -15,6 +15,10 @@ import pytest
 
 from dendrophis.ui.ansi.line_editor import LineEditor
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 COMMANDS = ["/help", "/status", "/sessions", "/quit"]
 
 

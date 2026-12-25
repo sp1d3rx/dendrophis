@@ -9,9 +9,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from dendrophis.skills.manager import Skill, SkillManager
 from dendrophis.ui.screens.main_autocomplete import MainScreenAutocomplete
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_skills,
+    pytest.mark.subsystem_ui,
+]
 
 class _SuggestionRecorder:
     def __init__(self) -> None:

@@ -11,6 +11,13 @@ from dendrophis.tools.base import BaseTool
 from dendrophis.tools.builtins.filesystem.bash import BashTool
 from dendrophis.tools.registry import ToolRegistry
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_subagents,
+    pytest.mark.subsystem_tools,
+]
 
 class DummyTool(BaseTool):
     """A dummy tool for testing injection."""

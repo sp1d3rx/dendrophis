@@ -15,6 +15,11 @@ from dendrophis.subagents.handlers.json_extract import extract_json_dict
 from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.messages import SubagentRequest
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_subagents,
+]
 
 class FakeStreamClient:
     """LLM client stub yielding a canned response text."""

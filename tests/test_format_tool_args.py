@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 
 def test_format_tool_args_bash() -> None:
     arguments_json = json.dumps({"command": "pytest tests/"})

@@ -16,6 +16,11 @@ from dendrophis.events import (
 )
 from dendrophis.ui.widgets.panels.speed_panel import SpeedPanel
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 @pytest.fixture
 def event_bus() -> EventBus:

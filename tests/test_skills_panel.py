@@ -6,9 +6,18 @@ import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from dendrophis.skills.manager import SkillManager
 from dendrophis.ui.widgets.panels.skills_panel import SkillsPanel
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_session,
+    pytest.mark.subsystem_ui,
+]
 
 def _build_manager(tmp_path: Path, *skill_files: tuple[str, str]) -> SkillManager:
     """Create a SkillManager loaded with the given (filename, content) pairs."""

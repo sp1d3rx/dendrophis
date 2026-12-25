@@ -7,6 +7,10 @@ import pytest
 
 from dendrophis.ui.screens.session_picker import SessionPickerScreen
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 @pytest.mark.asyncio
 async def test_session_picker_loading(tmp_path: Path):

@@ -393,6 +393,12 @@ import png as _png
 
 from dendrophis.llm import visual_prompt as _visual_prompt
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 _GOLDEN_DIR = _Path(__file__).resolve().parent / "golden"
 
 _GOLDEN_SAMPLES = {

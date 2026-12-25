@@ -17,6 +17,11 @@ from dendrophis.events import EventBus, MemoryAssociationEvent
 from dendrophis.ui.screens.main import MainScreen
 from dendrophis.ui.widgets.chat_view import ChatView
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 class FakeConfig:
     def __init__(self) -> None:

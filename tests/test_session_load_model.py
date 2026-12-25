@@ -17,6 +17,13 @@ from dendrophis.events import ModelSwitchedEvent
 from dendrophis.llm.models import ModelInfo
 from dendrophis.session.session import Session
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_session,
+]
 CONFIG_ENV_VARS = ("DENDROPHIS_API_KEY", "DENDROPHIS_BASE_URL", "DENDROPHIS_MODEL", "DENDROPHIS_CONFIG")
 
 

@@ -11,12 +11,20 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from dendrophis.config.schema import DendrophisConfig, MemoryConfig
 from dendrophis.events import EventBus, MemoryAssociationEvent, MemoryRecallRequestEvent
 from dendrophis.memory.association import MemoryAssociationGenerator
 from dendrophis.memory.models import MemoryEntry, MemorySearchResult
 from dendrophis.session.chat import ChatOrchestrator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_memory,
+]
 MEMORY_ID = "abcdef1234567890"
 
 

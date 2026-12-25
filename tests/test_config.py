@@ -8,6 +8,10 @@ import pytest
 
 from dendrophis.config.loader import ConfigLoader
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+]
 
 def test_load_explicit_missing_config_raises_file_not_found(tmp_path: Path) -> None:
     nonexistent_path = str(tmp_path / "does_not_exist.yaml")

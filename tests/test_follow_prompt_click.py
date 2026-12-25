@@ -10,6 +10,10 @@ from textual.widgets import Static
 from dendrophis.ui.widgets.chat.message_widgets import UserMessage
 from dendrophis.ui.widgets.chat_view import ChatView, FollowPrompt
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 MouseScrollUp = events.MouseScrollUp
 
 

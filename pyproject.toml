@@ -78,3 +78,23 @@ filterwarnings = [
     "error",
     "ignore::pytest.PytestConfigWarning",
 ]
+markers = [
+    "tier1: fast cross-subsystem smoke set (~5s, 17 files, all 15 subsystems)",
+    "tier2: per-subsystem fallback group (run targeted after a tier-1 failure)",
+    "tier3: slow/integration (live LLM, heavy I/O; nightly or on demand)",
+    "subsystem_session: session lifecycle, chat, reload, cancellation",
+    "subsystem_primer: project primer load/save/screen",
+    "subsystem_subagents: scout/planner/researcher/debugger/code-writer handlers",
+    "subsystem_tools: builtin tools (bash, filesystem, memory, mcp, python)",
+    "subsystem_ui: Textual/ANSI user interface",
+    "subsystem_llm: LLM client, streaming, compaction, calibration",
+    "subsystem_config: configuration loading and schema",
+    "subsystem_permissions: tool permission prompts and policy",
+    "subsystem_memory: long-term memory store and associations",
+    "subsystem_events: event bus and event delivery",
+    "subsystem_context: context building, dedup, compaction",
+    "subsystem_caching: response caching",
+    "subsystem_skills: skill loading and panels",
+    "subsystem_web: web bridge server and interface",
+    "subsystem_cli: command-line interface and doctor",
+]

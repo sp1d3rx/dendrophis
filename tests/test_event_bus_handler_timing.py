@@ -11,6 +11,10 @@ import pytest
 
 from dendrophis.events import EventBus
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+]
 
 @dataclass
 class TimedEvent:

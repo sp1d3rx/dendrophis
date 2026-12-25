@@ -14,6 +14,12 @@ from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.handlers.researcher import ResearcherHandler
 from dendrophis.subagents.messages import SubagentRequest
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_subagents,
+]
 
 @pytest.fixture
 def mock_llm_client() -> LLMClient:
@@ -61,6 +67,7 @@ def test_researcher_extracts_knowledge_gaps() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier3
 async def test_researcher_expands_directory_context(sample_config: DendrophisConfig) -> None:
     handler = ResearcherHandler(config=sample_config)
     request = SubagentRequest(

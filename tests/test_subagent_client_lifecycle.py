@@ -21,6 +21,12 @@ from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.handlers.researcher import ResearcherHandler
 from dendrophis.subagents.handlers.test_runner import TestRunnerHandler
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_subagents,
+]
 
 def _config(writer_model: str | None = None, reviewer_model: str | None = None) -> DendrophisConfig:
     llm = LLMConfig(

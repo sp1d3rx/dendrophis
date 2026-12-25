@@ -19,9 +19,16 @@ import asyncio
 import logging
 from unittest.mock import MagicMock
 
+import pytest
+
 from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import WebObservabilityServer
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_web,
+]
 
 class _FakeWS:
     """Minimal websocket stand-in: send_text is async, like FastAPI's."""

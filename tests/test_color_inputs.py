@@ -12,6 +12,11 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.ui.screens.settings.color_picker import ColorPickerScreen
 from dendrophis.ui.screens.settings.screen import SettingsScreen
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_ui,
+]
 
 class _FakeSession:
     """Minimal session stand-in for SettingsScreen composition."""

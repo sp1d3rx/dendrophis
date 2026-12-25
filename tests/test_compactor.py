@@ -19,6 +19,13 @@ from dendrophis.llm.compactor import (
     prune,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 def test_messages_to_text_excludes_system_and_raw_read_bodies() -> None:
     file_read_payload = json.dumps({"type": "file", "path": "src/model.py", "content": "RAW_FILE_BODY_SECRET"})

@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from httpx_sse import ServerSentEvent
 
 from dendrophis.events import (
@@ -27,6 +28,12 @@ from dendrophis.llm.tag_parser import (
     _tool_arguments_from_payload,
 )
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_ui,
+]
 
 def test_extract_delta_text() -> None:
     """Test text extraction from delta dictionaries."""

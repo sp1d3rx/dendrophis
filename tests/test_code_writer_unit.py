@@ -18,6 +18,13 @@ from dendrophis.subagents.handlers.code_writer import (
 )
 from dendrophis.subagents.messages import SubagentRequest
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_subagents,
+]
 
 @pytest.fixture
 def local_temp_directory():

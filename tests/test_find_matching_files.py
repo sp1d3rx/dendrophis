@@ -7,6 +7,11 @@ import pytest
 from dendrophis.config.schema import DEFAULT_PRIMER_EXCLUDE_PATTERNS
 from dendrophis.ui.common import find_matching_files
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_ui,
+]
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):

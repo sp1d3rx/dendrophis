@@ -12,6 +12,12 @@ import pytest
 from dendrophis.session import persister as persister_module
 from dendrophis.session.persister import scan_session_files
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_session,
+]
 
 @pytest.fixture(autouse=True)
 def _clear_scan_cache():

@@ -12,9 +12,18 @@ import os
 
 os.environ.setdefault("DENDROPHIS_CONFIG", "omlx.yaml")
 
+import pytest
+
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.debug_chat import run_single_chat
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_ui,
+]
 # ---------------------------------------------------------------------------
 # Tool schemas: old descriptions
 # ---------------------------------------------------------------------------

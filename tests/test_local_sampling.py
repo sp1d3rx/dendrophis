@@ -1,8 +1,15 @@
 """Tests to verify that local provider configurations include sampling parameters in payload."""
 
+import pytest
+
 from dendrophis.config.schema import LLMConfig
 from dendrophis.llm.client import LLMClient
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_llm,
+]
 
 def test_build_payload_includes_sampling_params_for_local_provider() -> None:
     """Verify that sampling parameters are sent to local OpenAI-compatible providers."""

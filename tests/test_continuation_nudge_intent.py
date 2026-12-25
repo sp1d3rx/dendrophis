@@ -22,6 +22,10 @@ import pytest
 
 from dendrophis.session.chat import ChatOrchestrator
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_session,
+]
 
 def signals(text: str) -> bool:
     return ChatOrchestrator._signals_unfinished_intent(text)

@@ -20,6 +20,14 @@ from dendrophis.llm.compactor import compact, prune
 from dendrophis.session.chat import SessionStats
 from dendrophis.session.persister import SessionPersister
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+    pytest.mark.subsystem_session,
+]
 
 def make_context() -> ContextManager:
     return ContextManager(DendrophisConfig())

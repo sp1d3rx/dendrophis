@@ -7,8 +7,14 @@ pin the current heuristic behavior so refactors cannot silently change it.
 
 from __future__ import annotations
 
+import pytest
+
 from dendrophis.tools.bash_sandbox import BashSandbox, CommandCategory, is_heredoc_write_pattern
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_tools,
+]
 
 class TestHeredocWritePattern:
     """is_heredoc_write_pattern is a UX guard: steer heredoc/redirect writes to the write tool."""

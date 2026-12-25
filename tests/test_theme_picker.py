@@ -8,6 +8,12 @@ from dendrophis.config.schema import UIColors, UIConfig
 from dendrophis.ui.app import CUSTOM_THEME_NAME
 from dendrophis.ui.screens.theme_picker import ThemePickerScreen
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 def _make_session(theme: str = CUSTOM_THEME_NAME):
     session_mock = MagicMock()

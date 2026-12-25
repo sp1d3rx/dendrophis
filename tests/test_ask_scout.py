@@ -17,6 +17,13 @@ from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
 from dendrophis.tools.builtins.ask_scout import AskScoutTool
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_primer,
+    pytest.mark.subsystem_subagents,
+    pytest.mark.subsystem_tools,
+]
 
 @pytest.fixture
 def primer_dir(tmp_path, monkeypatch):

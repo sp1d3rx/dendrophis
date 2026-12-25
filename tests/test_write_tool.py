@@ -8,6 +8,11 @@ from dendrophis.events.bus import EventBus
 from dendrophis.tools.builtins.filesystem.write import WriteTool
 from dendrophis.tools.interactive.write import InteractiveWriteTool
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_tools,
+]
 
 @pytest.fixture
 def local_tmp_dir():

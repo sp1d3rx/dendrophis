@@ -11,6 +11,11 @@ from dendrophis.events import EventBus
 from dendrophis.ui.widgets.panels.debug_panel import DebugPanel
 from dendrophis.ui.widgets.panels.registry import PanelRegistry
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_ui,
+]
 
 def test_debug_panel_is_auto_discovered() -> None:
     PanelRegistry.discover()

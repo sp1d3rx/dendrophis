@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from dendrophis.ui.screens.settings import Slider
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 def test_slider_detents_generation() -> None:
     """Test that the slider correctly generates step-based detents."""

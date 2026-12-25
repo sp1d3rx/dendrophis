@@ -11,6 +11,10 @@ from textual.widgets.markdown import MarkdownFence
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
 from dendrophis.ui.widgets.chat.message_widgets import CopyCodeButton, CustomMarkdown
 
+pytestmark = [
+    pytest.mark.tier2,
+    pytest.mark.subsystem_ui,
+]
 
 class _BubbleApp(App):
     def __init__(self, bubble: AssistantMessage) -> None:

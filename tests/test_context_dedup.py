@@ -1,8 +1,15 @@
 import json
 
+import pytest
+
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.context.manager import ContextManager, _normalized_dedup_path
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+]
 
 def test_context_manager_file_deduplication() -> None:
     config = DendrophisConfig()

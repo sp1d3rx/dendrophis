@@ -9,12 +9,22 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from dataclasses import MISSING, fields
 
+import pytest
+
 from dendrophis.caching.file_tracker import FileBlock, FileBlockTracker
 from dendrophis.caching.understanding import UnderstandingPhaseDetector
 from dendrophis.config.schema import CachingConfig, DendrophisConfig
 from dendrophis.context.manager import ContextManager
 from dendrophis.llm.client import LLMClient
 
+pytestmark = [
+    pytest.mark.tier1,
+    pytest.mark.subsystem_caching,
+    pytest.mark.subsystem_config,
+    pytest.mark.subsystem_context,
+    pytest.mark.subsystem_events,
+    pytest.mark.subsystem_llm,
+]
 
 def test_caching_config():
     """Test that CachingConfig can be created and has correct defaults."""
