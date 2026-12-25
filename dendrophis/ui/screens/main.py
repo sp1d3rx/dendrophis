@@ -64,7 +64,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
     FileAutocomplete {
         dock: bottom;
         layer: top;
-        offset: 2 -5;
+        offset: 2 -3;
     }
     """
 

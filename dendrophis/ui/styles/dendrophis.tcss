@@ -34,7 +34,7 @@ InputBar {
     max-height: 12;
     border: solid $accent;
     padding: 0;
-    margin: 0 1 1 1;
+    margin: 0 1;
 }
 
 Sidebar {

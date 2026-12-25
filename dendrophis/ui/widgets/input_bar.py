@@ -40,7 +40,7 @@ class FileAutocomplete(OptionList):
         display: none;
         layer: top;
         dock: bottom;
-        offset: 2 -6;
+        offset: 2 -4;
         /* Custom scrollbar for a sleeker look */
         scrollbar-size-vertical: 1;
     }
