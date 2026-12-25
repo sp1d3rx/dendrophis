@@ -8,6 +8,7 @@ public ones so existing imports keep working."""
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -51,6 +52,8 @@ __all__ = [
 
 if TYPE_CHECKING:
     from textual.widget import Widget
+
+logger = logging.getLogger(__name__)
 
 
 class ChatView(VerticalScroll):
@@ -326,12 +329,26 @@ class ChatView(VerticalScroll):
             if isinstance(widget, FlattenedMessage):
                 flattened_prefix.append(widget)
                 continue
-            flat = flatten_widget(widget)
+            try:
+                flat = flatten_widget(widget)
+            except TypeError:
+                # Unsupported widget type: keep it live rather than crashing
+                # the whole flatten pass.
+                logger.debug("Skipping flatten for unsupported widget %s", type(widget).__name__)
+                flattened_prefix.append(widget)
+                continue
             # Mount the flattened static immediately before the old widget,
             # then remove the old one — preserves scroll order (no
             # Widget.replace in Textual 8.x).
-            self.mount(flat, before=widget)
-            widget.remove()
+            try:
+                self.mount(flat, before=widget)
+            except Exception:
+                # The old widget was already removed from the DOM; nothing to
+                # replace, so drop it from tracking along with it.
+                logger.debug("Flatten mount skipped: widget already removed")
+                continue
+            with contextlib.suppress(Exception):
+                widget.remove()
             flattened_prefix.append(flat)
 
         self._message_widgets = deque(
@@ -384,7 +401,8 @@ class ChatView(VerticalScroll):
         self._flatten_old_messages()
         while len(self._message_widgets) >= self._max_scrollback:
             oldest = self._message_widgets.popleft()
-            oldest.remove()
+            with contextlib.suppress(Exception):
+                oldest.remove()
 
     def _mount_message(self, widget: Widget, *, force: bool) -> None:
         """Flatten/evict if needed, mount, track in the deque, and follow the bottom."""
