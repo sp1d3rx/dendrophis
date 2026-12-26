@@ -495,6 +495,9 @@
         resetClientTpsAccumulator();
         clearChatPanel();
         break;
+      case 'CHAT_HISTORY':
+        renderChatHistoryReplay(payload);
+        break;
       case 'ERROR':
         appendChatSystemLine('error', payload.message || 'Unknown error');
         appendActivityEntry({
@@ -1874,6 +1877,7 @@
     if (!payload) return;
     if (Array.isArray(payload.executions)) {
       toolExecutions = payload.executions;
+      toolExecutions.forEach((execItem) => syncApprovalRunningState(execItem));
     } else if (payload.execution && typeof payload.execution === 'object') {
       const incoming = payload.execution;
       const existingIndex = toolExecutions.findIndex((item) => item.id && item.id === incoming.id);
@@ -1885,6 +1889,7 @@
           toolExecutions.shift();
         }
       }
+      syncApprovalRunningState(incoming);
     } else {
       return;
     }
@@ -4322,7 +4327,7 @@
     return (
       '<div class="chat-empty-state">' +
       '<div class="chat-empty-logo-card">' +
-      '<img src="/static/dendrophis-logo.png?v=2.0.23" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
+      '<img src="/static/dendrophis-logo.png?v=2.0.24" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
       '</div>' +
       '<div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>' +
       '</div>'
@@ -4349,6 +4354,86 @@
     hideSlashMenu();
     pendingChatImages = [];
     renderChatImageTray();
+  }
+
+  function renderChatHistoryReplay(payload) {
+    if (!chatMessagesEl) return;
+    clearChatPanel();
+    const messagesList = Array.isArray(payload && payload.messages) ? payload.messages : [];
+    messagesList.forEach((entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      const roleName = String(entry.role || '');
+      if (roleName === 'user') {
+        const userText = String(entry.content || '');
+        if (!userText) return;
+        createChatMessage('user').textEl.textContent = userText;
+        return;
+      }
+      if (roleName === 'assistant') {
+        const reasoningText = String(entry.reasoning || '');
+        if (reasoningText) {
+          const reasoningEntry = createChatReasoning();
+          reasoningEntry.textEl.dataset.raw = reasoningText;
+          reasoningEntry.textEl.innerHTML = renderMarkdown(reasoningText);
+        }
+        const assistantText = String(entry.content || '');
+        if (assistantText) {
+          const assistantEntry = createChatMessage('assistant');
+          assistantEntry.textEl.dataset.raw = assistantText;
+          assistantEntry.textEl.innerHTML = renderMarkdown(assistantText);
+        }
+        const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+        toolCalls.forEach((toolCall) => {
+          if (!toolCall || typeof toolCall !== 'object') return;
+          const toolName = String(toolCall.name || 'tool');
+          const toolEntry = createChatToolLine('⚙', toolName);
+          toolEntry.toolName = toolName;
+          if (toolCall.arguments) {
+            toolEntry.argsEl.textContent = String(toolCall.arguments).slice(0, 240);
+            toolEntry.hasArgs = true;
+          }
+          toolEntry.iconEl.textContent = '✓';
+          toolEntry.statusEl.textContent = 'done';
+          toolEntry.lineEl.classList.add('done');
+          toolEntry.isDone = true;
+          if (toolCall.id) {
+            toolEntry.toolCallId = String(toolCall.id);
+            chatToolLinesById.set(toolEntry.toolCallId, toolEntry);
+          }
+        });
+        return;
+      }
+      if (roleName === 'tool') {
+        const toolCallId = entry.tool_call_id ? String(entry.tool_call_id) : null;
+        const toolName = String(entry.tool_name || 'tool');
+        const toolEntry = findChatToolEntry(toolCallId, toolName) || createChatToolLine('⚙', toolName);
+        if (!toolEntry.hasArgs && entry.arguments) {
+          toolEntry.argsEl.textContent = String(entry.arguments).slice(0, 240);
+          toolEntry.hasArgs = true;
+        }
+        const isError = Boolean(entry.is_error);
+        toolEntry.isDone = true;
+        toolEntry.iconEl.textContent = isError ? '✕' : '✓';
+        toolEntry.statusEl.textContent = isError ? 'failed' : 'done';
+        toolEntry.lineEl.classList.remove('done', 'error');
+        toolEntry.lineEl.classList.add(isError ? 'error' : 'done');
+        return;
+      }
+      if (roleName === 'system') {
+        const systemText = String(entry.content || '');
+        if (systemText) appendChatSystemLine('info', systemText);
+      }
+    });
+    applyChatScrollbackLimit();
+    chatScrollToBottom();
+    if (messagesList.length > 0) {
+      appendActivityEntry({
+        category: 'system',
+        tag: 'SESSION',
+        text: `Restored ${messagesList.length} message${messagesList.length === 1 ? '' : 's'} into chat console.`,
+        timestamp: new Date().toISOString(),
+      });
+    }
   }
 
   // Route one THOUGHT_LOG package into the chat column (user/assistant/reasoning/
@@ -4436,6 +4521,9 @@
         matchedToolEntry.statusEl.textContent = isError ? 'failed' : 'done';
         matchedToolEntry.lineEl.classList.remove('done', 'error');
         matchedToolEntry.lineEl.classList.add(isError ? 'error' : 'done');
+        if (payload.tool_name) {
+          syncApprovalRunningState({ name: payload.tool_name, status: levelName });
+        }
         chatScrollToBottom();
         return;
       }
@@ -5241,7 +5329,10 @@
     }
     applySidebarPanelsConfig(payload);
     applyCustomColorsConfig(payload);
-    if (isSettingsModalOpen() && (settingsEditorState === 'dirty' || settingsEditorState === 'saving')) {
+    if (isSettingsModalOpen() && settingsEditorState === 'saving') {
+      return;
+    }
+    if (isSettingsModalOpen() && settingsEditorState === 'dirty') {
       settingsSetStatus('Config updated externally — Save to apply your edits or close/reopen to reload.');
       return;
     }
@@ -6372,8 +6463,8 @@
         body: JSON.stringify({ path: sessionPath, fork }),
       }).catch((loadError) => appendChatSystemLine('error', `Session load failed: ${loadError.message}`));
     }
-    appendChatSystemLine('hint', fork ? `Forking session ${shortId}…` : `Resuming session ${shortId}…`);
     clearChatPanel();
+    appendChatSystemLine('hint', fork ? `Forking session ${shortId}…` : `Resuming session ${shortId}…`);
     closeSessionPicker();
   }
 
@@ -6582,10 +6673,65 @@
   }
 
   function approvalTitle(payload) {
-    if (payload.kind === 'tool_confirmation') return `Tool: ${payload.tool_name || 'unknown'}`;
+    if (payload.kind === 'tool_confirmation') return `${payload.tool_name || 'tool'} approval`;
     if (payload.kind === 'multiple_choice') return 'Question';
     if (payload.kind === 'python_exec') return 'Python execution';
     return `${payload.kind} proposal: ${payload.file_path || ''}`;
+  }
+
+  // Tool cards show their primary argument instead of the raw JSON envelope:
+  // bash gets its command (plus description), execute_code its source, and
+  // anything else pretty-printed JSON. Non-tool kinds keep their diff/content
+  // body text.
+  function appendApprovalBody(cardEl, payload) {
+    if (payload.kind === 'tool_confirmation') {
+      let parsedArgs = null;
+      try {
+        parsedArgs = JSON.parse(String(payload.arguments || ''));
+      } catch (parseError) {
+        parsedArgs = null;
+      }
+      if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+        if (parsedArgs.command) {
+          const cmdEl = document.createElement('pre');
+          cmdEl.className = 'chat-approval-cmd';
+          cmdEl.textContent = `$ ${String(parsedArgs.command)}`;
+          cardEl.appendChild(cmdEl);
+          if (parsedArgs.description) {
+            const descEl = document.createElement('div');
+            descEl.className = 'chat-approval-desc';
+            descEl.textContent = String(parsedArgs.description);
+            cardEl.appendChild(descEl);
+          }
+          return;
+        }
+        if (typeof parsedArgs.code === 'string') {
+          const codeEl = document.createElement('pre');
+          codeEl.className = 'chat-approval-body';
+          codeEl.innerHTML = highlightCode(parsedArgs.code, 'python');
+          cardEl.appendChild(codeEl);
+          if (parsedArgs.description) {
+            const descEl = document.createElement('div');
+            descEl.className = 'chat-approval-desc';
+            descEl.textContent = String(parsedArgs.description);
+            cardEl.appendChild(descEl);
+          }
+          return;
+        }
+        const jsonEl = document.createElement('pre');
+        jsonEl.className = 'chat-approval-body';
+        jsonEl.textContent = JSON.stringify(parsedArgs, null, 2);
+        cardEl.appendChild(jsonEl);
+        return;
+      }
+    }
+    const bodyText = approvalBodyText(payload);
+    if (bodyText) {
+      const bodyEl = document.createElement('pre');
+      bodyEl.className = 'chat-approval-body';
+      bodyEl.textContent = bodyText;
+      cardEl.appendChild(bodyEl);
+    }
   }
 
   function buildApprovalCard(payload) {
@@ -6593,6 +6739,17 @@
     cardEl.className = 'chat-approval';
     cardEl.id = `approval-${payload.request_id}`;
     cardEl.dataset.approvalState = 'pending';
+    const approvalToolName =
+      payload.kind === 'tool_confirmation'
+        ? String(payload.tool_name || '')
+        : payload.kind === 'python_exec'
+          ? 'execute_code' // timeline executions are named execute_code, not python_exec
+          : payload.kind !== 'multiple_choice'
+            ? String(payload.kind || '')
+            : '';
+    if (approvalToolName) {
+      cardEl.dataset.approvalToolName = approvalToolName;
+    }
 
     const headerEl = document.createElement('div');
     headerEl.className = 'chat-approval-header';
@@ -6612,13 +6769,7 @@
       questionEl.textContent = String(payload.question || '');
       cardEl.appendChild(questionEl);
     } else {
-      const bodyText = approvalBodyText(payload);
-      if (bodyText) {
-        const bodyEl = document.createElement('pre');
-        bodyEl.className = 'chat-approval-body';
-        bodyEl.textContent = bodyText;
-        cardEl.appendChild(bodyEl);
-      }
+      appendApprovalBody(cardEl, payload);
     }
 
     const actionsEl = document.createElement('div');
@@ -6666,7 +6817,7 @@
   }
 
   function resolveApprovalCard(cardEl, phase, payload) {
-    if (!cardEl || cardEl.dataset.approvalState === 'confirmed') return;
+    if (!cardEl || cardEl.dataset.approvalState === 'confirmed' || cardEl.dataset.approvalState === 'running') return;
     cardEl.dataset.approvalState = 'confirmed';
     cardEl.classList.remove('submitting', 'failed');
     cardEl.classList.add('resolved', `resolved-${phase}`);
@@ -6680,11 +6831,58 @@
     actionsEl.innerHTML = '';
     const statusEl = document.createElement('span');
     statusEl.className = 'chat-approval-status';
+    if (phase === 'approved' && cardEl.dataset.approvalToolName) {
+      // Tool cards go straight into a running highlight: the answer is
+      // confirmed but the tool has not reported completion yet. TOOL_TIMELINE
+      // upserts flip the card to Completed/Failed (syncApprovalRunningState).
+      cardEl.dataset.approvalState = 'running';
+      cardEl.classList.add('running');
+      statusEl.classList.add('running');
+      statusEl.textContent = '▶ Running…';
+      actionsEl.appendChild(statusEl);
+      return;
+    }
     if (phase === 'approved') statusEl.textContent = '✓ Approved';
     else if (phase === 'rejected') statusEl.textContent = '✗ Rejected';
     else if (phase === 'cancelled') statusEl.textContent = `Cancelled (${(payload && payload.reason) || 'timeout'})`;
     else statusEl.textContent = `Answered: ${(payload && payload.selected_option) || '—'}`;
     actionsEl.appendChild(statusEl);
+  }
+
+  // Approval cards in the running highlight are driven by TOOL_TIMELINE
+  // upserts: a success/error execution for the same tool name completes the
+  // oldest still-running card for that tool.
+  function findApprovalCardByToolName(toolName, stateWanted) {
+    if (!chatMessagesEl || !toolName) return null;
+    const cardEls = chatMessagesEl.querySelectorAll('.chat-approval[data-approval-tool-name]');
+    for (const cardEl of cardEls) {
+      const cardToolName = cardEl.dataset.approvalToolName;
+      const matchesTool = cardToolName === toolName || (cardToolName === 'edit' && toolName === 'patch');
+      if (!matchesTool) continue;
+      if (cardEl.dataset.approvalState !== stateWanted) continue;
+      return cardEl;
+    }
+    return null;
+  }
+
+  function completeApprovalCard(cardEl, success) {
+    cardEl.dataset.approvalState = 'confirmed';
+    cardEl.classList.remove('running');
+    cardEl.classList.add(success ? 'completed-ok' : 'completed-err');
+    const statusEl = cardEl.querySelector('.chat-approval-status');
+    if (statusEl) {
+      statusEl.classList.remove('running');
+      statusEl.classList.add(success ? 'ok' : 'err');
+      statusEl.textContent = success ? '✓ Completed' : '✗ Failed';
+    }
+  }
+
+  function syncApprovalRunningState(execution) {
+    if (!execution || typeof execution.name !== 'string') return;
+    if (execution.status === 'success' || execution.status === 'error') {
+      const cardEl = findApprovalCardByToolName(execution.name, 'running');
+      if (cardEl) completeApprovalCard(cardEl, execution.status === 'success');
+    }
   }
 
   function handleApprovalEvent(payload) {
@@ -7419,7 +7617,7 @@
       themeStylesheetEl.setAttribute('href', '');
       return;
     }
-    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.23`;
+    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.24`;
     if (themeStylesheetEl.getAttribute('href') !== cacheBustedHref) {
       themeStylesheetEl.setAttribute('href', cacheBustedHref);
     }

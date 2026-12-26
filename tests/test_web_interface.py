@@ -1132,3 +1132,107 @@ def test_apply_settings_changes_auto_activates_custom_theme() -> None:
     assert len(saved_texts) == 1
     assert "theme: dendrophis-custom" in saved_texts[0]
     assert "#14B89A" in saved_texts[0]
+
+
+def test_session_restore_replays_chat_history_and_clears_stale_logs() -> None:
+    """full_chat_restored broadcasts CHAT_HISTORY and clears prior chat/approval entries."""
+    from types import SimpleNamespace
+
+    from dendrophis.events.types import ContextUpdatedEvent
+
+    bridge = EventBridge()
+    context_stub = SimpleNamespace(
+        transcript=[
+            {"role": "system", "content": "Base system prompt"},
+            {"role": "user", "content": "[2026-12-25 18:00 MST] Check the repo"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Let me inspect files.",
+                "content": "Checking now.",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "function": {"name": "bash", "arguments": '{"command": "ls"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call-1", "content": "README.md\n"},
+            {"role": "tool", "tool_call_id": "call-2", "name": "read", "content": '{"error": "missing"}'},
+            {"role": "system", "content": "Restored notice"},
+        ],
+        messages=[],
+    )
+    session_stub = SimpleNamespace(
+        session_id="restored-1234",
+        _session_file="/tmp/restored.json",
+        context=context_stub,
+        config=SimpleNamespace(ui=SimpleNamespace(scrollback_limit=200)),
+    )
+    bridge.set_config_session(session_stub)
+    bridge.broadcast("THOUGHT_LOG", {"text": "old message", "level": "user"})
+    bridge.broadcast("APPROVAL", {"request_id": "old-req", "kind": "tool_confirmation", "phase": "request"})
+
+    bridge._handle_context_updated(
+        ContextUpdatedEvent(token_count=120, token_pct=0.05, turn_count=1, full_chat_restored=True)
+    )
+
+    snapshot = bridge.get_snapshot()
+    chat_entries = [entry for entry in snapshot if entry["type"] == "CHAT_HISTORY"]
+    assert len(chat_entries) == 1
+    messages = chat_entries[0]["payload"]["messages"]
+    assert [entry["role"] for entry in messages] == ["user", "assistant", "tool", "tool", "system"]
+    assert messages[0]["content"] == "Check the repo"
+    assert messages[1]["reasoning"] == "Let me inspect files."
+    assert messages[1]["tool_calls"][0]["name"] == "bash"
+    assert messages[2]["tool_name"] == "bash"
+    assert messages[2]["is_error"] is False
+    assert messages[3]["is_error"] is True
+    assert messages[4]["content"] == "Restored notice"
+    assert not any(entry["type"] == "THOUGHT_LOG" for entry in snapshot)
+    assert not any(entry["type"] == "APPROVAL" for entry in snapshot)
+
+
+def test_apply_permission_changes_syncs_allowed_tools_allowlist() -> None:
+    """Updating tool/category permissions stays synchronized when allowlists are non-empty."""
+    from dendrophis.web.settings import _apply_permission_changes
+
+    raw_config = {
+        "permissions": {
+            "allowed_tools": ["read", "edit"],
+            "bash": {"allowed_categories": ["filesystem_read", "network"]},
+        }
+    }
+    _apply_permission_changes(
+        raw_config,
+        tool_permissions=[
+            {"name": "read", "value": "allow"},
+            {"name": "edit", "value": "deny"},
+            {"name": "bash", "value": "confirm"},
+        ],
+        category_permissions=[
+            {"name": "filesystem_read", "value": "auto"},
+            {"name": "network", "value": "deny"},
+            {"name": "process_control", "value": "confirm"},
+        ],
+    )
+
+    perms = raw_config["permissions"]
+    assert perms["denied_tools"] == ["edit"]
+    assert perms["require_confirmation"] == ["bash"]
+    assert perms["auto_approve_tools"] == ["read"]
+    assert perms["allowed_tools"] == ["read", "bash"]
+    assert perms["bash"]["denied_categories"] == ["network"]
+    assert perms["bash"]["auto_approve_categories"] == ["filesystem_read"]
+    assert perms["bash"]["allowed_categories"] == ["filesystem_read", "process_control"]
+
+
+def test_approval_card_running_completion_and_bash_preview_wiring() -> None:
+    """app.js wires approval card tool name, bash preview, timeline completion, and CHAT_HISTORY."""
+    app_js = Path("dendrophis/web/static/app.js").read_text(encoding="utf-8")
+    assert "case 'CHAT_HISTORY':" in app_js
+    assert "function renderChatHistoryReplay(payload)" in app_js
+    assert "cardEl.dataset.approvalToolName = approvalToolName;" in app_js
+    assert "chat-approval-cmd" in app_js
+    assert "chat-approval-desc" in app_js
+    assert "syncApprovalRunningState(incoming);" in app_js
+    assert "cardToolName === 'edit' && toolName === 'patch'" in app_js

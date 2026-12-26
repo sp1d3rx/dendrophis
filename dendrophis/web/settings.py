@@ -206,39 +206,69 @@ def _apply_permission_changes(
         denied_tools: list[str] = []
         require_confirmation: list[str] = []
         auto_approve_tools: list[str] = []
+        existing_allowed = permissions_dict.get("allowed_tools")
+        updated_allowed = (
+            [str(entry) for entry in existing_allowed]
+            if isinstance(existing_allowed, list) and existing_allowed
+            else None
+        )
         for change in tool_permissions:
             value = change.get("value")
             name = change.get("name")
             if not name:
                 continue
+            tool_name = str(name)
             if value == "deny":
-                denied_tools.append(str(name))
+                denied_tools.append(tool_name)
+                if updated_allowed is not None:
+                    updated_allowed = [entry for entry in updated_allowed if entry != tool_name]
             elif value == "confirm":
-                require_confirmation.append(str(name))
+                require_confirmation.append(tool_name)
+                if updated_allowed is not None and tool_name not in updated_allowed:
+                    updated_allowed.append(tool_name)
             else:
-                auto_approve_tools.append(str(name))
+                auto_approve_tools.append(tool_name)
+                if updated_allowed is not None and tool_name not in updated_allowed:
+                    updated_allowed.append(tool_name)
         permissions_dict["denied_tools"] = denied_tools
         permissions_dict["require_confirmation"] = require_confirmation
         permissions_dict["auto_approve_tools"] = auto_approve_tools
+        if updated_allowed is not None:
+            permissions_dict["allowed_tools"] = updated_allowed
 
     if category_permissions is not None:
         denied_cats: list[str] = []
         auto_cats: list[str] = []
-        for change in category_permissions:
-            value = change.get("value")
-            name = change.get("name")
-            if not name or value not in ("auto", "deny"):
-                continue
-            if value == "deny":
-                denied_cats.append(str(name))
-            else:
-                auto_cats.append(str(name))
         bash_dict = permissions_dict.get("bash")
         if not isinstance(bash_dict, dict):
             bash_dict = {}
             permissions_dict["bash"] = bash_dict
+        existing_allowed_cats = bash_dict.get("allowed_categories")
+        updated_allowed_cats = (
+            [str(entry) for entry in existing_allowed_cats]
+            if isinstance(existing_allowed_cats, list) and existing_allowed_cats
+            else None
+        )
+        for change in category_permissions:
+            value = change.get("value")
+            name = change.get("name")
+            if not name:
+                continue
+            category_name = str(name)
+            if value == "deny":
+                denied_cats.append(category_name)
+                if updated_allowed_cats is not None:
+                    updated_allowed_cats = [entry for entry in updated_allowed_cats if entry != category_name]
+            elif value == "auto":
+                auto_cats.append(category_name)
+                if updated_allowed_cats is not None and category_name not in updated_allowed_cats:
+                    updated_allowed_cats.append(category_name)
+            elif value == "confirm" and updated_allowed_cats is not None and category_name not in updated_allowed_cats:
+                updated_allowed_cats.append(category_name)
         bash_dict["denied_categories"] = denied_cats
         bash_dict["auto_approve_categories"] = auto_cats
+        if updated_allowed_cats is not None:
+            bash_dict["allowed_categories"] = updated_allowed_cats
 
 
 def apply_settings_changes(session: Session, payload: dict[str, Any]) -> str | None:

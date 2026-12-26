@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 
-from rich.markdown import Markdown as RichMarkdown
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
@@ -76,11 +76,10 @@ class AssistantMessage(Vertical):
 
     def __init__(self, model_id: str = "", loading: bool = True) -> None:
         super().__init__()
-        # Segments render through a plain Static holding a Rich Markdown
-        # renderable while streaming (cheap sync updates; the Rich render cost
-        # lands on one paint per flush instead of a full widget-tree rebuild).
+        # Segments render through a plain Static holding a cheap plain-text
+        # renderable while streaming (no markdown parsing per flush).
         # finalize() swaps each segment for a full CustomMarkdown tree so the
-        # finished message keeps copy buttons and link handling.
+        # finished message gets highlighting, fences, links and copy buttons.
         self._markdown: Static | CustomMarkdown = Static("")
         # All markdown segments (one per text chunk between tool calls)
         self._markdown_segments: list[Static | CustomMarkdown] = [self._markdown]
@@ -88,8 +87,6 @@ class AssistantMessage(Vertical):
         self._all_parts: list[str] = []
         # Text for the CURRENT segment only
         self._clean_parts: list[str] = []
-        # Character count of the current segment, for the adaptive render throttle
-        self._clean_char_count = 0
         self._clean_text = ""
         self._model_id = model_id
         self._has_reasoning = False
@@ -159,30 +156,29 @@ class AssistantMessage(Vertical):
     # ── Text rendering ────────────────────────────────────────────────────────
 
     def _render_clean(self) -> None:
-        """Render accumulated text for the current segment to markdown.
+        """Render accumulated text for the current segment as plain text.
 
-        Synchronous: Static.update just swaps the renderable, so there is no
-        in-flight worker for the next flush to cancel (the old exclusive
-        worker group let 50ms flushes cancel each other mid-render on long
-        responses, freezing the display until the stream paused). The Rich
-        render cost lands on the single paint that follows the update.
+        Streaming uses a cheap plain-text renderable: no markdown parsing per
+        flush (a full segment re-parse was the dominant streaming cost, and
+        it grew with segment length). finalize() swaps each segment for a
+        full CustomMarkdown tree, so highlighting, fences, links and copy
+        buttons arrive once at turn end.
         """
         current_text = _clean_latex_shorthand("".join(self._clean_parts))
         if current_text and isinstance(self._markdown, Static):
-            self._markdown.update(RichMarkdown(current_text))
+            self._markdown.update(Text(current_text))
             self.post_message(self.ContentRevealed())
 
     def _schedule_render(self) -> None:
-        """Schedule a render, throttled adaptively to the segment size.
+        """Coalesce deltas into one throttled render.
 
-        A Rich render costs roughly 30-120ms depending on segment size, so
-        the interval grows with the accumulated text: a fixed 50ms throttle
-        saturates the frame budget once a segment grows past a few KB.
+        Streaming renders are cheap plain-text swaps with no size-dependent
+        parse cost, so a fixed throttle window suffices regardless of how
+        large the segment has grown.
         """
         if not self._render_pending:
             self._render_pending = True
-            interval = min(0.05 + 0.02 * (self._clean_char_count / 1024), 1.5)
-            self.set_timer(interval, self._do_throttled_render)
+            self.set_timer(0.05, self._do_throttled_render)
 
     def _do_throttled_render(self) -> None:
         """Perform the actual render, but skip if finalize() already ran."""
@@ -448,7 +444,6 @@ class AssistantMessage(Vertical):
         self._text_since_last_thought = True
         self._clean_parts.append(text)
         self._all_parts.append(text)
-        self._clean_char_count += len(text)
         self._token_count += 1
         self._schedule_render()
 
@@ -488,7 +483,6 @@ class AssistantMessage(Vertical):
         """Flush pending text into the active markdown and reset the part buffer."""
         self._render_clean()
         self._clean_parts = []
-        self._clean_char_count = 0
 
     def add_tool_placeholder(self, index: int, tool_name: str, tool_call_id: str | None = None) -> None:
         """Mount a placeholder status line for a tool call that is still streaming arguments."""
@@ -653,8 +647,8 @@ class AssistantMessage(Vertical):
                     swapped_current = True
                 else:
                     content = segment.content
-                    if isinstance(content, RichMarkdown):
-                        source = content.markup
+                    if isinstance(content, Text):
+                        source = content.plain
                     elif isinstance(content, str):
                         source = content
                     else:
