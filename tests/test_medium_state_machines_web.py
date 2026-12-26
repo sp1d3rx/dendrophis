@@ -231,7 +231,7 @@ def test_app_js_medium_state_machine_invariants() -> None:
     assert "let serverProvidesAvgTps = false;" in app_js
     assert "!serverProvidesAvgTps && clientTurnTpsSamples > 0" in app_js
     # cache-bust bumped and brand assets wired
-    assert "/static/app.js?v=2.0.21" in index_html
+    assert "/static/app.js?v=2.0.23" in index_html
     assert "dendrophis-logo.png" in index_html
     assert "dendrophis-mark.png" in index_html
     assert 'id="app-splash"' in index_html

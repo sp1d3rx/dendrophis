@@ -1,0 +1,109 @@
+/* @theme-name: Daylight Light */
+/* @theme-description: Crisp high-contrast light canvas for bright workspaces */
+/* @theme-swatches: #f1f5f9, #ffffff, #2563eb, #16a34a */
+
+:root {
+  --bg-dark: #f1f5f9;
+  --panel-bg: #ffffff;
+  --surface-elevated: #f8fafc;
+  --surface-hover: #e2e8f0;
+  --drawer-bg: #ffffff;
+  --border-color: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --border-hover: rgba(37, 99, 235, 0.35);
+
+  --text-main: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+
+  --accent-cyan: #2563eb;
+  --accent-purple: #7c3aed;
+  --accent-green: #16a34a;
+  --accent-amber: #d97706;
+  --accent-rose: #dc2626;
+}
+
+html {
+  color-scheme: light;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.22);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.app-splash {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(20, 184, 154, 0.14), transparent 46%),
+    radial-gradient(circle at 72% 72%, rgba(212, 171, 85, 0.14), transparent 48%),
+    var(--bg-dark);
+}
+
+.splash-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow:
+    0 20px 50px rgba(15, 23, 42, 0.14),
+    0 0 0 1px rgba(20, 184, 154, 0.12) inset;
+}
+
+.chat-msg.system {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: var(--border-color);
+}
+
+.chat-msg-text pre.md-code {
+  background: #f1f5f9;
+  border-color: var(--border-color);
+  color: #0f172a;
+}
+
+.chat-msg-text code {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+.chat-msg-text pre.md-code .tok-kw {
+  color: #7c3aed;
+}
+
+.chat-msg-text pre.md-code .tok-str {
+  color: #15803d;
+}
+
+.chat-msg-text pre.md-code .tok-com {
+  color: #64748b;
+}
+
+.chat-msg-text pre.md-code .tok-num {
+  color: #b45309;
+}
+
+.chat-msg-text pre.md-code .tok-fn {
+  color: #1d4ed8;
+}
+
+.settings-modal {
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.settings-dialog,
+.inspector-drawer,
+.model-picker,
+.panels-menu {
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16);
+}
+
+.chat-send-btn,
+.settings-save-btn {
+  color: #ffffff;
+}
+
+.debug-log-body,
+.drawer-section-content .code-block {
+  background: #f1f5f9;
+  color: #0f172a;
+}

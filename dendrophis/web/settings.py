@@ -270,11 +270,13 @@ def apply_settings_changes(session: Session, payload: dict[str, Any]) -> str | N
     field_specs = {field.widget_id: field for field in iter_fields(SETTINGS_SCHEMA)}
     changes = payload.get("changes") or []
 
+    has_custom_color_change = False
     for change in changes:
         key_path = change.get("key_path")
         if not isinstance(key_path, list) or not key_path:
             return f"Invalid key_path: {key_path!r}"
-        widget_id = "_".join(str(part) for part in key_path)
+        normalized_path = [str(part) for part in key_path]
+        widget_id = "_".join(normalized_path)
         spec = field_specs.get(widget_id)
         value = change.get("value")
         if spec is not None and spec.parse is not None and isinstance(value, str):
@@ -284,7 +286,12 @@ def apply_settings_changes(session: Session, payload: dict[str, Any]) -> str | N
                 return f"Invalid value for {spec.label}: {parse_error}"
         elif spec is None:
             return f"Unknown setting: {widget_id!r}"
-        _set_nested(raw, [str(part) for part in key_path], value)
+        _set_nested(raw, normalized_path, value)
+        if normalized_path[:2] == ["ui", "colors"]:
+            has_custom_color_change = True
+
+    if has_custom_color_change:
+        _set_nested(raw, ["ui", "theme"], "dendrophis-custom")
 
     tool_permissions = payload.get("tool_permissions")
     category_permissions = payload.get("category_permissions")

@@ -1,0 +1,28 @@
+/* @theme-name: Dendrophis Emerald */
+/* @theme-description: Deep forest obsidian paired with teal emerald and brushed gold */
+/* @theme-swatches: #07100e, #0d1916, #14b89a, #d4ab55 */
+
+:root {
+  --bg-dark: #07100e;
+  --panel-bg: #0d1916;
+  --surface-elevated: #12221e;
+  --surface-hover: #182d28;
+  --drawer-bg: #0a1412;
+  --border-color: rgba(148, 224, 206, 0.1);
+  --border-strong: rgba(148, 224, 206, 0.18);
+  --border-hover: rgba(212, 171, 85, 0.3);
+
+  --text-main: #eaf4f1;
+  --text-muted: #8fb0a7;
+  --text-dim: #58756d;
+
+  --accent-cyan: #14b89a;
+  --accent-purple: #d4ab55;
+  --accent-green: #34d399;
+  --accent-amber: #e2b85c;
+  --accent-rose: #f27488;
+}
+
+html {
+  color-scheme: dark;
+}

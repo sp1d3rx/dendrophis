@@ -1044,3 +1044,91 @@ def test_subagent_thought_logs_include_agent_name() -> None:
     thought_entries = [entry for entry in bridge._history if entry["type"] == "THOUGHT_LOG"]
     assert len(thought_entries) == 3
     assert all(entry["payload"].get("agent_name") == "scout" for entry in thought_entries)
+
+
+@pytest.mark.asyncio
+async def test_web_themes_api_and_traversal_guard() -> None:
+    """GET /api/themes lists built-in CSS themes and /api/themes/{id}.css enforces safe IDs."""
+    import httpx
+
+    bridge = EventBridge()
+    app = create_app(bridge)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        list_response = await http_client.get("/api/themes")
+        assert list_response.status_code == 200
+        payload = list_response.json()
+        themes = payload["themes"]
+        theme_ids = [entry["id"] for entry in themes]
+        assert theme_ids[:2] == ["obsidian", "dendrophis"]
+        for required_id in ("monokai", "tokyo-night", "amber-noir", "daylight"):
+            assert required_id in theme_ids
+
+        css_response = await http_client.get("/api/themes/dendrophis.css")
+        assert css_response.status_code == 200
+        assert css_response.headers["content-type"].startswith("text/css")
+        assert "@theme-name: Dendrophis Emerald" in css_response.text
+
+        invalid_response = await http_client.get("/api/themes/bad!name.css")
+        assert invalid_response.status_code == 400
+
+        traversal_response = await http_client.get("/api/themes/..%2Fstyle.css")
+        assert traversal_response.status_code in (400, 404)
+
+        missing_response = await http_client.get("/api/themes/does-not-exist.css")
+        assert missing_response.status_code == 404
+
+
+def test_web_theme_discovery_prefers_user_override(tmp_path: Path) -> None:
+    """User themes under user_themes_dir override built-ins with matching IDs."""
+    from dendrophis.web.server import _discover_web_themes, _resolve_web_theme_file
+
+    static_dir = Path("dendrophis/web/static")
+    user_dir = tmp_path / "web_themes"
+    user_dir.mkdir()
+    override_file = user_dir / "monokai.css"
+    override_file.write_text(
+        "/* @theme-name: Custom Monokai */\n"
+        "/* @theme-description: User override */\n"
+        "/* @theme-swatches: #101010, #202020 */\n"
+        ":root { --bg-dark: #101010; }\n",
+        encoding="utf-8",
+    )
+
+    discovered = _discover_web_themes(static_dir, user_themes_dir=user_dir)
+    monokai_entry = next(entry for entry in discovered if entry["id"] == "monokai")
+    assert monokai_entry["name"] == "Custom Monokai"
+    assert monokai_entry["description"] == "User override"
+    assert monokai_entry["source"] == "user"
+    assert monokai_entry["swatches"] == ["#101010", "#202020"]
+
+    resolved = _resolve_web_theme_file("monokai", static_dir, user_themes_dir=user_dir)
+    assert resolved == override_file.resolve()
+
+
+def test_apply_settings_changes_auto_activates_custom_theme() -> None:
+    """Saving any ui.colors.* field automatically sets ui.theme to dendrophis-custom."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from dendrophis.web.settings import apply_settings_changes
+
+    saved_texts: list[str] = []
+    loader = SimpleNamespace(
+        _raw={"ui": {"theme": "monokai", "colors": {"primary": "#3B82F6"}}},
+        system_prompt_source="config",
+        save=saved_texts.append,
+    )
+    reload_mock = MagicMock()
+    session_stub = SimpleNamespace(config_loader=loader, reload_config=reload_mock)
+
+    error_message = apply_settings_changes(
+        session_stub,
+        {"changes": [{"key_path": ["ui", "colors", "primary"], "value": "#14B89A"}]},
+    )
+    assert error_message is None
+    assert reload_mock.called
+    assert len(saved_texts) == 1
+    assert "theme: dendrophis-custom" in saved_texts[0]
+    assert "#14B89A" in saved_texts[0]

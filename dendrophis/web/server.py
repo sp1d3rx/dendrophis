@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from enum import StrEnum
 from pathlib import Path
@@ -23,6 +24,104 @@ logger = logging.getLogger(__name__)
 
 # How long to give uvicorn's graceful shutdown (should_exit) before force-cancelling.
 _SHUTDOWN_TIMEOUT_S = 5.0
+
+_THEME_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_THEME_NAME_RE = re.compile(r"/\*\s*@theme-name:\s*(.+?)\s*\*/")
+_THEME_DESC_RE = re.compile(r"/\*\s*@theme-description:\s*(.+?)\s*\*/")
+_THEME_SWATCH_RE = re.compile(r"/\*\s*@theme-swatches:\s*(.+?)\s*\*/")
+_THEME_PRIORITY_ORDER = {"obsidian": 0, "dendrophis": 1}
+
+
+def _default_user_themes_dir() -> Path:
+    return Path.home() / ".config" / "dendrophis" / "web_themes"
+
+
+def _parse_theme_metadata(theme_file: Path, theme_id: str, source: str) -> dict[str, Any]:
+    """Read optional @theme-* header comments from a CSS theme file."""
+    fallback_name = theme_id.replace("-", " ").replace("_", " ").title()
+    theme_name = fallback_name
+    theme_description = ""
+    swatches: list[str] = []
+    try:
+        header_text = theme_file.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError:
+        header_text = ""
+    name_match = _THEME_NAME_RE.search(header_text)
+    if name_match:
+        theme_name = name_match.group(1).strip() or fallback_name
+    desc_match = _THEME_DESC_RE.search(header_text)
+    if desc_match:
+        theme_description = desc_match.group(1).strip()
+    swatch_match = _THEME_SWATCH_RE.search(header_text)
+    if swatch_match:
+        swatches = [entry.strip() for entry in swatch_match.group(1).split(",") if entry.strip()]
+    return {
+        "id": theme_id,
+        "name": theme_name,
+        "description": theme_description,
+        "swatches": swatches,
+        "source": source,
+        "href": f"/api/themes/{theme_id}.css",
+    }
+
+
+def _discover_web_themes(
+    static_dir: Path,
+    user_themes_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover built-in and user-installed CSS themes."""
+    discovered: dict[str, dict[str, Any]] = {}
+    search_sources = [
+        (static_dir / "themes", "builtin"),
+        (user_themes_dir if user_themes_dir is not None else _default_user_themes_dir(), "user"),
+    ]
+    for theme_dir, source in search_sources:
+        try:
+            if not theme_dir.is_dir():
+                continue
+            css_files = sorted(theme_dir.glob("*.css"))
+        except OSError:
+            continue
+        for css_file in css_files:
+            if not css_file.is_file():
+                continue
+            theme_id = css_file.stem
+            if not _THEME_ID_RE.fullmatch(theme_id):
+                continue
+            discovered[theme_id] = _parse_theme_metadata(css_file, theme_id, source)
+    return sorted(
+        discovered.values(),
+        key=lambda entry: (
+            _THEME_PRIORITY_ORDER.get(entry["id"], 99),
+            entry["name"].lower(),
+            entry["id"],
+        ),
+    )
+
+
+def _resolve_web_theme_file(
+    theme_id: str,
+    static_dir: Path,
+    user_themes_dir: Path | None = None,
+) -> Path | None:
+    """Resolve a validated theme ID to its CSS file path, preferring user themes."""
+    if not _THEME_ID_RE.fullmatch(theme_id):
+        return None
+    candidate_dirs = [
+        user_themes_dir if user_themes_dir is not None else _default_user_themes_dir(),
+        static_dir / "themes",
+    ]
+    for theme_dir in candidate_dirs:
+        try:
+            resolved_dir = theme_dir.resolve()
+            candidate_file = (resolved_dir / f"{theme_id}.css").resolve()
+            if not candidate_file.is_relative_to(resolved_dir):
+                continue
+            if candidate_file.is_file():
+                return candidate_file
+        except OSError:
+            continue
+    return None
 
 
 def _is_allowed_origin(origin: str | None, allowed_origins: set[str] | None = None) -> bool:
@@ -260,6 +359,30 @@ def create_app(
     async def get_export() -> JSONResponse:
         filename, markdown_text = bridge.export_session_markdown()
         return JSONResponse({"filename": filename, "content": markdown_text})
+
+    @app.get("/api/themes")
+    async def get_themes() -> JSONResponse:
+        """List built-in and user CSS themes available to the WebUI."""
+        user_dir = _default_user_themes_dir()
+        themes = await asyncio.to_thread(_discover_web_themes, static_dir, user_dir)
+        return JSONResponse(
+            {"themes": themes, "user_dir": str(user_dir)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/themes/{theme_id}.css")
+    async def get_theme_stylesheet(theme_id: str):
+        """Serve a discovered CSS theme stylesheet by validated ID."""
+        if not _THEME_ID_RE.fullmatch(theme_id):
+            return JSONResponse({"error": "Invalid theme id"}, status_code=400)
+        theme_file = _resolve_web_theme_file(theme_id, static_dir)
+        if theme_file is None:
+            return JSONResponse({"error": f"Theme not found: {theme_id}"}, status_code=404)
+        return FileResponse(
+            str(theme_file),
+            media_type="text/css",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/debug-log")
     async def get_debug_log(limit: int = 200) -> JSONResponse:

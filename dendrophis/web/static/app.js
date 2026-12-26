@@ -4322,7 +4322,7 @@
     return (
       '<div class="chat-empty-state">' +
       '<div class="chat-empty-logo-card">' +
-      '<img src="/static/dendrophis-logo.png?v=2.0.21" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
+      '<img src="/static/dendrophis-logo.png?v=2.0.23" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
       '</div>' +
       '<div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>' +
       '</div>'
@@ -5049,6 +5049,19 @@
     return 0.2126 * toLinear(redChan) + 0.7152 * toLinear(greenChan) + 0.0722 * toLinear(blueChan);
   }
 
+  function mixHexColors(baseHex, targetHex, weight) {
+    const clampedWeight = Math.max(0, Math.min(1, Number(weight) || 0));
+    const normBase = normalizeHexColor(baseHex, '#000000');
+    const normTarget = normalizeHexColor(targetHex, '#000000');
+    const blendChannel = (offsetIndex) => {
+      const startVal = parseInt(normBase.slice(offsetIndex, offsetIndex + 2), 16);
+      const endVal = parseInt(normTarget.slice(offsetIndex, offsetIndex + 2), 16);
+      const blended = Math.round(startVal + (endVal - startVal) * clampedWeight);
+      return blended.toString(16).padStart(2, '0');
+    };
+    return `#${blendChannel(1)}${blendChannel(3)}${blendChannel(5)}`;
+  }
+
   function applySidebarPanelsConfig(payload) {
     const rawPanels = findSettingsFieldValue(payload, 'ui_sidebar_panels');
     if (typeof rawPanels !== 'string' || !rawPanels.trim()) return;
@@ -5091,39 +5104,63 @@
   const THEME_CONTROLLED_CSS_VARS = [
     '--bg-dark',
     '--panel-bg',
+    '--surface-elevated',
+    '--surface-hover',
+    '--drawer-bg',
+    '--border-color',
+    '--border-strong',
+    '--border-hover',
+    '--text-main',
+    '--text-muted',
+    '--text-dim',
     '--accent-cyan',
     '--accent-purple',
     '--accent-green',
     '--accent-amber',
     '--accent-rose',
-    '--text-main',
-    '--text-muted',
   ];
 
   function clearInlineThemeVars() {
     THEME_CONTROLLED_CSS_VARS.forEach((cssVarName) => {
       document.documentElement.style.removeProperty(cssVarName);
     });
+    document.documentElement.style.colorScheme = '';
   }
 
-  function applyCustomColorsConfig(payload) {
+  function applyCustomColorsConfig(payload, options) {
     if (!payload) return;
-    if (payload.ui_theme !== 'dendrophis-custom') {
-      clearInlineThemeVars();
-      try {
-        const savedThemeId = localStorage.getItem('dendrophis_web_theme');
-        const savedTheme = WEB_THEMES.find((themeEntry) => themeEntry.id === savedThemeId);
-        if (savedTheme) {
-          Object.entries(savedTheme.vars).forEach(([cssVarName, cssValue]) => {
-            document.documentElement.style.setProperty(cssVarName, cssValue);
-          });
-        }
-      } catch (_storageError) {
-        // Ignore storage errors.
+    const forceApply = Boolean(options && options.force);
+    let storedThemeId = null;
+    try {
+      storedThemeId = localStorage.getItem('dendrophis_web_theme');
+    } catch (_storageError) {
+      storedThemeId = null;
+    }
+    const shouldUseCustom =
+      forceApply ||
+      pendingCustomColorSave ||
+      activeWebThemeId === 'custom' ||
+      storedThemeId === 'custom' ||
+      (payload.ui_theme === 'dendrophis-custom' && !storedThemeId);
+    if (!shouldUseCustom) {
+      const targetThemeId = activeWebThemeId || storedThemeId || 'obsidian';
+      if (targetThemeId !== 'custom') {
+        applyCssThemeById(targetThemeId, { persist: false });
       }
       return;
     }
+    if (pendingCustomColorSave || forceApply) {
+      pendingCustomColorSave = false;
+      activeWebThemeId = 'custom';
+      try {
+        localStorage.setItem('dendrophis_web_theme', 'custom');
+      } catch (_storageError) {
+        // Ignore storage errors.
+      }
+    }
+    setThemeStylesheetHref('');
     clearInlineThemeVars();
+    const rootStyle = document.documentElement.style;
     const accentMap = [
       ['ui_colors_primary', '--accent-cyan'],
       ['ui_colors_secondary', '--accent-purple'],
@@ -5135,7 +5172,7 @@
       const rawValue = findSettingsFieldValue(payload, widgetId);
       const validHex = rawValue ? normalizeHexColor(rawValue, '') : '';
       if (validHex) {
-        document.documentElement.style.setProperty(cssVarName, validHex);
+        rootStyle.setProperty(cssVarName, validHex);
       }
     });
     const surfaceVal = findSettingsFieldValue(payload, 'ui_colors_surface');
@@ -5143,15 +5180,42 @@
     const neutralVal = findSettingsFieldValue(payload, 'ui_colors_neutral');
     const surfaceHex = surfaceVal ? normalizeHexColor(surfaceVal, '') : '';
     const textHex = textVal ? normalizeHexColor(textVal, '') : '';
-    if (surfaceHex && textHex) {
-      const contrastDelta = Math.abs(hexRelativeLuminance(surfaceHex) - hexRelativeLuminance(textHex));
-      if (contrastDelta >= 0.25) {
-        document.documentElement.style.setProperty('--panel-bg', surfaceHex);
-        document.documentElement.style.setProperty('--text-main', textHex);
-        const neutralHex = neutralVal ? normalizeHexColor(neutralVal, '') : '';
-        if (neutralHex && Math.abs(hexRelativeLuminance(surfaceHex) - hexRelativeLuminance(neutralHex)) >= 0.15) {
-          document.documentElement.style.setProperty('--text-muted', neutralHex);
-        }
+    const neutralHex = neutralVal ? normalizeHexColor(neutralVal, '') : '';
+    if (surfaceHex) {
+      const isLightSurface = hexRelativeLuminance(surfaceHex) > 0.45;
+      rootStyle.colorScheme = isLightSurface ? 'light' : 'dark';
+      const bgDarkHex = isLightSurface
+        ? mixHexColors(surfaceHex, '#0f172a', 0.06)
+        : mixHexColors(surfaceHex, '#000000', 0.28);
+      const elevatedHex = isLightSurface
+        ? mixHexColors(surfaceHex, '#0f172a', 0.03)
+        : mixHexColors(surfaceHex, '#ffffff', 0.05);
+      const hoverHex = isLightSurface
+        ? mixHexColors(surfaceHex, '#0f172a', 0.08)
+        : mixHexColors(surfaceHex, '#ffffff', 0.1);
+      const drawerHex = isLightSurface
+        ? mixHexColors(surfaceHex, '#0f172a', 0.02)
+        : mixHexColors(surfaceHex, '#000000', 0.14);
+      rootStyle.setProperty('--bg-dark', bgDarkHex);
+      rootStyle.setProperty('--panel-bg', surfaceHex);
+      rootStyle.setProperty('--surface-elevated', elevatedHex);
+      rootStyle.setProperty('--surface-hover', hoverHex);
+      rootStyle.setProperty('--drawer-bg', drawerHex);
+      if (isLightSurface) {
+        rootStyle.setProperty('--border-color', 'rgba(15, 23, 42, 0.12)');
+        rootStyle.setProperty('--border-strong', 'rgba(15, 23, 42, 0.2)');
+        rootStyle.setProperty('--border-hover', 'rgba(15, 23, 42, 0.3)');
+      } else {
+        rootStyle.setProperty('--border-color', 'rgba(255, 255, 255, 0.08)');
+        rootStyle.setProperty('--border-strong', 'rgba(255, 255, 255, 0.14)');
+        rootStyle.setProperty('--border-hover', 'rgba(255, 255, 255, 0.22)');
+      }
+      if (textHex && Math.abs(hexRelativeLuminance(surfaceHex) - hexRelativeLuminance(textHex)) >= 0.25) {
+        rootStyle.setProperty('--text-main', textHex);
+        const hasReadableNeutral =
+          neutralHex && Math.abs(hexRelativeLuminance(surfaceHex) - hexRelativeLuminance(neutralHex)) >= 0.15;
+        rootStyle.setProperty('--text-muted', hasReadableNeutral ? neutralHex : mixHexColors(textHex, surfaceHex, 0.38));
+        rootStyle.setProperty('--text-dim', mixHexColors(textHex, surfaceHex, 0.56));
       }
     }
   }
@@ -6091,13 +6155,25 @@
       settingsSetStatus('No changes.');
       return;
     }
+    const touchedCustomColors =
+      Array.isArray(savePayload.changes) &&
+      savePayload.changes.some(
+        (changeEntry) =>
+          Array.isArray(changeEntry.key_path) &&
+          changeEntry.key_path[0] === 'ui' &&
+          changeEntry.key_path[1] === 'colors'
+      );
     setSettingsEditorState('saving');
     settingsSetStatus('Saving…');
+    if (touchedCustomColors) {
+      pendingCustomColorSave = true;
+    }
     const usedWebSocket = Boolean(socket && socket.readyState === WebSocket.OPEN);
     if (usedWebSocket) {
       try {
         socket.send(JSON.stringify({ type: 'settings_save', ...savePayload }));
       } catch (sendError) {
+        pendingCustomColorSave = false;
         setSettingsEditorState('dirty');
         settingsSetStatus(`Failed: ${sendError.message}`);
       }
@@ -6118,12 +6194,24 @@
           });
       })
       .then(() => {
+        if (touchedCustomColors) {
+          activeWebThemeId = 'custom';
+          try {
+            localStorage.setItem('dendrophis_web_theme', 'custom');
+          } catch (_storageError) {
+            // Ignore storage errors.
+          }
+          if (settingsPayload) {
+            applyCustomColorsConfig(settingsPayload, { force: true });
+          }
+        }
         resetSettingsDraft();
         setSettingsEditorState('closed');
         settingsSetStatus('Saved.');
         if (settingsModalEl) settingsModalEl.classList.add('hidden');
       })
       .catch((saveError) => {
+        pendingCustomColorSave = false;
         setSettingsEditorState('dirty');
         settingsSetStatus(`Failed: ${saveError.message}`);
       });
@@ -7051,8 +7139,12 @@
   const primerStatusEl = document.getElementById('primer-status');
   const primerCloseBtnEl = document.getElementById('primer-close-btn');
 
+  const themeBtnEl = document.getElementById('theme-btn');
+  const themeStylesheetEl = document.getElementById('theme-stylesheet');
   const themeModalEl = document.getElementById('theme-modal');
   const themeListEl = document.getElementById('theme-list');
+  const themeStatusEl = document.getElementById('theme-status');
+  const themeOpenCustomBtnEl = document.getElementById('theme-open-custom-btn');
   const themeCloseBtnEl = document.getElementById('theme-close-btn');
 
   const debugBtnEl = document.getElementById('debug-btn');
@@ -7072,33 +7164,59 @@
 
   const exportBtnEl = document.getElementById('export-btn');
 
-  const WEB_THEMES = [
+  const BUILTIN_FALLBACK_THEMES = [
     {
       id: 'obsidian',
       name: 'Obsidian Graphite (Default)',
-      vars: { '--bg-dark': '#0a0a0c', '--panel-bg': '#111115', '--accent-cyan': '#639bff', '--accent-purple': '#a78bfa' },
+      description: 'Balanced low-glare graphite canvas with cool blue and violet accents',
+      swatches: ['#0a0a0c', '#111115', '#639bff', '#a78bfa'],
+      source: 'builtin',
+      href: '/api/themes/obsidian.css',
     },
     {
-      id: 'emerald',
-      name: 'Deep Emerald',
-      vars: { '--bg-dark': '#07100c', '--panel-bg': '#0e1914', '--accent-cyan': '#34d399', '--accent-purple': '#6ee7b7' },
+      id: 'dendrophis',
+      name: 'Dendrophis Emerald',
+      description: 'Deep forest obsidian paired with teal emerald and brushed gold',
+      swatches: ['#07100e', '#0d1916', '#14b89a', '#d4ab55'],
+      source: 'builtin',
+      href: '/api/themes/dendrophis.css',
     },
     {
-      id: 'amber',
-      name: 'Warm Amber',
-      vars: { '--bg-dark': '#100c08', '--panel-bg': '#19140e', '--accent-cyan': '#fbbf24', '--accent-purple': '#f59e0b' },
+      id: 'monokai',
+      name: 'Monokai Pro',
+      description: 'Classic warm charcoal editor palette with cyan, lime, and magenta',
+      swatches: ['#1e1f1c', '#272822', '#66d9ef', '#a6e22e'],
+      source: 'builtin',
+      href: '/api/themes/monokai.css',
     },
     {
-      id: 'slate',
-      name: 'Midnight Slate',
-      vars: { '--bg-dark': '#090d16', '--panel-bg': '#111726', '--accent-cyan': '#818cf8', '--accent-purple': '#a78bfa' },
+      id: 'tokyo-night',
+      name: 'Tokyo Night',
+      description: 'Deep indigo twilight with crisp periwinkle blue and soft lavender',
+      swatches: ['#16161e', '#1a1b26', '#7aa2f7', '#bb9af7'],
+      source: 'builtin',
+      href: '/api/themes/tokyo-night.css',
     },
     {
-      id: 'crimson',
-      name: 'Carbon Rose',
-      vars: { '--bg-dark': '#10080a', '--panel-bg': '#190f12', '--accent-cyan': '#fb7185', '--accent-purple': '#f43f5e' },
+      id: 'amber-noir',
+      name: 'Amber Noir',
+      description: 'Smoked espresso background accented with warm amber and copper',
+      swatches: ['#100d09', '#19140e', '#fbbf24', '#f59e0b'],
+      source: 'builtin',
+      href: '/api/themes/amber-noir.css',
+    },
+    {
+      id: 'daylight',
+      name: 'Daylight Light',
+      description: 'Crisp high-contrast light canvas for bright workspaces',
+      swatches: ['#f1f5f9', '#ffffff', '#2563eb', '#16a34a'],
+      source: 'builtin',
+      href: '/api/themes/daylight.css',
     },
   ];
+  let availableWebThemes = BUILTIN_FALLBACK_THEMES.slice();
+  let activeWebThemeId = 'obsidian';
+  let pendingCustomColorSave = false;
 
   function getModalElements() {
     return [settingsModalEl, sessionModalEl, memoryModalEl, primerModalEl, themeModalEl, debugModalEl];
@@ -7295,44 +7413,154 @@
       });
   }
 
-  function applyWebTheme(themeEntry) {
-    clearInlineThemeVars();
-    Object.entries(themeEntry.vars).forEach(([cssVar, cssValue]) => {
-      document.documentElement.style.setProperty(cssVar, cssValue);
-    });
-    try {
-      localStorage.setItem('dendrophis_web_theme', themeEntry.id);
-    } catch (_storageError) {
-      // Ignore storage errors in restricted browsing modes.
+  function setThemeStylesheetHref(hrefValue) {
+    if (!themeStylesheetEl) return;
+    if (!hrefValue) {
+      themeStylesheetEl.setAttribute('href', '');
+      return;
     }
+    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.23`;
+    if (themeStylesheetEl.getAttribute('href') !== cacheBustedHref) {
+      themeStylesheetEl.setAttribute('href', cacheBustedHref);
+    }
+  }
+
+  function applyCssThemeById(themeId, options) {
+    const shouldPersist = !options || options.persist !== false;
+    const requestedId = String(themeId || 'obsidian').trim() || 'obsidian';
+    if (requestedId === 'custom') {
+      activeWebThemeId = 'custom';
+      if (shouldPersist) {
+        try {
+          localStorage.setItem('dendrophis_web_theme', 'custom');
+        } catch (_storageError) {
+          // Ignore storage errors in restricted browsing modes.
+        }
+      }
+      if (settingsPayload) {
+        applyCustomColorsConfig(settingsPayload, { force: true });
+      }
+      return;
+    }
+    const matchedTheme =
+      availableWebThemes.find((themeEntry) => themeEntry.id === requestedId) ||
+      BUILTIN_FALLBACK_THEMES.find((themeEntry) => themeEntry.id === requestedId) ||
+      availableWebThemes[0] ||
+      BUILTIN_FALLBACK_THEMES[0];
+    if (!matchedTheme) return;
+    activeWebThemeId = matchedTheme.id;
+    clearInlineThemeVars();
+    setThemeStylesheetHref(matchedTheme.id === 'obsidian' ? '' : matchedTheme.href);
+    if (shouldPersist) {
+      try {
+        localStorage.setItem('dendrophis_web_theme', matchedTheme.id);
+      } catch (_storageError) {
+        // Ignore storage errors in restricted browsing modes.
+      }
+    }
+  }
+
+  function buildCustomColorsSwatches() {
+    if (!settingsPayload) return ['#14171c', '#d8dee9', '#3b82f6', '#8b5cf6'];
+    const readSwatch = (widgetId, fallbackHex) => {
+      const rawValue = findSettingsFieldValue(settingsPayload, widgetId);
+      return rawValue ? normalizeHexColor(rawValue, fallbackHex) : fallbackHex;
+    };
+    return [
+      readSwatch('ui_colors_surface', '#14171c'),
+      readSwatch('ui_colors_text', '#d8dee9'),
+      readSwatch('ui_colors_primary', '#3b82f6'),
+      readSwatch('ui_colors_secondary', '#8b5cf6'),
+    ];
+  }
+
+  function fetchAvailableWebThemes() {
+    return fetch('/api/themes')
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((payload) => {
+        if (payload && Array.isArray(payload.themes) && payload.themes.length > 0) {
+          availableWebThemes = payload.themes;
+        }
+        return availableWebThemes;
+      })
+      .catch(() => availableWebThemes);
+  }
+
+  function renderThemePickerList() {
+    if (!themeListEl) return;
+    themeListEl.innerHTML = '';
+    const renderThemeRow = (themeEntry) => {
+      const rowEl = document.createElement('button');
+      rowEl.type = 'button';
+      rowEl.className = 'theme-row' + (activeWebThemeId === themeEntry.id ? ' active' : '');
+      const swatchEl = document.createElement('span');
+      swatchEl.className = 'theme-row-swatch';
+      (themeEntry.swatches || []).forEach((colorValue) => {
+        const dotEl = document.createElement('span');
+        dotEl.style.background = colorValue;
+        swatchEl.appendChild(dotEl);
+      });
+      const infoEl = document.createElement('span');
+      infoEl.className = 'theme-row-info';
+      const titleLineEl = document.createElement('span');
+      titleLineEl.className = 'theme-row-title-line';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'session-row-preview';
+      labelEl.textContent = themeEntry.name;
+      titleLineEl.appendChild(labelEl);
+      if (themeEntry.source === 'user' || themeEntry.source === 'custom') {
+        const badgeEl = document.createElement('span');
+        badgeEl.className = 'theme-row-badge';
+        badgeEl.textContent = themeEntry.source === 'user' ? 'User CSS' : 'Settings';
+        titleLineEl.appendChild(badgeEl);
+      }
+      infoEl.appendChild(titleLineEl);
+      if (themeEntry.description) {
+        const descEl = document.createElement('span');
+        descEl.className = 'theme-row-desc';
+        descEl.textContent = themeEntry.description;
+        infoEl.appendChild(descEl);
+      }
+      rowEl.append(swatchEl, infoEl);
+      if (activeWebThemeId === themeEntry.id) {
+        const activeTagEl = document.createElement('span');
+        activeTagEl.className = 'theme-row-active-tag';
+        activeTagEl.textContent = 'Active';
+        rowEl.appendChild(activeTagEl);
+      }
+      rowEl.addEventListener('click', () => {
+        applyCssThemeById(themeEntry.id, { persist: true });
+        renderThemePickerList();
+        if (themeStatusEl) themeStatusEl.textContent = `Active: ${themeEntry.name}`;
+      });
+      themeListEl.appendChild(rowEl);
+    };
+
+    availableWebThemes.forEach(renderThemeRow);
+    renderThemeRow({
+      id: 'custom',
+      name: 'Custom Colors (ui.colors)',
+      description: 'Use the palette configured in Settings → UI & Panels',
+      swatches: buildCustomColorsSwatches(),
+      source: 'custom',
+    });
   }
 
   function openThemePicker() {
     if (!themeModalEl || !themeListEl) return;
     closeOtherModals(themeModalEl);
-    themeListEl.innerHTML = '';
-    WEB_THEMES.forEach((themeEntry) => {
-      const rowEl = document.createElement('button');
-      rowEl.type = 'button';
-      rowEl.className = 'session-row';
-      const swatchEl = document.createElement('span');
-      swatchEl.className = 'theme-row-swatch';
-      Object.values(themeEntry.vars).forEach((colorValue) => {
-        const dotEl = document.createElement('span');
-        dotEl.style.background = colorValue;
-        swatchEl.appendChild(dotEl);
-      });
-      const labelEl = document.createElement('span');
-      labelEl.className = 'session-row-preview';
-      labelEl.textContent = themeEntry.name;
-      rowEl.append(swatchEl, labelEl);
-      rowEl.addEventListener('click', () => {
-        applyWebTheme(themeEntry);
-        themeModalEl.classList.add('hidden');
-      });
-      themeListEl.appendChild(rowEl);
-    });
+    renderThemePickerList();
+    if (themeStatusEl) themeStatusEl.textContent = `${availableWebThemes.length} CSS themes available`;
     themeModalEl.classList.remove('hidden');
+    fetchAvailableWebThemes().then(() => {
+      if (!themeModalEl.classList.contains('hidden')) {
+        renderThemePickerList();
+        if (themeStatusEl) themeStatusEl.textContent = `${availableWebThemes.length} CSS themes available`;
+      }
+    });
   }
 
   function classifyDebugEvent(eventType) {
@@ -7595,7 +7823,15 @@
         });
     });
   }
+  if (themeBtnEl) themeBtnEl.addEventListener('click', openThemePicker);
   if (themeCloseBtnEl) themeCloseBtnEl.addEventListener('click', () => themeModalEl && themeModalEl.classList.add('hidden'));
+  if (themeOpenCustomBtnEl) {
+    themeOpenCustomBtnEl.addEventListener('click', () => {
+      if (themeModalEl) themeModalEl.classList.add('hidden');
+      settingsActiveTab = 'tab-ui';
+      openSettingsModal();
+    });
+  }
   if (debugBtnEl) debugBtnEl.addEventListener('click', openDebugLog);
   if (debugRefreshBtnEl) debugRefreshBtnEl.addEventListener('click', fetchDebugLog);
   if (debugCloseBtnEl) debugCloseBtnEl.addEventListener('click', () => debugModalEl && debugModalEl.classList.add('hidden'));
@@ -7603,11 +7839,13 @@
 
   try {
     const savedThemeId = localStorage.getItem('dendrophis_web_theme');
-    const savedTheme = WEB_THEMES.find((themeEntry) => themeEntry.id === savedThemeId);
-    if (savedTheme) applyWebTheme(savedTheme);
+    if (savedThemeId) {
+      applyCssThemeById(savedThemeId, { persist: false });
+    }
   } catch (_storageError) {
     // Ignore storage errors.
   }
+  fetchAvailableWebThemes();
 
   // Keep D3 visualizations fitted when viewport changes.
   let graphResizeTimerId = null;

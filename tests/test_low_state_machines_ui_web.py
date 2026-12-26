@@ -202,4 +202,4 @@ def test_app_js_low_state_machine_invariants() -> None:
     assert "function clearInlineThemeVars()" in app_js
     assert "THEME_CONTROLLED_CSS_VARS" in app_js
     # cache-bust bumped
-    assert "/static/app.js?v=2.0.21" in index_html
+    assert "/static/app.js?v=2.0.23" in index_html

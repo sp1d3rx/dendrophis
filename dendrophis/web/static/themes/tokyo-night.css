@@ -1,0 +1,28 @@
+/* @theme-name: Tokyo Night */
+/* @theme-description: Deep indigo twilight with crisp periwinkle blue and soft lavender */
+/* @theme-swatches: #16161e, #1a1b26, #7aa2f7, #bb9af7 */
+
+:root {
+  --bg-dark: #16161e;
+  --panel-bg: #1a1b26;
+  --surface-elevated: #222436;
+  --surface-hover: #292e42;
+  --drawer-bg: #181924;
+  --border-color: rgba(169, 177, 214, 0.11);
+  --border-strong: rgba(169, 177, 214, 0.2);
+  --border-hover: rgba(122, 162, 247, 0.34);
+
+  --text-main: #c0caf5;
+  --text-muted: #8b95c2;
+  --text-dim: #565f89;
+
+  --accent-cyan: #7aa2f7;
+  --accent-purple: #bb9af7;
+  --accent-green: #9ece6a;
+  --accent-amber: #e0af68;
+  --accent-rose: #f7768e;
+}
+
+html {
+  color-scheme: dark;
+}

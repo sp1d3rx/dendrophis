@@ -1,0 +1,28 @@
+/* @theme-name: Monokai Pro */
+/* @theme-description: Classic warm charcoal editor palette with cyan, lime, and magenta */
+/* @theme-swatches: #1e1f1c, #272822, #66d9ef, #a6e22e */
+
+:root {
+  --bg-dark: #1e1f1c;
+  --panel-bg: #272822;
+  --surface-elevated: #30312b;
+  --surface-hover: #3a3c34;
+  --drawer-bg: #22231e;
+  --border-color: rgba(248, 248, 242, 0.1);
+  --border-strong: rgba(248, 248, 242, 0.18);
+  --border-hover: rgba(102, 217, 239, 0.32);
+
+  --text-main: #f8f8f2;
+  --text-muted: #b2b09c;
+  --text-dim: #75715e;
+
+  --accent-cyan: #66d9ef;
+  --accent-purple: #ae81ff;
+  --accent-green: #a6e22e;
+  --accent-amber: #e6db74;
+  --accent-rose: #f92672;
+}
+
+html {
+  color-scheme: dark;
+}

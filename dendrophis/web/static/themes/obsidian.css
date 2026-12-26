@@ -1,0 +1,28 @@
+/* @theme-name: Obsidian Graphite (Default) */
+/* @theme-description: Balanced low-glare graphite canvas with cool blue and violet accents */
+/* @theme-swatches: #0a0a0c, #111115, #639bff, #a78bfa */
+
+:root {
+  --bg-dark: #0a0a0c;
+  --panel-bg: #111115;
+  --surface-elevated: #17171c;
+  --surface-hover: #1f1f26;
+  --drawer-bg: #101014;
+  --border-color: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-hover: rgba(255, 255, 255, 0.2);
+
+  --text-main: #f1f1f4;
+  --text-muted: #9a9aa6;
+  --text-dim: #63636e;
+
+  --accent-cyan: #639bff;
+  --accent-purple: #a78bfa;
+  --accent-green: #34d399;
+  --accent-amber: #fbbf24;
+  --accent-rose: #fb7185;
+}
+
+html {
+  color-scheme: dark;
+}
