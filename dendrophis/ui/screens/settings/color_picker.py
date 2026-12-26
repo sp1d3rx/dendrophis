@@ -14,7 +14,7 @@ from typing import ClassVar
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widget import Widget
@@ -249,7 +249,6 @@ class ColorPickerScreen(ModalScreen[str | None]):
     #color-picker-dialog {
         width: 64;
         height: auto;
-        max-height: 90%;
         border: round $accent;
         padding: 1 2;
         background: $surface;
@@ -259,6 +258,14 @@ class ColorPickerScreen(ModalScreen[str | None]):
         height: 1;
         content-align: center middle;
         text-style: bold;
+    }
+    #color-picker-body {
+        width: 100%;
+        height: auto;
+        /* max-height is set in on_mount from the terminal height so the
+           fixed button row always stays inside the dialog; the body
+           scrolls instead of overflowing on short terminals. */
+        overflow-y: auto;
     }
     #color-picker-preview {
         width: 100%;
@@ -314,21 +321,22 @@ class ColorPickerScreen(ModalScreen[str | None]):
         hue, saturation, lightness = hex_to_hls(self._initial_color)
         with Vertical(id="color-picker-dialog"):
             yield Label("Pick Color", id="color-picker-title")
-            yield Static(id="color-picker-preview")
-            yield from self._preset_rows()
-            yield Input(value=self._initial_color, id="picker-hex-input", placeholder="#rrggbb")
-            with Horizontal(classes="picker-slider-row"):
-                yield Label("Hue")
-                yield HueTrack(mode="hue", initial_value=hue, id="picker-hue")
-                yield Input(value=str(hue), id="picker-hue-value")
-            with Horizontal(classes="picker-slider-row"):
-                yield Label("Sat")
-                yield HueTrack(mode="saturation", initial_value=saturation, id="picker-saturation")
-                yield Input(value=str(saturation), id="picker-saturation-value")
-            with Horizontal(classes="picker-slider-row"):
-                yield Label("Bri")
-                yield HueTrack(mode="brightness", initial_value=lightness, id="picker-brightness")
-                yield Input(value=str(lightness), id="picker-brightness-value")
+            with ScrollableContainer(id="color-picker-body"):
+                yield Static(id="color-picker-preview")
+                yield from self._preset_rows()
+                yield Input(value=self._initial_color, id="picker-hex-input", placeholder="#rrggbb")
+                with Horizontal(classes="picker-slider-row"):
+                    yield Label("Hue")
+                    yield HueTrack(mode="hue", initial_value=hue, id="picker-hue")
+                    yield Input(value=str(hue), id="picker-hue-value")
+                with Horizontal(classes="picker-slider-row"):
+                    yield Label("Sat")
+                    yield HueTrack(mode="saturation", initial_value=saturation, id="picker-saturation")
+                    yield Input(value=str(saturation), id="picker-saturation-value")
+                with Horizontal(classes="picker-slider-row"):
+                    yield Label("Bri")
+                    yield HueTrack(mode="brightness", initial_value=lightness, id="picker-brightness")
+                    yield Input(value=str(lightness), id="picker-brightness-value")
             with Horizontal(id="color-picker-buttons"):
                 yield Button("Choose", variant="primary", id="picker-choose")
                 yield Button("Cancel", id="picker-cancel")
@@ -346,6 +354,13 @@ class ColorPickerScreen(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         self._refresh_preview(self._initial_color)
+        # Focus the hex input so Enter accepts the current color immediately.
+        self.query_one("#picker-hex-input", Input).focus()
+        # Cap the scrollable body so title + body + button row fit the
+        # terminal: overhead is border (2) + padding (2) + title (1) +
+        # button row with margin (4) + footer (1) + one spare row.
+        body = self.query_one("#color-picker-body")
+        body.styles.max_height = max(4, self.app.size.height - 10)
 
     def _current_hex(self) -> str:
         return self.query_one("#picker-hex-input", Input).value

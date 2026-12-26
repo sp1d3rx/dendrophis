@@ -62,6 +62,22 @@ async def test_focusing_color_input_opens_picker_and_applies_choice(fake_session
         assert not isinstance(app.screen, ColorPickerScreen)
 
 
+async def test_choose_button_stays_inside_dialog_and_accepts() -> None:
+    """Regression: the button row must never be clipped off-screen by the dialog."""
+    app = _TestApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await app.push_screen(ColorPickerScreen("#89b4fa"))
+        await pilot.pause()
+
+        dialog = app.screen.query_one("#color-picker-dialog")
+        choose = app.screen.query_one("#picker-choose")
+        assert choose.region.y + choose.region.height <= dialog.region.y + dialog.region.height
+
+        await pilot.click("#picker-choose")
+        await pilot.pause()
+        assert not isinstance(app.screen, ColorPickerScreen)
+
+
 async def test_typed_hex_updates_swatch(fake_session: _FakeSession) -> None:
     app = _TestApp()
     async with app.run_test(size=(120, 40)) as pilot:
