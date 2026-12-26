@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dendrophis.tools.builtins.todo_manager import TodoManager
-from dendrophis.tools.discovery import discover_tool_classes, resolve_dependencies_and_instantiate
+from dendrophis.tools.discovery import (
+    USER_TOOLS_DIR,
+    discover_tool_classes,
+    discover_tool_classes_from_dirs,
+    resolve_dependencies_and_instantiate,
+)
 from dendrophis.tools.interactive.base import InteractiveBaseTool
 from dendrophis.tools.registry import ToolRegistry
 
@@ -20,6 +26,7 @@ def create_builtin_registry(
     interactive: bool = False,
     memory_store: MemoryStore | None = None,
     no_interactive: bool = False,
+    extra_tool_paths: list[str] | None = None,
 ) -> ToolRegistry:
     """Create a tool registry populated with all built-in tools.
 
@@ -28,6 +35,8 @@ def create_builtin_registry(
         interactive: If True, use interactive versions of tools
         memory_store: If provided, add memory tools (save_memory, search_memory, recall_memory, delete_memory)
         no_interactive: If True, skip interactive approval flow for python exec (useful for tests)
+        extra_tool_paths: Additional directories scanned for user tool modules,
+            on top of the default ~/.config/dendrophis/tools.
     """
     registry = ToolRegistry()
     todo_manager = TodoManager(event_bus)
@@ -45,6 +54,15 @@ def create_builtin_registry(
         ["dendrophis.tools.builtins", "dendrophis.tools.interactive"] if interactive else ["dendrophis.tools.builtins"]
     )
     discovered_classes = discover_tool_classes(package_list)
+
+    # User-installed tool modules: always scan the default user dir, plus any
+    # configured extra paths. External tools confirm-gate unless the class body
+    # declares requires_confirmation itself.
+    search_dirs = [USER_TOOLS_DIR] + [Path(raw_path).expanduser() for raw_path in (extra_tool_paths or [])]
+    for external_class in discover_tool_classes_from_dirs(search_dirs):
+        if "requires_confirmation" not in vars(external_class):
+            external_class.requires_confirmation = True
+        discovered_classes.append(external_class)
 
     instantiated_tools = []
     for tool_class in discovered_classes:

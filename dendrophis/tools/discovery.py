@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import inspect
 import logging
 import pkgutil
+from hashlib import sha1
+from pathlib import Path
 from typing import Any
 
 from dendrophis.tools.base import BaseTool
 
 logger = logging.getLogger(__name__)
+
+# Default directory scanned for user-installed tool modules.
+USER_TOOLS_DIR = Path.home() / ".config" / "dendrophis" / "tools"
 
 _DISCOVERED_CLASSES_CACHE: dict[tuple[str, ...], list[type[BaseTool]]] = {}
 
@@ -46,6 +52,43 @@ def discover_tool_classes(package_names: list[str]) -> list[type[BaseTool]]:
 
     _DISCOVERED_CLASSES_CACHE[cache_key] = discovered_classes
     return list(discovered_classes)
+
+
+def discover_tool_classes_from_dirs(directory_paths: list[Path]) -> list[type[BaseTool]]:
+    """Load BaseTool subclasses from plain .py files in user-configured directories.
+
+    Each non-underscore .py file is loaded as its own module (unique name keyed
+    on the resolved path) and scanned for BaseTool subclasses defined in it.
+    Broken files are skipped with a warning; one bad file never kills the rest.
+    """
+    discovered_classes: list[type[BaseTool]] = []
+    for directory_path in directory_paths:
+        if not directory_path.is_dir():
+            continue
+        for module_path in sorted(directory_path.glob("*.py")):
+            if module_path.name.startswith("_"):
+                continue
+            module = _load_module_from_file(module_path)
+            if module is None:
+                continue
+            _scan_module(module, module.__name__, discovered_classes)
+    return discovered_classes
+
+
+def _load_module_from_file(module_path: Path) -> Any | None:
+    """Exec a standalone .py file as a uniquely named module; None on failure."""
+    path_digest = sha1(str(module_path.resolve()).encode()).hexdigest()[:8]
+    module_name = f"dendrophis_user_tools_{module_path.stem}_{path_digest}"
+    module_spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if module_spec is None or module_spec.loader is None:
+        return None
+    loaded_module = importlib.util.module_from_spec(module_spec)
+    try:
+        module_spec.loader.exec_module(loaded_module)
+    except Exception as load_error:
+        logger.warning("Failed to load user tool module %s: %s", module_path, load_error)
+        return None
+    return loaded_module
 
 
 def _scan_module(module: Any, package_prefix: str, discovered_classes: list[type[BaseTool]]) -> None:

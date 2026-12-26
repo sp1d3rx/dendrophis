@@ -9,6 +9,5 @@ Features removed from active configuration schemas until their runtime execution
 - Support optional tool-name matchers (exact name or regex/glob) per hook entry.
 - Define clear failure/abort semantics, environment variable passing (tool name, arguments, exit status), and timeout bounds.
 
-### 2. External Custom Tool Discovery (`tools.extra_paths`)
-- Dynamically discover and instantiate `BaseTool` subclasses from user-configured filesystem directories in `create_builtin_registry()`.
-- Validate module boundaries, dependency injection signatures, and permission defaults (`require_confirmation` for external tools by default).
+### 2. External Custom Tool Discovery (`tools.extra_paths`) — DONE 2026-12-26
+- Implemented: `discover_tool_classes_from_dirs` loads plain .py modules from `~/.config/dendrophis/tools` plus `tools.extra_paths`; `create_builtin_registry` injects them with DI; external tools get `requires_confirmation` unless the class body declares it.

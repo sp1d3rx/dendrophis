@@ -93,6 +93,7 @@ class SessionFactory:
             interactive=True,
             memory_store=memory_store,
             no_interactive=no_interactive,
+            extra_tool_paths=list(config.tools.extra_paths),
         )
         tool_executor = ToolExecutor(tool_registry)
 

@@ -325,6 +325,9 @@ class ToolsConfig(ConfigModel):
     # Failure breaker: abort the turn after this many consecutive tool errors.
     max_consecutive_failures: int = 3
     parallel_tools: bool = True
+    # Extra directories scanned for user tool modules, on top of the default
+    # ~/.config/dendrophis/tools. Paths are expanded and must exist to contribute.
+    extra_paths: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, mapping: dict[str, Any]) -> Any:
