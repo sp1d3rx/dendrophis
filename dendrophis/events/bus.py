@@ -46,24 +46,29 @@ def _safe_call_fast(
     timing_entry: list[float],
 ) -> None:
     """Safely invoke a single sync handler on the event loop thread."""
+    if bus._shutdown:
+        return
     started = _perf_counter()
     try:
         handler(event)
     except Exception:
-        bus._error_count += 1
+        with bus._lock:
+            bus._error_count += 1
+            current_errors = bus._error_count
         handler_name = getattr(handler, "__qualname__", None) or repr(handler)
         logger.exception(
             "Event handler error (event=%s, handler=%s, errors_so_far=%d)",
             type(event).__name__,
             handler_name,
-            bus._error_count,
+            current_errors,
         )
     finally:
         duration = _perf_counter() - started
-        timing_entry[0] += 1
-        timing_entry[1] += duration
-        if duration > timing_entry[2]:
-            timing_entry[2] = duration
+        with bus._lock:
+            timing_entry[0] += 1
+            timing_entry[1] += duration
+            if duration > timing_entry[2]:
+                timing_entry[2] = duration
 
 
 def _dispatch_sync_batch(
@@ -72,8 +77,12 @@ def _dispatch_sync_batch(
     event: AnyEvent,
 ) -> None:
     """Invoke all sync handlers for an event in priority order on the event loop thread."""
+    if bus._shutdown:
+        return
     started = _perf_counter()
     for handler, timing_entry in entries:
+        if bus._shutdown:
+            return
         failed = False
         try:
             handler(event)
@@ -81,26 +90,29 @@ def _dispatch_sync_batch(
             failed = True
             ended = _perf_counter()
             duration = ended - started
-            timing_entry[0] += 1
-            timing_entry[1] += duration
-            if duration > timing_entry[2]:
-                timing_entry[2] = duration
-            bus._error_count += 1
+            with bus._lock:
+                timing_entry[0] += 1
+                timing_entry[1] += duration
+                if duration > timing_entry[2]:
+                    timing_entry[2] = duration
+                bus._error_count += 1
+                current_errors = bus._error_count
             handler_name = getattr(handler, "__qualname__", None) or repr(handler)
             logger.exception(
                 "Event handler error (event=%s, handler=%s, errors_so_far=%d)",
                 type(event).__name__,
                 handler_name,
-                bus._error_count,
+                current_errors,
             )
             started = _perf_counter()
         if not failed:
             ended = _perf_counter()
             duration = ended - started
-            timing_entry[0] += 1
-            timing_entry[1] += duration
-            if duration > timing_entry[2]:
-                timing_entry[2] = duration
+            with bus._lock:
+                timing_entry[0] += 1
+                timing_entry[1] += duration
+                if duration > timing_entry[2]:
+                    timing_entry[2] = duration
             started = ended
 
 
@@ -111,9 +123,13 @@ def _dispatch_mixed_batch(
     event: AnyEvent,
 ) -> None:
     """Invoke sync handlers and schedule async handlers in priority order on the event loop thread."""
+    if bus._shutdown:
+        return
     for handler, is_async, timing_entry in entries:
+        if bus._shutdown:
+            return
         if is_async:
-            loop.create_task(bus._run_async_handler(handler, event, timing_entry))
+            bus._schedule_async_task(loop, handler, event, timing_entry)
         else:
             _safe_call_fast(bus, handler, event, timing_entry)
 
@@ -125,6 +141,8 @@ def _safe_call_locked(
     timing_entry: list[float],
 ) -> None:
     """Safely invoke a sync handler on a worker thread with locked timing updates."""
+    if bus._shutdown:
+        return
     started = _perf_counter()
     try:
         handler(event)
@@ -154,7 +172,11 @@ def _dispatch_sync_batch_locked(
     event: AnyEvent,
 ) -> None:
     """Invoke all sync handlers for an event in priority order on a worker thread."""
+    if bus._shutdown:
+        return
     for handler, timing_entry in entries:
+        if bus._shutdown:
+            return
         _safe_call_locked(bus, handler, event, timing_entry)
 
 
@@ -263,6 +285,7 @@ class EventBus(IEventBus):
     """
 
     __slots__ = (
+        "_async_tasks",
         "_dispatch_cache",
         "_error_count",
         "_handler_timings",
@@ -282,6 +305,7 @@ class EventBus(IEventBus):
         self._lock = threading.RLock()
         self._thread_pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="event-bus")
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._async_tasks: set[asyncio.Task[Any]] = set()
         self._shutdown = False
         self._error_count: int = 0
         self._insertion_counter: int = 0
@@ -290,7 +314,10 @@ class EventBus(IEventBus):
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Set the event loop for handler execution."""
-        self._loop = loop
+        with self._lock:
+            if self._shutdown:
+                return
+            self._loop = loop
 
     def subscribe(
         self,
@@ -305,6 +332,16 @@ class EventBus(IEventBus):
         if handler_name is None:
             handler_name = repr(handler)
         with self._lock:
+            if self._shutdown:
+                return Subscription(
+                    event_bus=self,
+                    event_type=event_type,
+                    handler=handler,
+                    priority=priority,
+                    insertion_order=0,
+                    is_async=is_async,
+                    handler_name=handler_name,
+                )
             self._insertion_counter += 1
             subscription = Subscription(
                 event_bus=self,
@@ -368,21 +405,21 @@ class EventBus(IEventBus):
         for invalidated_type in stale_sorted_types:
             self._sorted_handlers_cache.pop(invalidated_type, None)
 
-        stale_dispatch_types = [
-            cached_type
-            for cached_type in self._dispatch_cache
-            if cached_type is event_type or (isinstance(cached_type, type) and issubclass(cached_type, event_type))
-        ]
-        for invalidated_type in stale_dispatch_types:
-            self._dispatch_cache.pop(invalidated_type, None)
+        self._dispatch_cache = {
+            cached_type: plan
+            for cached_type, plan in self._dispatch_cache.items()
+            if not (
+                cached_type is event_type or (isinstance(cached_type, type) and issubclass(cached_type, event_type))
+            )
+        }
 
     def _sorted_handlers(self, event_type: type[AnyEvent]) -> list[Subscription]:
         """Get handlers sorted by priority (lower = first). Uses cache and heapq.merge for performance."""
-        cached_subscriptions = self._sorted_handlers_cache.get(event_type)
-        if cached_subscriptions is not None:
-            return cached_subscriptions
-
         with self._lock:
+            cached_subscriptions = self._sorted_handlers_cache.get(event_type)
+            if cached_subscriptions is not None:
+                return list(cached_subscriptions)
+
             # Collect all sorted lists (each is already sorted by priority via bisect.insort)
             sorted_lists: list[list[Subscription]] = []
             if event_type in self._subscribers:
@@ -391,16 +428,15 @@ class EventBus(IEventBus):
                 self._subscribers[base_type] for base_type in event_type.__mro__[1:] if base_type in self._subscribers
             )
 
-            # Merge sorted lists using heapq.merge (O(n) instead of O(n log n))
-            # Single list: return directly. Multiple lists: merge.
+            # Always copy so subsequent bisect.insort() mutations never alias cached/returned lists.
             if not sorted_lists:
-                merged = []
+                merged: list[Subscription] = []
             elif len(sorted_lists) == 1:
-                merged = sorted_lists[0]
+                merged = list(sorted_lists[0])
             else:
                 merged = list(heapq.merge(*sorted_lists))
             self._sorted_handlers_cache[event_type] = merged
-        return merged
+            return list(merged)
 
     def _build_dispatch_plan(self, event_type: type[AnyEvent]) -> DispatchPlan:
         """Build and cache a pre-classified dispatch plan with timing buckets for an event type."""
@@ -409,7 +445,10 @@ class EventBus(IEventBus):
             subscriptions = self._sorted_handlers(event_type)
             if not subscriptions:
                 empty_plan: DispatchPlan = ()
-                self._dispatch_cache[event_type] = empty_plan
+                if len(self._dispatch_cache) < 256:
+                    updated_cache = dict(self._dispatch_cache)
+                    updated_cache[event_type] = empty_plan
+                    self._dispatch_cache = updated_cache
                 return empty_plan
 
             resolved_entries: list[MixedDispatchEntry] = []
@@ -444,8 +483,44 @@ class EventBus(IEventBus):
             else:
                 plan = (_MODE_MIXED, tuple(resolved_entries), None)
 
-            self._dispatch_cache[event_type] = plan
+            updated_cache = dict(self._dispatch_cache)
+            updated_cache[event_type] = plan
+            self._dispatch_cache = updated_cache
             return plan
+
+    def _schedule_async_task(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        handler: AsyncEventHandler,
+        event: AnyEvent,
+        timing_entry: list[float],
+    ) -> None:
+        """Create and track an async handler task so it is neither GC'd nor leaked on shutdown."""
+        with self._lock:
+            if self._shutdown or loop.is_closed():
+                return
+            try:
+                task = loop.create_task(self._run_async_handler(handler, event, timing_entry))
+            except RuntimeError:
+                return
+            self._async_tasks.add(task)
+
+        def _discard_task(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                self._async_tasks.discard(done_task)
+
+        task.add_done_callback(_discard_task)
+
+    def _submit_to_pool(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Submit a sync dispatch job, ignoring races with concurrent shutdown()."""
+        if self._shutdown:
+            return
+        try:
+            self._thread_pool.submit(fn, *args)
+        except RuntimeError:
+            if self._shutdown:
+                return
+            raise
 
     def publish(self, event: AnyEvent) -> None:
         """Publish an event to all subscribers.
@@ -469,33 +544,43 @@ class EventBus(IEventBus):
             if _get_running_loop() is loop:
                 # On the loop thread: loop is actively running (not closed), so
                 # call_soon / create_task avoids the call_soon_threadsafe self-pipe syscall.
-                if mode == _MODE_SINGLE_SYNC:
-                    loop.call_soon(_safe_call_fast, self, payload, event, extra)
-                elif mode == _MODE_MULTI_SYNC:
-                    loop.call_soon(_dispatch_sync_batch, self, payload, event)
-                elif mode == _MODE_SINGLE_ASYNC:
-                    loop.create_task(self._run_async_handler(payload, event, extra))
-                else:
-                    loop.call_soon(_dispatch_mixed_batch, self, loop, payload, event)
+                try:
+                    if mode == _MODE_SINGLE_SYNC:
+                        loop.call_soon(_safe_call_fast, self, payload, event, extra)
+                    elif mode == _MODE_MULTI_SYNC:
+                        loop.call_soon(_dispatch_sync_batch, self, payload, event)
+                    elif mode == _MODE_SINGLE_ASYNC:
+                        self._schedule_async_task(loop, payload, event, extra)
+                    else:
+                        loop.call_soon(_dispatch_mixed_batch, self, loop, payload, event)
+                except RuntimeError:
+                    if self._shutdown:
+                        return
+                    raise
                 return
 
             if not loop.is_closed():
                 # Off-thread publish: one call_soon_threadsafe per event rather than per subscriber.
-                if mode == _MODE_SINGLE_SYNC:
-                    loop.call_soon_threadsafe(_safe_call_fast, self, payload, event, extra)
-                elif mode == _MODE_MULTI_SYNC:
-                    loop.call_soon_threadsafe(_dispatch_sync_batch, self, payload, event)
-                elif mode == _MODE_SINGLE_ASYNC:
-                    loop.call_soon_threadsafe(self._start_async_handler, loop, payload, event, extra)
-                else:
-                    loop.call_soon_threadsafe(_dispatch_mixed_batch, self, loop, payload, event)
-                return
+                try:
+                    if mode == _MODE_SINGLE_SYNC:
+                        loop.call_soon_threadsafe(_safe_call_fast, self, payload, event, extra)
+                    elif mode == _MODE_MULTI_SYNC:
+                        loop.call_soon_threadsafe(_dispatch_sync_batch, self, payload, event)
+                    elif mode == _MODE_SINGLE_ASYNC:
+                        loop.call_soon_threadsafe(self._start_async_handler, loop, payload, event, extra)
+                    else:
+                        loop.call_soon_threadsafe(_dispatch_mixed_batch, self, loop, payload, event)
+                    return
+                except RuntimeError:
+                    if self._shutdown:
+                        return
+                    # Loop closed concurrently; fall through to thread-pool fallback.
 
         # Fallback: no running/open event loop attached.
         if mode == _MODE_SINGLE_SYNC:
-            self._thread_pool.submit(_safe_call_locked, self, payload, event, extra)
+            self._submit_to_pool(_safe_call_locked, self, payload, event, extra)
         elif mode == _MODE_MULTI_SYNC:
-            self._thread_pool.submit(_dispatch_sync_batch_locked, self, payload, event)
+            self._submit_to_pool(_dispatch_sync_batch_locked, self, payload, event)
         elif mode == _MODE_SINGLE_ASYNC:
             logger.warning("No event loop set; dropping async handler for %s", event_type.__name__)
         else:
@@ -507,9 +592,9 @@ class EventBus(IEventBus):
                 logger.warning("No event loop set; dropping async handler for %s", event_type.__name__)
             if len(sync_entries) == 1:
                 single_handler, single_timing = sync_entries[0]
-                self._thread_pool.submit(_safe_call_locked, self, single_handler, event, single_timing)
+                self._submit_to_pool(_safe_call_locked, self, single_handler, event, single_timing)
             elif sync_entries:
-                self._thread_pool.submit(_dispatch_sync_batch_locked, self, sync_entries, event)
+                self._submit_to_pool(_dispatch_sync_batch_locked, self, sync_entries, event)
 
     def _start_async_handler(
         self,
@@ -519,7 +604,7 @@ class EventBus(IEventBus):
         timing_entry: list[float],
     ) -> None:
         """Schedule an async handler task onto the loop (used for off-thread publishes)."""
-        loop.create_task(self._run_async_handler(handler, event, timing_entry))
+        self._schedule_async_task(loop, handler, event, timing_entry)
 
     async def _run_async_handler(
         self,
@@ -528,23 +613,28 @@ class EventBus(IEventBus):
         timing_entry: list[float],
     ) -> None:
         """Execute an async event handler, recording duration and logging errors."""
+        if self._shutdown:
+            return
         started = _perf_counter()
         try:
             await handler(event)
         except asyncio.CancelledError:
             raise
         except Exception:
-            self._error_count += 1
+            with self._lock:
+                self._error_count += 1
+                current_errors = self._error_count
             logger.exception(
                 "Event handler error (event=Async, errors_so_far=%d)",
-                self._error_count,
+                current_errors,
             )
         finally:
             duration = _perf_counter() - started
-            timing_entry[0] += 1
-            timing_entry[1] += duration
-            if duration > timing_entry[2]:
-                timing_entry[2] = duration
+            with self._lock:
+                timing_entry[0] += 1
+                timing_entry[1] += duration
+                if duration > timing_entry[2]:
+                    timing_entry[2] = duration
 
     def _async_safe_call(self, task: asyncio.Task) -> None:
         """Handle exceptions from async event handlers."""
@@ -553,10 +643,12 @@ class EventBus(IEventBus):
         except asyncio.CancelledError:
             pass
         except Exception:
-            self._error_count += 1
+            with self._lock:
+                self._error_count += 1
+                current_errors = self._error_count
             logger.exception(
                 "Event handler error (event=Async, errors_so_far=%d)",
-                self._error_count,
+                current_errors,
             )
 
     def _record_handler_timing(self, handler: Callable[..., Any], event: AnyEvent, duration_seconds: float) -> None:
@@ -598,24 +690,49 @@ class EventBus(IEventBus):
         try:
             handler(event)
         except Exception:
-            self._error_count += 1
+            with self._lock:
+                self._error_count += 1
+                current_errors = self._error_count
             handler_name = getattr(handler, "__qualname__", None) or repr(handler)
             logger.exception(
                 "Event handler error (event=%s, handler=%s, errors_so_far=%d)",
                 type(event).__name__,
                 handler_name,
-                self._error_count,
+                current_errors,
             )
         finally:
             self._record_handler_timing(handler, event, _perf_counter() - started)
 
     def shutdown(self, wait: bool = True) -> None:
-        """Shutdown the event bus."""
-        self._shutdown = True
-        if wait:
-            self._thread_pool.shutdown(wait=True)
-        else:
-            self._thread_pool.shutdown(wait=False)
+        """Shutdown the event bus, cancelling tracked async tasks and clearing state."""
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            attached_loop = self._loop
+            pending_tasks = list(self._async_tasks)
+            self._loop = None
+            self._subscribers.clear()
+            self._sorted_handlers_cache.clear()
+            self._dispatch_cache = {}
+            self._async_tasks.clear()
+
+        if attached_loop is not None and not attached_loop.is_closed():
+            on_attached_loop = _get_running_loop() is attached_loop
+            for pending_task in pending_tasks:
+                if pending_task.done():
+                    continue
+                if on_attached_loop:
+                    pending_task.cancel()
+                else:
+                    with contextlib.suppress(RuntimeError):
+                        attached_loop.call_soon_threadsafe(pending_task.cancel)
+
+        self._thread_pool.shutdown(wait=wait)
+        global _event_bus
+        with _event_bus_lock:
+            if _event_bus is self:
+                _event_bus = None
 
     def __enter__(self) -> EventBus:
         return self
@@ -717,14 +834,16 @@ def bind(instance: Any) -> SubscriptionGroup:
 
 # Global event bus instance
 _event_bus: EventBus | None = None
+_event_bus_lock = threading.RLock()
 
 
 def get_event_bus() -> EventBus:
     """Get the global event bus instance, creating it if necessary."""
     global _event_bus
-    if _event_bus is None:
-        _event_bus = EventBus()
-    return _event_bus
+    with _event_bus_lock:
+        if _event_bus is None or _event_bus._shutdown:
+            _event_bus = EventBus()
+        return _event_bus
 
 
 def set_event_bus(bus: EventBus) -> None:
@@ -735,29 +854,40 @@ def set_event_bus(bus: EventBus) -> None:
     Passing the same bus back is a no-op that does not shut it down.
     """
     global _event_bus
-    if _event_bus is not None and _event_bus is not bus:
+    with _event_bus_lock:
+        previous_bus = _event_bus if (_event_bus is not None and _event_bus is not bus) else None
+        _event_bus = bus
+    if previous_bus is not None:
         with contextlib.suppress(Exception):
-            _event_bus.shutdown(wait=False)
-    _event_bus = bus
+            previous_bus.shutdown(wait=False)
 
 
 def shutdown_global_event_bus() -> None:
-    """Deterministically shut down and clear the global event bus.
+    """Deterministically shut down and clear the global event bus and backlog probe.
 
     Safe to call when no global bus is set. After this call, the next
     get_event_bus() creates a fresh bus instead of reusing a shut-down one
     (which would silently drop events).
     """
     global _event_bus
-    if _event_bus is not None:
-        with contextlib.suppress(Exception):
-            _event_bus.shutdown(wait=False)
+    with _event_bus_lock:
+        previous_bus = _event_bus
         _event_bus = None
+    if previous_bus is not None:
+        with contextlib.suppress(Exception):
+            previous_bus.shutdown(wait=False)
+    from dendrophis.events.diagnostics import stop_loop_backlog_probe
+
+    stop_loop_backlog_probe()
 
 
 def publish(event: AnyEvent) -> None:
-    """Publish an event to the global event bus."""
-    get_event_bus().publish(event)
+    """Publish an event to the active global event bus without resurrecting a shut-down one."""
+    with _event_bus_lock:
+        active_bus = _event_bus
+    if active_bus is None or active_bus._shutdown:
+        return
+    active_bus.publish(event)
 
 
 def subscribe(

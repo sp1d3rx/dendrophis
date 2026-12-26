@@ -12,6 +12,7 @@ Opt-in: ``DebugPanel`` starts the probe lazily on first render, or call
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -50,29 +51,61 @@ class LoopBacklogProbe:
     def running(self) -> bool:
         return self._running
 
-    def attach(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Begin sampling on *loop*. Idempotent; safe to call from any thread."""
+    def set_interval(self, interval: float) -> None:
+        """Update the sampling interval thread-safely."""
         with self._lock:
-            if self._running:
+            self._interval = max(interval, 0.001)
+
+    def attach(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Begin sampling on *loop*. Idempotent for the same live loop; re-attaches otherwise."""
+        if loop.is_closed():
+            return
+        old_loop: asyncio.AbstractEventLoop | None = None
+        old_handle: asyncio.TimerHandle | None = None
+        with self._lock:
+            if self._running and self._loop is loop and not loop.is_closed():
                 return
+            if self._running:
+                old_loop = self._loop
+                old_handle = self._handle
             self._loop = loop
             self._running = True
-            self._last_due = time.monotonic() + self._interval
+            self._handle = None
+            self._last_due = time.monotonic()
+        if old_handle is not None:
+            if old_loop is None or old_loop.is_closed():
+                old_handle.cancel()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    old_loop.call_soon_threadsafe(old_handle.cancel)
         try:
             loop.call_soon_threadsafe(self._tick)
         except RuntimeError:  # loop already closed
             with self._lock:
                 self._running = False
+                self._loop = None
+                self._handle = None
+                self._last_due = None
 
     def stop(self) -> None:
-        """Cancel the pending tick. Safe to call multiple times."""
+        """Cancel the pending tick thread-safely. Safe to call multiple times."""
         with self._lock:
             if not self._running:
                 return
             self._running = False
+            attached_loop, self._loop = self._loop, None
             handle, self._handle = self._handle, None
+            self._last_due = None
         if handle is not None:
-            handle.cancel()
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is attached_loop or attached_loop is None or attached_loop.is_closed():
+                handle.cancel()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    attached_loop.call_soon_threadsafe(handle.cancel)
 
     def snapshot(self) -> dict[str, object]:
         """Current best-effort stats; safe from any thread."""
@@ -87,11 +120,11 @@ class LoopBacklogProbe:
             }
 
     def _tick(self) -> None:
-        loop = self._loop
-        if loop is None or not self._running:
-            return
-        now = time.monotonic()
         with self._lock:
+            loop = self._loop
+            if loop is None or not self._running:
+                return
+            now = time.monotonic()
             lag_ms = 0.0
             if self._last_due is not None:
                 lag_ms = max(0.0, (now - self._last_due) * 1000.0)
@@ -104,11 +137,13 @@ class LoopBacklogProbe:
             if lag_ms > self._lag_max_ms:
                 self._lag_max_ms = lag_ms
             self._last_due = now + self._interval
-        try:
-            self._handle = loop.call_later(self._interval, self._tick)
-        except RuntimeError:  # loop closed between sample and reschedule
-            with self._lock:
+            try:
+                self._handle = loop.call_later(self._interval, self._tick)
+            except RuntimeError:  # loop closed between sample and reschedule
                 self._running = False
+                self._loop = None
+                self._handle = None
+                self._last_due = None
 
     @staticmethod
     def _sample_ready(loop: asyncio.AbstractEventLoop) -> int:
@@ -128,7 +163,8 @@ _probe_lock = threading.Lock()
 
 def get_loop_backlog_probe() -> LoopBacklogProbe | None:
     """The process-wide probe, if started."""
-    return _probe
+    with _probe_lock:
+        return _probe
 
 
 def start_loop_backlog_probe(
@@ -146,8 +182,10 @@ def start_loop_backlog_probe(
     with _probe_lock:
         if _probe is None:
             _probe = LoopBacklogProbe(interval=interval)
+        else:
+            _probe.set_interval(interval)
         loop = target if isinstance(target, asyncio.AbstractEventLoop) else getattr(target, "_loop", None)
-        if loop is not None:
+        if loop is not None and not loop.is_closed():
             _probe.attach(loop)
         return _probe
 

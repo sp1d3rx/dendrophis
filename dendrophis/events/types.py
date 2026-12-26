@@ -649,9 +649,13 @@ class SessionResetRequest(RequestEvent):
 
 @dataclass(frozen=True, slots=True)
 class SendMessageRequest(RequestEvent):
-    """Request to send a user message."""
+    """Request to send a user message.
+
+    ``images`` carries optional data-URI attachments (webui paste support).
+    """
 
     text: str
+    images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,6 +670,7 @@ class SessionLoadRequest(RequestEvent):
     """Request to load a session from a file."""
 
     path: str
+    fork: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -878,6 +883,15 @@ class ModelSwitchedEvent(ModelEvent):
 
     model_id: str
     context_window: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelsUpdatedEvent(ModelEvent):
+    """The available model catalog was refreshed (e.g. after fetch_models)."""
+
+    models: tuple[dict[str, Any], ...]
+    active_model: str
+    favorites: tuple[str, ...] = ()
 
 
 # =============================================================================
