@@ -86,6 +86,14 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
         self.query_one("#session-search", Input).focus()
         self.run_worker(self._load_sessions())
 
+    def _highlighted_session_path(self) -> str | None:
+        option_list = self.query_one("#session-list", OptionList)
+        highlighted_index = option_list.highlighted
+        if highlighted_index is None or highlighted_index < 0 or highlighted_index >= option_list.option_count:
+            return None
+        option = option_list.get_option_at_index(highlighted_index)
+        return str(option.id) if option.id else None
+
     async def _load_sessions(self) -> None:
         """Fetch sessions in the background and update the UI."""
         if self._is_loading:
@@ -105,13 +113,14 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
             if was_mounted and not self.is_mounted:
                 return
 
+            previous_path = self._highlighted_session_path()
             self._all_sessions = loaded_sessions
             if self._all_sessions:
                 status_label.update(f"Loaded {len(self._all_sessions)} recent sessions.")
             else:
                 status_label.update("No saved sessions found.")
             raw_filter = self.query_one("#session-search", Input).value
-            self._update_list(raw_filter if isinstance(raw_filter, str) else "")
+            self._update_list(raw_filter if isinstance(raw_filter, str) else "", keep_session_path=previous_path)
 
         except Exception as loading_error:
             if not was_mounted or self.is_mounted:
@@ -119,12 +128,13 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
         finally:
             self._is_loading = False
 
-    def _update_list(self, filter_text: str) -> None:
+    def _update_list(self, filter_text: str, keep_session_path: str | None = None) -> None:
         """Rebuild the session list based on filter_text using card-like Panels."""
         option_list = self.query_one("#session-list", OptionList)
         option_list.clear_options()
 
         filter_text = filter_text.lower()
+        visible_paths: list[str] = []
 
         for session_item in self._all_sessions:
             session_id = session_item["session_id"]
@@ -190,6 +200,12 @@ class SessionPickerScreen(ModalScreen[tuple[str, str] | str]):
                 )
 
                 option_list.add_option(Option(panel, id=session_item["path"]))
+                visible_paths.append(session_item["path"])
+
+        if keep_session_path and keep_session_path in visible_paths:
+            option_list.highlighted = visible_paths.index(keep_session_path)
+        elif visible_paths:
+            option_list.highlighted = 0
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter the session list as the user types."""

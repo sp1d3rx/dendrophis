@@ -61,6 +61,7 @@ class MultipleChoiceScreen(ModalScreen[str | None]):
         self.question = question
         self.options = options
         self.event_bus = event_bus
+        self._responded = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
@@ -77,7 +78,19 @@ class MultipleChoiceScreen(ModalScreen[str | None]):
             with contextlib.suppress(Exception):
                 self.query_one("#option_0", Button).focus()
 
+    def mark_cancelled(self) -> None:
+        """Mark this modal cancelled so it can never publish a stale response."""
+        self._responded = True
+
+    def on_screen_resume(self) -> None:
+        """Auto-dismiss if this modal was cancelled while buried in the stack."""
+        if self._responded:
+            with contextlib.suppress(Exception):
+                self.dismiss(None)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._responded:
+            return
         if event.button.id == "cancel-button":
             self.action_dismiss_cancel()
             return
@@ -87,14 +100,20 @@ class MultipleChoiceScreen(ModalScreen[str | None]):
             try:
                 index = int(button_id.split("_")[1])
                 selected = self.options[index]
+                self._responded = True
                 self.event_bus.publish(
                     MultipleChoiceResponseEvent(request_id=self.request_id, selected_option=selected)
                 )
-                self.dismiss(selected)
+                with contextlib.suppress(Exception):
+                    self.dismiss(selected)
             except (ValueError, IndexError):
                 self.action_dismiss_cancel()
 
     def action_dismiss_cancel(self) -> None:
         """Handle escape key or cancel button to reject."""
+        if self._responded:
+            return
+        self._responded = True
         self.event_bus.publish(MultipleChoiceResponseEvent(request_id=self.request_id, selected_option=None))
-        self.dismiss(None)
+        with contextlib.suppress(Exception):
+            self.dismiss(None)

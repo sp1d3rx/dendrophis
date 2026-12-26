@@ -271,6 +271,56 @@ def test_before_after_comparison():
     print("  ✓ Comparison matches expectations")
 
 
+def test_autocomplete_request_ids_and_empty_matches_do_not_trap_enter() -> None:
+    """REQUESTING or 0-match responses leave _completing False so Enter submits normally,
+    and stale async request_ids are ignored."""
+    from dendrophis.ui.widgets.input_bar import AutocompleteState
+
+    bar = _make_input_bar()
+    bar._autocomplete_state = AutocompleteState.INACTIVE
+    bar._autocomplete_request_id = 0
+    bar._navigating_history = False
+
+    # Simulate typing /unknown: REQUESTING (not yet OPEN)
+    bar._autocomplete_request_id = 1
+    bar._autocomplete_state = AutocompleteState.REQUESTING
+    assert bar._completing is False
+
+    # Zero matches close autocomplete cleanly
+    assert bar.set_autocomplete_open(False, request_id=1) is True
+    assert bar._autocomplete_state == AutocompleteState.INACTIVE
+    assert bar._completing is False
+
+    # Stale request_id=1 must not reopen after a newer request_id=2 was issued
+    bar._autocomplete_request_id = 2
+    bar._autocomplete_state = AutocompleteState.REQUESTING
+    assert bar.set_autocomplete_open(True, request_id=1) is False
+    assert bar._completing is False
+
+    # Matching request_id=2 transitions to OPEN
+    assert bar.set_autocomplete_open(True, request_id=2) is True
+    assert bar._completing is True
+
+
+def test_editing_recalled_history_detaches_history_index() -> None:
+    """User edits on a recalled history line must reset _history_index to -1."""
+    from dendrophis.ui.widgets.input_bar import AutocompleteState
+
+    bar = _make_input_bar()
+    bar._autocomplete_state = AutocompleteState.INACTIVE
+    bar._autocomplete_request_id = 0
+    bar._navigating_history = False
+    bar._history_index = 1
+
+    with (
+        patch.object(type(bar), "cursor_location", new_callable=PropertyMock, return_value=(0, 4)),
+        patch.object(type(bar), "text", new_callable=PropertyMock, return_value="edit"),
+    ):
+        bar.on_text_area_changed(MagicMock())
+
+    assert bar._history_index == -1
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------

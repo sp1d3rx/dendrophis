@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from collections import deque
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from textual.app import ComposeResult
@@ -16,7 +18,7 @@ from textual.worker import WorkerState
 from dendrophis.events import ContextUpdatedEvent, HintEvent, ModelSwitchRequest, WaitingForInputEvent
 from dendrophis.ui.screens.main_autocomplete import MainScreenAutocomplete
 from dendrophis.ui.screens.main_commands import MainScreenCommands
-from dendrophis.ui.screens.main_events import MainScreenEventHandler
+from dendrophis.ui.screens.main_events import _CONFIRMATION_SCREEN_TYPES, MainScreenEventHandler
 from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.debug_log import DebugLogWidget
 from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
@@ -26,6 +28,12 @@ from dendrophis.ui.widgets.sidebar import Sidebar
 if TYPE_CHECKING:
     from dendrophis.events import EventBus
     from dendrophis.session.session import Session
+
+
+class _MainStreamState(StrEnum):
+    IDLE = "idle"
+    LAUNCHING = "launching"
+    STREAMING = "streaming"
 
 
 class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocomplete, Screen):
@@ -73,6 +81,7 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._session = session
         self._event_bus = event_bus
         self._streaming = False
+        self._stream_state: _MainStreamState = _MainStreamState.IDLE
         self._stream_worker: Any = None
         # Running token estimate per streaming tool call index (progress display)
         self._tool_call_stream_tokens: dict[int, int] = {}
@@ -88,6 +97,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         # True while a manual /compact worker is in flight (guard against
         # starting a second concurrent compaction from the UI).
         self._is_compacting = False
+        self._compaction_call_id: str | None = None
+        self._compaction_call_ids: deque[str] = deque()
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -189,11 +200,51 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
 
         self._process_input(event)
 
+    def _begin_stream_launch(self) -> None:
+        self._streaming = True
+        self._stream_state = _MainStreamState.LAUNCHING
+        with contextlib.suppress(Exception):
+            self.query_one(InputBar).set_streaming(True)
+
+    def _mark_stream_active(self) -> None:
+        self._streaming = True
+        self._stream_state = _MainStreamState.STREAMING
+
+    def _reset_streaming_ui_state(self, *, clear_worker: bool = True) -> None:
+        self._streaming = False
+        self._stream_state = _MainStreamState.IDLE
+        if clear_worker:
+            self._stream_worker = None
+        self._stop_silence_watchdog()
+        self._reset_tool_call_progress_state()
+        with contextlib.suppress(Exception):
+            self.query_one(InputBar).set_streaming(False)
+
+    def _dismiss_open_confirmations(self) -> None:
+        MainScreenEventHandler._cancelled_request_ids(self).clear()
+        screen_stack = getattr(self.app, "screen_stack", ())
+        for stack_screen in screen_stack:
+            if isinstance(stack_screen, _CONFIRMATION_SCREEN_TYPES):
+                stack_screen.mark_cancelled()
+        while isinstance(self.app.screen, _CONFIRMATION_SCREEN_TYPES):
+            previous_top = self.app.screen
+            with contextlib.suppress(Exception):
+                self.app.pop_screen()
+            if self.app.screen is previous_top:
+                break
+
     def on_worker_state_changed(self, event: Any) -> None:
         if event.state == WorkerState.ERROR and event.worker.error:
             chat_view = self.query_one(ChatView)
             chat_view.add_error(f"Worker error: {event.worker.error}")
             self.app.debug_log(f"[ERROR] Worker error: {event.worker.error}")
+        if event.worker is self._stream_worker and event.state in (WorkerState.ERROR, WorkerState.CANCELLED):
+            self._reset_streaming_ui_state(clear_worker=True)
+            with contextlib.suppress(Exception):
+                chat_view = self.query_one(ChatView)
+                chat_view.remove_retry_status()
+                chat_view.finish_assistant_message()
+            self._event_bus.publish(WaitingForInputEvent())
 
     def on_model_panel_switched(self, event: ModelPanel.Switched) -> None:
         """Handle click on model panel by opening the switcher."""
@@ -279,17 +330,14 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self.app.push_screen(MemoryViewerScreen(self._session))
 
     def action_interrupt(self) -> None:
+        self._dismiss_open_confirmations()
         if self._streaming:
             self._input_queue.clear()
             self._session.cancel_streaming()
             stream_worker = getattr(self, "_stream_worker", None)
             if stream_worker is not None and not getattr(stream_worker, "is_finished", False):
                 stream_worker.cancel()
-            self._stream_worker = None
-            self._streaming = False
-            self._stop_silence_watchdog()
-            self._reset_tool_call_progress_state()
-            self.query_one(InputBar).set_streaming(False)
+            self._reset_streaming_ui_state(clear_worker=True)
             chat = self.query_one(ChatView)
             chat.remove_retry_status()
             chat.finish_assistant_message()

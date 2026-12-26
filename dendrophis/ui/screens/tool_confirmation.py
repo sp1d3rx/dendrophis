@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import ClassVar
 
@@ -79,6 +80,7 @@ class ToolConfirmationScreen(ModalScreen[bool]):
         self.arguments = arguments
         self.event_bus = event_bus
         self.reason = reason
+        self._responded = False
 
     def compose(self) -> ComposeResult:
         max_display_length = 2000
@@ -127,12 +129,30 @@ class ToolConfirmationScreen(ModalScreen[bool]):
         """Focus the approve button by default."""
         self.query_one("#approve", Button).focus()
 
+    def mark_cancelled(self) -> None:
+        """Mark this modal cancelled so it can never publish a stale approval."""
+        self._responded = True
+
+    def on_screen_resume(self) -> None:
+        """Auto-dismiss if this modal was cancelled while buried in the stack."""
+        if self._responded:
+            with contextlib.suppress(Exception):
+                self.dismiss(None)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._responded:
+            return
+        self._responded = True
         approved = event.button.id == "approve"
         self.event_bus.publish(ToolConfirmationResponseEvent(request_id=self.request_id, approved=approved))
-        self.dismiss(approved)
+        with contextlib.suppress(Exception):
+            self.dismiss(approved)
 
     def action_dismiss_reject(self) -> None:
         """Handle escape key to reject."""
+        if self._responded:
+            return
+        self._responded = True
         self.event_bus.publish(ToolConfirmationResponseEvent(request_id=self.request_id, approved=False))
-        self.dismiss(False)
+        with contextlib.suppress(Exception):
+            self.dismiss(False)

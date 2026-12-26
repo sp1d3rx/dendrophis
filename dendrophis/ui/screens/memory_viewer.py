@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.markup import escape
@@ -35,6 +37,14 @@ PROJECT_LABEL_LENGTH = 24
 
 #: Seconds a Delete press stays armed for confirmation before disarming.
 DELETE_CONFIRM_SECONDS = 3.0
+
+
+class _DetailMode(StrEnum):
+    NONE = "none"
+    VIEWING = "viewing"
+    EDITING = "editing"
+    SAVING = "saving"
+    DELETING = "deleting"
 
 
 class MemoryCard(Button):
@@ -194,6 +204,8 @@ class MemoryViewerScreen(ModalScreen[None]):
         # and the arm is bound to the memory id it was armed for.
         self._delete_armed_timer: Timer | None = None
         self._delete_armed_memory_id: str | None = None
+        self._delete_armed: bool = False
+        self._detail_mode: _DetailMode = _DetailMode.NONE
 
     # ------------------------------------------------------------------
     # Composition
@@ -233,6 +245,17 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._refresh_scope_toggle_label()
         self.query_one("#memory-search", Input).focus()
         self._update_list("")
+
+    def on_unmount(self) -> None:
+        """Stop pending debounce and delete-arm timers when closing."""
+        if self._search_timer is not None:
+            self._search_timer.stop()
+            self._search_timer = None
+        if self._delete_armed_timer is not None:
+            self._delete_armed_timer.stop()
+            self._delete_armed_timer = None
+        self._delete_armed = False
+        self._delete_armed_memory_id = None
 
     # ------------------------------------------------------------------
     # Scope handling
@@ -450,6 +473,7 @@ class MemoryViewerScreen(ModalScreen[None]):
         # A stale arm belongs to the previous selection; disarm it so a second
         # Delete press cannot delete this (different) memory.
         self._disarm_delete(self.query_one("#detail-delete", Button))
+        self._detail_mode = _DetailMode.VIEWING
 
         self.query_one("#memory-detail-container", Vertical).remove_class("hidden")
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
@@ -495,7 +519,15 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     def _clear_detail(self) -> None:
         """Clear the detail panel and selection."""
+        with contextlib.suppress(Exception):
+            self._disarm_delete(self.query_one("#detail-delete", Button))
+        if self._delete_armed_timer is not None:
+            self._delete_armed_timer.stop()
+            self._delete_armed_timer = None
+        self._delete_armed = False
+        self._delete_armed_memory_id = None
         self._selected_memory_id = None
+        self._detail_mode = _DetailMode.NONE
         self.query_one("#detail-content", Static).update("")
         self.query_one("#memory-detail-container", Vertical).add_class("hidden")
         self._mark_selected_card(None)
@@ -555,9 +587,13 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     def _start_edit(self) -> None:
         """Switch the detail panel to edit mode."""
+        if self._detail_mode in (_DetailMode.SAVING, _DetailMode.DELETING):
+            return
         memory_item = self._selected_memory_from_store()
         if not memory_item:
             return
+        self._disarm_delete(self.query_one("#detail-delete", Button))
+        self._detail_mode = _DetailMode.EDITING
         self.query_one("#detail-view-panel", Vertical).add_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).remove_class("hidden")
         self.query_one("#edit-textarea", TextArea).text = memory_item.content
@@ -566,7 +602,7 @@ class MemoryViewerScreen(ModalScreen[None]):
 
     async def _save_edit(self) -> None:
         """Save edited memory content and tags off the UI event loop."""
-        if not self._selected_memory_id or not self._session.memory_store:
+        if self._detail_mode != _DetailMode.EDITING or not self._selected_memory_id or not self._session.memory_store:
             return
 
         memory_id = self._selected_memory_id
@@ -574,27 +610,35 @@ class MemoryViewerScreen(ModalScreen[None]):
         new_content = self.query_one("#edit-textarea", TextArea).text
         tags_input = self.query_one("#edit-tags", Input)
         new_tags = [tag.strip().lstrip("#") for tag in tags_input.value.split(",") if tag.strip()]
+        self._detail_mode = _DetailMode.SAVING
 
-        await asyncio.to_thread(memory_store.update_memory, memory_id, content=new_content, tags=new_tags)
-        # Tag edits can shift tag stats; keep bus consumers in sync off-loop.
-        await self._publish_stats_updated_async()
-        if not self.is_mounted:
-            return
+        try:
+            await asyncio.to_thread(memory_store.update_memory, memory_id, content=new_content, tags=new_tags)
+            # Tag edits can shift tag stats; keep bus consumers in sync off-loop.
+            await self._publish_stats_updated_async()
+            if not self.is_mounted:
+                return
 
-        self._update_list(self._effective_query())
-        updated_memory = await asyncio.to_thread(memory_store.get_memory, memory_id)
-        if not self.is_mounted:
-            return
-        if updated_memory is None:
-            # Deleted elsewhere between edit and save: drop out of the panel
-            # instead of stranding the user on stale content.
-            self._clear_detail()
-        else:
-            self._show_detail(updated_memory)
-        self.query_one("#memory-search", Input).focus()
+            self._update_list(self._effective_query())
+            updated_memory = await asyncio.to_thread(memory_store.get_memory, memory_id)
+            if not self.is_mounted:
+                return
+            if self._selected_memory_id == memory_id:
+                if updated_memory is None:
+                    # Deleted elsewhere between edit and save: drop out of the panel
+                    # instead of stranding the user on stale content.
+                    self._clear_detail()
+                else:
+                    self._show_detail(updated_memory)
+                self.query_one("#memory-search", Input).focus()
+        finally:
+            if self._detail_mode == _DetailMode.SAVING:
+                self._detail_mode = _DetailMode.EDITING if self._selected_memory_id == memory_id else self._detail_mode
 
     def _cancel_edit(self) -> None:
         """Cancel editing and restore detail view."""
+        if self._detail_mode == _DetailMode.SAVING:
+            return
         memory_item = self._selected_memory_from_store()
         self.query_one("#detail-view-panel", Vertical).remove_class("hidden")
         self.query_one("#detail-edit-panel", Vertical).add_class("hidden")
@@ -611,7 +655,11 @@ class MemoryViewerScreen(ModalScreen[None]):
         within DELETE_CONFIRM_SECONDS performs the delete. Any arm timer is
         stopped on both paths so no callback fires against a stale button.
         """
-        if not self._selected_memory_id or not self._session.memory_store:
+        if (
+            self._detail_mode in (_DetailMode.SAVING, _DetailMode.DELETING)
+            or not self._selected_memory_id
+            or not self._session.memory_store
+        ):
             return
 
         delete_button = self.query_one("#detail-delete", Button)
@@ -620,6 +668,7 @@ class MemoryViewerScreen(ModalScreen[None]):
                 self._delete_armed_timer.stop()
             delete_button.label = "Sure? Delete?"
             delete_button.add_class("danger")
+            self._delete_armed = True
             self._delete_armed_memory_id = self._selected_memory_id
             self._delete_armed_timer = self.set_timer(
                 DELETE_CONFIRM_SECONDS, lambda: self._disarm_delete(delete_button)
@@ -628,16 +677,22 @@ class MemoryViewerScreen(ModalScreen[None]):
         self._disarm_delete(delete_button)
 
         memory_id = self._selected_memory_id
-        await asyncio.to_thread(self._session.memory_store.delete_memory, memory_id)
-        # The store changed outside the memory tools; publish fresh stats so
-        # web bridge / stats consumers do not drift until the next tool save.
-        await self._publish_stats_updated_async()
-        if not self.is_mounted:
-            return
+        self._detail_mode = _DetailMode.DELETING
+        try:
+            await asyncio.to_thread(self._session.memory_store.delete_memory, memory_id)
+            # The store changed outside the memory tools; publish fresh stats so
+            # web bridge / stats consumers do not drift until the next tool save.
+            await self._publish_stats_updated_async()
+            if not self.is_mounted:
+                return
 
-        self._update_list("")
-        self._clear_detail()
-        self.query_one("#memory-search", Input).focus()
+            self._update_list(self._effective_query())
+            if self._selected_memory_id == memory_id:
+                self._clear_detail()
+                self.query_one("#memory-search", Input).focus()
+        finally:
+            if self._detail_mode == _DetailMode.DELETING:
+                self._detail_mode = _DetailMode.VIEWING if self._selected_memory_id else _DetailMode.NONE
 
     async def _publish_stats_updated_async(self) -> None:
         """Publish MemoryStatsUpdatedEvent off the UI event loop."""
@@ -658,8 +713,9 @@ class MemoryViewerScreen(ModalScreen[None]):
         within DELETE_CONFIRM_SECONDS changes the selection, and a second
         press must not delete the newly selected memory on the old arm.
         """
+        del delete_button
         return (
-            delete_button.label == "Sure? Delete?"
+            self._delete_armed
             and self._delete_armed_memory_id is not None
             and self._delete_armed_memory_id == self._selected_memory_id
         )
@@ -669,9 +725,10 @@ class MemoryViewerScreen(ModalScreen[None]):
         if self._delete_armed_timer is not None:
             self._delete_armed_timer.stop()
             self._delete_armed_timer = None
+        self._delete_armed = False
+        self._delete_armed_memory_id = None
         delete_button.label = "Delete"
         delete_button.remove_class("danger")
-        self._delete_armed_memory_id = None
 
     def _selected_memory_from_store(self) -> MemoryEntry | None:
         """Fetch the currently selected memory, or None if unavailable."""
@@ -704,8 +761,7 @@ class MemoryViewerScreen(ModalScreen[None]):
         screen and silently discard unsaved edits; cancel the edit instead so
         a second Escape is required to close.
         """
-        edit_panel = self.query_one("#detail-edit-panel", Vertical)
-        if not edit_panel.has_class("hidden"):
+        if self._detail_mode == _DetailMode.EDITING:
             self._cancel_edit()
             return
         self.dismiss()

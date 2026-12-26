@@ -15,11 +15,13 @@ Falls back to stdlib input when stdin is not a TTY.
 from __future__ import annotations
 
 import contextlib
+import enum
 import os
 import re
 import select
 import sys
 import termios
+import threading
 import tty
 from collections.abc import Callable
 from pathlib import Path
@@ -41,6 +43,83 @@ def _strip_ansi_markers(text: str) -> str:
     """Strip readline-style non-printing markers AND real CSI escape sequences
     (colors etc.) so ``len()`` yields the display column width of a prompt."""
     return _ANSI_ESCAPE_RE.sub("", text)
+
+
+_MAX_CSI_LENGTH = 16
+
+
+class _EscapeParserState(enum.Enum):
+    """Explicit state machine for incremental ANSI escape-sequence decoding."""
+
+    NORMAL = "normal"
+    ESC_SEEN = "esc_seen"
+    CSI = "csi"
+    SS3 = "ss3"
+
+
+class _EscapeSequenceParser:
+    """Decode single bytes into keys or complete escape sequences without trapping.
+
+    Terminals can deliver bytes of an arrow key across separate reads, so ESC
+    waits for the next byte. Unlike the previous ad-hoc list parser, any
+    unrecognized byte after ESC, any second ESC, Enter after ESC, or a
+    malformed/overlong CSI immediately resets back to ``NORMAL``.
+    """
+
+    def __init__(self) -> None:
+        self._state = _EscapeParserState.NORMAL
+        self._buffer: list[str] = []
+
+    @property
+    def state(self) -> _EscapeParserState:
+        return self._state
+
+    def _reset(self) -> None:
+        self._state = _EscapeParserState.NORMAL
+        self._buffer.clear()
+
+    def feed(self, char: str) -> tuple[str, str] | None:
+        """Feed one decoded character; returns ``(kind, payload)`` or ``None`` if pending."""
+        if self._state == _EscapeParserState.NORMAL:
+            if char == "\x1b":
+                self._state = _EscapeParserState.ESC_SEEN
+                self._buffer = [char]
+                return None
+            return ("key", char)
+
+        if self._state == _EscapeParserState.ESC_SEEN:
+            if char == "[":
+                self._state = _EscapeParserState.CSI
+                self._buffer.append(char)
+                return None
+            if char == "O":
+                self._state = _EscapeParserState.SS3
+                self._buffer.append(char)
+                return None
+            self._reset()
+            if char in ("\r", "\n", "\x1b"):
+                return ("lone_esc", "\x1b")
+            return ("ignored_esc", "\x1b" + char)
+
+        if self._state == _EscapeParserState.SS3:
+            sequence = "".join(self._buffer) + char
+            self._reset()
+            return ("sequence", sequence)
+
+        # CSI state: parameter/intermediate bytes are 0x20..0x3F; final byte is 0x40..0x7E (excluding '[').
+        char_code = ord(char)
+        if 0x20 <= char_code <= 0x3F and len(self._buffer) < _MAX_CSI_LENGTH:
+            self._buffer.append(char)
+            return None
+        if 0x40 <= char_code <= 0x7E and char != "[":
+            sequence = "".join(self._buffer) + char
+            self._reset()
+            return ("sequence", sequence)
+        partial_sequence = "".join(self._buffer)
+        self._reset()
+        if char in ("\r", "\n", "\x03", "\x04"):
+            return ("key", char)
+        return ("ignored_esc", partial_sequence + char)
 
 
 class LineEditor:
@@ -69,10 +148,10 @@ class LineEditor:
         self._history_draft = ""
         self._matches: list[str] = []
         self._match_root = ""
-        self._match_index = 0
         self._tab_count = 0
         self._last_tab_root = ""
         self._list_active = False
+        self._termios_lock = threading.Lock()
         self._active_fd: int | None = None
         self._saved_termios = None
         self._load_history()
@@ -188,7 +267,7 @@ class LineEditor:
 
     def _erase_list_line(self) -> None:
         if self._list_active:
-            self._write("\r\x1b[B\x1b[2K\r")  # move below, clear, back up
+            self._write("\r\x1b[B\x1b[2K\x1b[1A\r")  # move below, clear, move back up
             self._list_active = False
 
     # ── editing operations ──────────────────────────────────────────────────
@@ -225,6 +304,7 @@ class LineEditor:
         if new_cursor != self._cursor:
             self._cursor = new_cursor
             self._tab_count = 0
+            self._refresh_matches()
             self._redraw()
 
     def _kill_to_end(self) -> None:
@@ -286,7 +366,6 @@ class LineEditor:
         if self._tab_count == 0 or self._last_tab_root != token:
             self._last_tab_root = token
             self._tab_count = 1
-            self._match_index = 0
             common = self._matches[0]
             for match in self._matches[1:]:
                 while not match.startswith(common):
@@ -396,12 +475,15 @@ class LineEditor:
         """Restore the terminal when an in-flight read is abandoned (e.g. the
         double-Ctrl+C exit path cancels the read). The blocked worker thread
         will re-apply the same attributes idempotently if it ever wakes."""
-        if self._active_fd is None or self._saved_termios is None:
+        with self._termios_lock:
+            active_fd = self._active_fd
+            saved_termios = self._saved_termios
+            self._active_fd = None
+            self._saved_termios = None
+        if active_fd is None or saved_termios is None:
             return
         with contextlib.suppress(termios.error):
-            termios.tcsetattr(self._active_fd, termios.TCSADRAIN, self._saved_termios)
-        self._active_fd = None
-        self._saved_termios = None
+            termios.tcsetattr(active_fd, termios.TCSADRAIN, saved_termios)
 
     @staticmethod
     def _wait_for_input(stdin, fd: int, timeout: float) -> bool:
@@ -519,12 +601,13 @@ class LineEditor:
 
         fd = stdin.fileno()
         old_attrs = termios.tcgetattr(fd)
-        self._active_fd = fd
-        self._saved_termios = old_attrs
+        with self._termios_lock:
+            self._active_fd = fd
+            self._saved_termios = old_attrs
         try:
             tty.setcbreak(fd)
             _render()
-            escape_sequence: list[str] = []
+            parser = _EscapeSequenceParser()
             while True:
                 if not self._wait_for_input(stdin, fd, timeout=0.3):
                     continue
@@ -532,64 +615,50 @@ class LineEditor:
                 if not char:
                     self._write("\n")
                     return None
-                if escape_sequence:
-                    # Buffering an escape sequence. Terminals may deliver the
-                    # bytes of one keypress in separate reads, so never infer
-                    # a lone ESC from timing; only Enter (while pending) or a
-                    # completed sequence acts.
-                    if char in ("\r", "\n"):
-                        # Enter while a sequence is pending: lone ESC press.
-                        self._write("\n")
-                        return None
-                    escape_sequence.append(char)
-                    sequence = "".join(escape_sequence)
-                    if len(sequence) == 3 and sequence[1] == "O":
-                        complete = True
-                    elif sequence[1] == "[":
-                        complete = "\x40" <= char <= "\x7e" and char != "["
-                    else:
-                        complete = False
-                    if not complete:
-                        continue
-                    escape_sequence = []
-                    if sequence in ("\x1b[A", "\x1bOA"):
+                parsed = parser.feed(char)
+                if parsed is None:
+                    continue
+                event_kind, payload = parsed
+                if event_kind == "lone_esc":
+                    self._write("\n")
+                    return None
+                if event_kind == "ignored_esc":
+                    continue
+                if event_kind == "sequence":
+                    if payload in ("\x1b[A", "\x1bOA", "\x1b[Z"):
                         highlighted = (highlighted - 1) % total
                         _render()
-                    elif sequence in ("\x1b[B", "\x1bOB"):
+                    elif payload in ("\x1b[B", "\x1bOB"):
                         highlighted = (highlighted + 1) % total
                         _render()
-                    elif sequence == "\x1b[Z":  # Shift+Tab
-                        highlighted = (highlighted - 1) % total
-                        _render()
-                    # Unrecognized sequence (Alt-chord, etc.): ignore it.
                     continue
-                if char == "\x1b":
-                    escape_sequence = [char]
-                    continue
-                if char in ("\r", "\n"):
+                if payload in ("\r", "\n"):
                     self._write("\n")
                     if highlighted == total - 1 and cancel_label is not None:
                         return None
                     return entries[highlighted]
-                if char in ("\x03", "\x04", "q", "Q"):
+                if payload in ("\x03", "\x04", "q", "Q"):
                     self._write("\n")
                     return None
-                if char.isdigit():
-                    choice_number = int(char)
+                if payload.isdigit():
+                    choice_number = int(payload)
                     if 1 <= choice_number <= total:
                         highlighted = choice_number - 1
                         _render()
-                elif char in ("j", "J"):
+                elif payload in ("j", "J"):
                     highlighted = (highlighted + 1) % total
                     _render()
-                elif char in ("k", "K"):
+                elif payload in ("k", "K"):
                     highlighted = (highlighted - 1) % total
                     _render()
                 # Any other printable char: ignore.
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-            self._active_fd = None
-            self._saved_termios = None
+            with contextlib.suppress(termios.error):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            with self._termios_lock:
+                if self._active_fd == fd:
+                    self._active_fd = None
+                    self._saved_termios = None
 
     def read_line(self, prompt: str) -> str:
         """Read one line in cbreak mode. Returns the finished line (no newline)."""
@@ -609,12 +678,13 @@ class LineEditor:
 
         fd = stdin.fileno()
         old_attrs = termios.tcgetattr(fd)
-        self._active_fd = fd
-        self._saved_termios = old_attrs
+        with self._termios_lock:
+            self._active_fd = fd
+            self._saved_termios = old_attrs
         try:
             tty.setcbreak(fd)
             self._write(self._prompt)
-            escape_sequence: list[str] = []  # chars collected after ESC
+            parser = _EscapeSequenceParser()
             while True:
                 char = self._read_key_byte(fd, stdin)
                 if not char:
@@ -622,34 +692,26 @@ class LineEditor:
                     if not self._buffer:
                         raise EOFError
                     return "".join(self._buffer)
-                if escape_sequence:
-                    escape_sequence.append(char)
-                    sequence = "".join(escape_sequence)
-                    # ESC O + single letter (SS3: arrows); ESC [ + parameter/
-                    # intermediate bytes, then a final byte @-~ excluding the
-                    # CSI introducer '[' (0x5B) itself.
-                    if len(sequence) == 3 and sequence[1] == "O":
-                        complete = True
-                    elif sequence[1] == "[":
-                        complete = "\x40" <= char <= "\x7e" and char != "["
-                    else:
-                        complete = False
-                    if not complete:
-                        continue
-                    escape_sequence = []
-                    if not self._handle_key(sequence[-1], sequence[1:]):
+                parsed = parser.feed(char)
+                if parsed is None:
+                    continue
+                event_kind, payload = parsed
+                if event_kind in ("lone_esc", "ignored_esc"):
+                    continue
+                if event_kind == "sequence":
+                    if not self._handle_key(payload[-1], payload[1:]):
                         if self._eof_seen:
                             raise EOFError
                         return "".join(self._buffer)
                     continue
-                if char == "\x1b":
-                    escape_sequence = [char]
-                    continue
-                if not self._handle_key(char, None):
+                if not self._handle_key(payload, None):
                     if self._eof_seen:
                         raise EOFError
                     return "".join(self._buffer)
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-            self._active_fd = None
-            self._saved_termios = None
+            with contextlib.suppress(termios.error):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            with self._termios_lock:
+                if self._active_fd == fd:
+                    self._active_fd = None
+                    self._saved_termios = None

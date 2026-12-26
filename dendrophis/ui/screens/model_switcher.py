@@ -145,10 +145,12 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
             await self._session.fetch_models()
             if was_mounted and not self.is_mounted:
                 return
+            previous_model = self._highlighted_model()
+            previous_model_id = getattr(previous_model, "id", None)
             self._all_models = [model_info for model_info in self._session.models if model_info.is_text_generation]
             status.update(f"Loaded {len(self._all_models)} text models.")
             raw_filter = self.query_one("#model-search", Input).value
-            self._update_list(raw_filter if isinstance(raw_filter, str) else "")
+            self._update_list(raw_filter if isinstance(raw_filter, str) else "", keep_highlight_id=previous_model_id)
         except Exception as model_fetch_error:
             logger.error("Error loading models: %s", model_fetch_error, exc_info=True)
             if not was_mounted or self.is_mounted:
@@ -213,8 +215,9 @@ class ModelSwitcherScreen(ModalScreen[tuple[str, bool]]):
                 )
             option_list.highlighted = highlight_index
         else:
-            status = self.query_one("#switcher-status", Label)
-            status.update(f"No text models match {filter_text!r}." if filter_text else "No text models available.")
+            if not self._is_loading:
+                status = self.query_one("#switcher-status", Label)
+                status.update(f"No text models match {filter_text!r}." if filter_text else "No text models available.")
         self._sync_action_buttons()
 
     def _highlighted_model(self) -> object | None:

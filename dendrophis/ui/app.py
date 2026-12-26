@@ -78,6 +78,7 @@ class DendrophisApp(App):
         self._debug_log_screen: DebugLogScreen | None = None
         self._main_screen: MainScreen | None = None
         self._debug_widget = None
+        self._auth_prompt_open: bool = False
         self._calibration_prompted_models: set[str] = set()
 
     def _on_debug_log(self, message: str) -> None:
@@ -144,7 +145,7 @@ class DendrophisApp(App):
         # Setup and start Web Observability Interface if enabled
         if self._enable_web:
             try:
-                from dendrophis.web import EventBridge, WebObservabilityServer
+                from dendrophis.web import EventBridge, WebObservabilityServer, llm_settings_snapshot
 
                 self._web_bridge = EventBridge(
                     history_size=200,
@@ -152,8 +153,10 @@ class DendrophisApp(App):
                     context_limit=self._session.config.llm.context_limit,
                 )
                 self._web_bridge.attach_event_bus(self._event_bus)
+                self._web_bridge.set_settings_provider(lambda: llm_settings_snapshot(self._session.config.llm))
+                self._web_bridge.set_config_session(self._session)
                 self._web_server = WebObservabilityServer(
-                    bridge=self._web_bridge, host="127.0.0.1", port=self._web_port
+                    bridge=self._web_bridge, host="127.0.0.1", port=self._web_port, on_quit=self.exit
                 )
                 self._web_server.start_background()
                 self.notify(
@@ -170,6 +173,7 @@ class DendrophisApp(App):
         if not self._session.config.llm.api_key:
             from dendrophis.ui.screens.api_key_prompt import ApiKeyPromptScreen
 
+            self._auth_prompt_open = True
             self.push_screen(ApiKeyPromptScreen(self._session), self._on_key_provided)
         else:
             self.run_worker(self._session.fetch_models())
@@ -226,11 +230,22 @@ class DendrophisApp(App):
         from dendrophis.ui.screens.api_key_prompt import ApiKeyPromptScreen
 
         def _on_key_updated(_key: str) -> None:
+            self._auth_prompt_open = False
             self.run_worker(self._session.fetch_models())
 
-        self.call_later(self.push_screen, ApiKeyPromptScreen(self._session), _on_key_updated)
+        def _open_auth_prompt() -> None:
+            screen_stack = getattr(self, "screen_stack", ())
+            if self._auth_prompt_open or any(
+                isinstance(stack_screen, ApiKeyPromptScreen) for stack_screen in screen_stack
+            ):
+                return
+            self._auth_prompt_open = True
+            self.push_screen(ApiKeyPromptScreen(self._session), _on_key_updated)
+
+        self.call_later(_open_auth_prompt)
 
     def _on_key_provided(self, _key: str) -> None:
+        self._auth_prompt_open = False
         self.run_worker(self._session.fetch_models())
         self._push_main_screen()
 
@@ -283,14 +298,24 @@ class DendrophisApp(App):
 
     def action_toggle_debug_log(self) -> None:
         """Toggle the debug log window."""
-        if self._debug_log_screen is None:
-            self._debug_log_screen = DebugLogScreen()
-            self.push_screen(self._debug_log_screen)
-        else:
+        if self._debug_log_screen is not None and not self._debug_log_screen.is_mounted:
             self._debug_log_screen = None
-            # Close the top screen if it's the debug log
+        if self._debug_log_screen is None:
+            debug_screen = DebugLogScreen()
+            self._debug_log_screen = debug_screen
+
+            def _on_debug_dismiss(_result: object = None) -> None:
+                if self._debug_log_screen is debug_screen:
+                    self._debug_log_screen = None
+
+            self.push_screen(debug_screen, _on_debug_dismiss)
+        else:
+            active_debug = self._debug_log_screen
+            self._debug_log_screen = None
             if isinstance(self.screen, DebugLogScreen):
                 self.pop_screen()
+            elif active_debug.is_mounted:
+                active_debug.dismiss()
 
     def _apply_colors(self) -> None:
         """Activate the theme named by ``ui.theme``.

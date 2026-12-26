@@ -10,6 +10,7 @@ import json
 import signal
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,7 @@ from dendrophis.events import (
     ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
     ToolConfirmationResponseEvent,
+    ToolExecutionFinishedEvent,
     ToolExecutionStartedEvent,
     ToolResultEvent,
     WriteApprovalEvent,
@@ -126,6 +128,11 @@ class _StreamState:
     def begin_turn(self) -> None:
         self.mode = _StreamMode.IDLE
         self.had_activity_before_text = False
+        self.thought_started_at = 0.0
+        self.thought_preview_chars = ""
+        self.last_thought_update_at = 0.0
+        self.pending_reasoning_newlines = 0
+        self.deferred_midline_reasoning.clear()
 
     def enter_reasoning(self) -> None:
         self.mode = _StreamMode.REASONING
@@ -188,7 +195,8 @@ class AnsiApp(AnsiCommands):
         )
 
         self._approval_lock = asyncio.Lock()
-        self._cancelled_confirmation_ids: set[str] = set()
+        self._cancelled_confirmation_ids: deque[str] = deque(maxlen=64)
+        self._active_approval_request_id: str | None = None
         self._startup_info_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._tag_filter = _StreamTagFilter()
@@ -299,9 +307,17 @@ class AnsiApp(AnsiCommands):
             self._remove_sigint_handler(running_loop)
             await self._shutdown()
 
+    def _request_web_quit(self) -> None:
+        """Quit request from the web UI quit button: same path as double Ctrl+C."""
+        self._should_exit = True
+        self._reader.abort()
+        if self._pending_read_task is not None and not self._pending_read_task.done():
+            self._pending_read_task.cancel()
+
     def _install_sigint_handler(self, running_loop: asyncio.AbstractEventLoop) -> None:
         def _handle_sigint() -> None:
             if self._streaming or self._session.is_streaming():
+                self._streaming = False
                 self._session.cancel_streaming()
                 self._close_active_stream_block()
                 self._in_flight_tools.clear()
@@ -346,7 +362,7 @@ class AnsiApp(AnsiCommands):
 
         if self._enable_web:
             try:
-                from dendrophis.web import EventBridge, WebObservabilityServer
+                from dendrophis.web import EventBridge, WebObservabilityServer, llm_settings_snapshot
 
                 self._web_bridge = EventBridge(
                     history_size=200,
@@ -354,10 +370,13 @@ class AnsiApp(AnsiCommands):
                     context_limit=self._session.config.llm.context_limit,
                 )
                 self._web_bridge.attach_event_bus(self._event_bus)
+                self._web_bridge.set_settings_provider(lambda: llm_settings_snapshot(self._session.config.llm))
+                self._web_bridge.set_config_session(self._session)
                 self._web_server = WebObservabilityServer(
                     bridge=self._web_bridge,
                     host="127.0.0.1",
                     port=self._web_port,
+                    on_quit=self._request_web_quit,
                 )
                 self._web_server.start_background()
                 self._info(f"Web observability running at http://localhost:{self._web_port}")
@@ -511,10 +530,10 @@ class AnsiApp(AnsiCommands):
             finally:
                 self._pending_read_task = None
 
+            # Any completed prompt submission/empty Enter disarms the pending second-Ctrl+C exit.
+            self._sigint_pending = False
             stripped_input = raw_input.strip()
             if not stripped_input:
-                # Empty Enter resets the pending second-Ctrl+C exit state.
-                self._sigint_pending = False
                 continue
 
             if stripped_input.startswith("/"):
@@ -531,6 +550,7 @@ class AnsiApp(AnsiCommands):
             try:
                 await self._session.send_message(stripped_input)
             except KeyboardInterrupt:
+                self._streaming = False
                 self._session.cancel_streaming()
                 self._close_active_stream_block()
                 self._in_flight_tools.clear()
@@ -583,6 +603,13 @@ class AnsiApp(AnsiCommands):
                 if self._show_thoughts:
                     for deferred_chunk in deferred_chunks:
                         self._emit_reasoning_chunk(deferred_chunk)
+                    if stream_state.mode is _StreamMode.REASONING:
+                        self._write(RESET)
+                        self._ensure_newline()
+                        stream_state.pending_reasoning_newlines = 0
+                        stream_state.thought_preview_chars = ""
+                        stream_state.mode = _StreamMode.IDLE
+                        stream_state.mark_activity()
 
     def _emit_reasoning_chunk(self, chunk: str) -> None:
         if not chunk:
@@ -760,6 +787,25 @@ class AnsiApp(AnsiCommands):
         if self._in_flight_tools:
             self._render_in_flight_tools_transient()
 
+    @listen
+    def _on_tool_execution_finished(self, event: ToolExecutionFinishedEvent) -> None:
+        """Remove failed tools that may never emit a matching ToolResultEvent."""
+        if event.success:
+            return
+        if event.tool_call_id:
+            for item_index, (_, _, running_call_id) in enumerate(self._in_flight_tools):
+                if running_call_id == event.tool_call_id:
+                    self._in_flight_tools.pop(item_index)
+                    break
+            else:
+                self._pop_newest_in_flight_tool(event.tool_name, "")
+        else:
+            self._pop_newest_in_flight_tool(event.tool_name, "")
+        if self._in_flight_tools:
+            self._render_in_flight_tools_transient()
+        else:
+            self._clear_transient()
+
     def _pop_newest_in_flight_tool(self, tool_name: str, arg_summary: str) -> None:
         """Fallback pairing for legacy events without tool_call_id: newest exact match, then name."""
         for item_index in range(len(self._in_flight_tools) - 1, -1, -1):
@@ -843,9 +889,23 @@ class AnsiApp(AnsiCommands):
             return False
         return answer in ("y", "yes")
 
+    def _record_cancelled_confirmation(self, request_id: str) -> None:
+        if request_id not in self._cancelled_confirmation_ids:
+            self._cancelled_confirmation_ids.append(request_id)
+
+    def _consume_cancelled_confirmation(self, request_id: str | None) -> bool:
+        if request_id is None:
+            return False
+        if request_id in self._cancelled_confirmation_ids:
+            self._cancelled_confirmation_ids.remove(request_id)
+            return True
+        return False
+
     @listen
     def _on_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
-        self._cancelled_confirmation_ids.add(event.request_id)
+        self._record_cancelled_confirmation(event.request_id)
+        if self._active_approval_request_id == event.request_id:
+            self._reader.abort()
 
     async def _request_approval(
         self,
@@ -865,47 +925,49 @@ class AnsiApp(AnsiCommands):
         transient-line handling, and response publishing can never drift between
         tool/edit/write/append/exec proposals.
         """
-        if request_id is not None and request_id in self._cancelled_confirmation_ids:
-            self._cancelled_confirmation_ids.discard(request_id)
+        if self._consume_cancelled_confirmation(request_id):
             return
         async with self._approval_lock:
-            if request_id is not None and request_id in self._cancelled_confirmation_ids:
-                self._cancelled_confirmation_ids.discard(request_id)
+            if self._consume_cancelled_confirmation(request_id):
                 return
-            self._close_active_stream_block()
-            self._clear_transient()
-            self._writeln(f"\n{YELLOW}{BOLD}{title}:{RESET} {CYAN}{subtitle}{RESET}")
-            render_syntax_block(body_text, lexer_name, self._out, line_numbers=show_line_numbers)
-            approved = await self._ask_yes_no(prompt_label)
+            self._active_approval_request_id = request_id
+            try:
+                self._close_active_stream_block()
+                self._clear_transient()
+                self._writeln(f"\n{YELLOW}{BOLD}{title}:{RESET} {CYAN}{subtitle}{RESET}")
+                render_syntax_block(body_text, lexer_name, self._out, line_numbers=show_line_numbers)
+                approved = await self._ask_yes_no(prompt_label)
+            finally:
+                self._active_approval_request_id = None
             self._render_in_flight_tools_transient()
-            if request_id is not None and request_id in self._cancelled_confirmation_ids:
-                self._cancelled_confirmation_ids.discard(request_id)
+            if self._consume_cancelled_confirmation(request_id):
                 return
             self._event_bus.publish(response_factory(approved))
 
     @listen
     async def _on_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
-        if event.request_id in self._cancelled_confirmation_ids:
-            self._cancelled_confirmation_ids.discard(event.request_id)
+        if self._consume_cancelled_confirmation(event.request_id):
             return
         async with self._approval_lock:
-            if event.request_id in self._cancelled_confirmation_ids:
-                self._cancelled_confirmation_ids.discard(event.request_id)
+            if self._consume_cancelled_confirmation(event.request_id):
                 return
-            self._close_active_stream_block()
-            self._clear_transient()
-            reason = event.reason or explain_confirmation(self._session.config, event.tool_name, event.arguments)
-            self._writeln(f"\n{YELLOW}{BOLD}Tool Approval Required:{RESET} {CYAN}{event.tool_name}{RESET}")
-            if reason:
-                self._writeln(f"{DIM}Why: {reason}{RESET}")
+            self._active_approval_request_id = event.request_id
+            try:
+                self._close_active_stream_block()
+                self._clear_transient()
+                reason = event.reason or explain_confirmation(self._session.config, event.tool_name, event.arguments)
+                self._writeln(f"\n{YELLOW}{BOLD}Tool Approval Required:{RESET} {CYAN}{event.tool_name}{RESET}")
+                if reason:
+                    self._writeln(f"{DIM}Why: {reason}{RESET}")
 
-            preview_body, lexer_name = tool_confirmation_preview(event.tool_name, event.arguments)
+                preview_body, lexer_name = tool_confirmation_preview(event.tool_name, event.arguments)
 
-            render_syntax_block(preview_body[:4000], lexer_name, self._out, line_numbers=True)
-            approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
+                render_syntax_block(preview_body[:4000], lexer_name, self._out, line_numbers=True)
+                approved = await self._ask_yes_no(f"Approve {event.tool_name}? [y/N]: ")
+            finally:
+                self._active_approval_request_id = None
             self._render_in_flight_tools_transient()
-            if event.request_id in self._cancelled_confirmation_ids:
-                self._cancelled_confirmation_ids.discard(event.request_id)
+            if self._consume_cancelled_confirmation(event.request_id):
                 return
             self._event_bus.publish(ToolConfirmationResponseEvent(request_id=event.request_id, approved=approved))
 
@@ -959,40 +1021,43 @@ class AnsiApp(AnsiCommands):
 
     @listen
     async def _on_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
-        if event.request_id in self._cancelled_confirmation_ids:
-            self._cancelled_confirmation_ids.discard(event.request_id)
+        if self._consume_cancelled_confirmation(event.request_id):
             return
         async with self._approval_lock:
-            if event.request_id in self._cancelled_confirmation_ids:
-                self._cancelled_confirmation_ids.discard(event.request_id)
+            if self._consume_cancelled_confirmation(event.request_id):
                 return
-            self._close_active_stream_block()
-            self._clear_transient()
+            self._active_approval_request_id = event.request_id
+            try:
+                self._close_active_stream_block()
+                self._clear_transient()
 
-            selected_option: str | None = None
-            menu_active = bool(getattr(sys.stdin, "isatty", lambda: False)())
-            menu_choice: str | None = None
-            if menu_active:
-                menu_choice = await self._reader.read_choice(f"{BOLD}{CYAN}? {event.question}{RESET}", event.options)
-            if menu_choice is not None:
-                selected_option = menu_choice
-            else:
-                # Non-TTY stdin, or Escape dismissed the arrow menu:
-                # fall back to the plain numbered prompt.
-                self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
-                for option_index, option_text in enumerate(event.options, start=1):
-                    self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
-                self._writeln(f"  {DIM}0. Cancel{RESET}")
-                try:
-                    raw_choice = (await self._reader.read_line(f"Select [1-{len(event.options)}, 0=cancel]: ")).strip()
-                    if raw_choice and raw_choice != "0":
-                        choice_number = int(raw_choice)
-                        if 1 <= choice_number <= len(event.options):
-                            selected_option = event.options[choice_number - 1]
-                except (ValueError, EOFError, KeyboardInterrupt):
-                    selected_option = None
+                selected_option: str | None = None
+                if self._reader.supports_choice_menu():
+                    selected_option = await self._reader.read_choice(
+                        f"{BOLD}{CYAN}? {event.question}{RESET}", event.options
+                    )
+                else:
+                    # Non-TTY stdin or injected input_fn: use plain numbered prompt.
+                    self._writeln(f"\n{BOLD}{CYAN}? {event.question}{RESET}")
+                    for option_index, option_text in enumerate(event.options, start=1):
+                        self._writeln(f"  {BOLD}{option_index}.{RESET} {option_text}")
+                    self._writeln(f"  {DIM}0. Cancel{RESET}")
+                    try:
+                        raw_choice = (
+                            await self._reader.read_line(f"Select [1-{len(event.options)}, 0=cancel]: ")
+                        ).strip()
+                        if raw_choice and raw_choice != "0":
+                            choice_number = int(raw_choice)
+                            if 1 <= choice_number <= len(event.options):
+                                selected_option = event.options[choice_number - 1]
+                    except (ValueError, EOFError, KeyboardInterrupt):
+                        selected_option = None
+            finally:
+                self._active_approval_request_id = None
 
             self._render_in_flight_tools_transient()
+            if self._consume_cancelled_confirmation(event.request_id):
+                return
             self._event_bus.publish(
                 MultipleChoiceResponseEvent(request_id=event.request_id, selected_option=selected_option)
             )

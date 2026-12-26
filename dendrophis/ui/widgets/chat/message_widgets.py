@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
@@ -149,6 +150,7 @@ class ThoughtBubble(VerticalScroll):
         self._streaming = False
         self._full_text_synced = False
         self._flush_pending = False
+        self._flush_timer: Any = None
         # Last header markup written to #thought-header, so a flush that does
         # not change the header text skips the repaint instead of re-rendering
         # the same line every 0.1s while the bubble grows.
@@ -238,7 +240,17 @@ class ThoughtBubble(VerticalScroll):
         tail_chunks.reverse()
         return "".join(tail_chunks)[-self._STREAMING_TAIL_CHARS :]
 
+    def _cancel_flush_timer(self) -> None:
+        if self._flush_timer is not None:
+            self._flush_timer.stop()
+            self._flush_timer = None
+        self._flush_pending = False
+
+    def on_unmount(self) -> None:
+        self._cancel_flush_timer()
+
     def _flush_thought(self) -> None:
+        self._flush_timer = None
         self._flush_pending = False
         if not self.is_mounted or not self._parts:
             return
@@ -253,7 +265,10 @@ class ThoughtBubble(VerticalScroll):
         was_hidden = self.styles.display != "block"
         self.styles.display = "block"
         if not self._collapsed:
-            self._set_header("🧠 [bold]Thinking...[/bold]")
+            if self._streaming:
+                self._set_header("🧠 [bold]Thinking...[/bold]")
+            else:
+                self._set_header("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
             body = self.query_one("#thought-text", Static)
             body.styles.display = "block"
             body.update(rendered_text)
@@ -295,7 +310,7 @@ class ThoughtBubble(VerticalScroll):
 
         if not self._flush_pending:
             self._flush_pending = True
-            self.set_timer(0.10, self._flush_thought)
+            self._flush_timer = self.set_timer(0.10, self._flush_thought)
 
     def collapse(self) -> None:
         """Collapse the thought bubble after thinking finishes.
@@ -308,6 +323,7 @@ class ThoughtBubble(VerticalScroll):
         mount.
         """
         self._streaming = False
+        self._cancel_flush_timer()
         self._flush_thought()
         was_expanded = not self._collapsed
         self._collapsed = True
@@ -319,6 +335,7 @@ class ThoughtBubble(VerticalScroll):
     def on_click(self) -> None:
         """Toggle collapsed/expanded state on click."""
         self._streaming = False
+        self._cancel_flush_timer()
         self._collapsed = not self._collapsed
         if not self._collapsed and not self._full_text_synced and self.is_mounted and self._parts:
             self.query_one("#thought-text", Static).update("".join(self._parts))

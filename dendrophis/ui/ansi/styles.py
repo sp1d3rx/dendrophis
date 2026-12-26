@@ -328,6 +328,8 @@ class AnsiMarkdownStreamer:
     def flush(self) -> str:
         """Flush any remaining partial line at the end of a stream segment."""
         if not self._line_buf:
+            self._line_prefix_resolved = False
+            self._fence_lang = ""
             return ""
         if not self._enabled:
             remainder = self._line_buf
@@ -336,14 +338,16 @@ class AnsiMarkdownStreamer:
 
         trailing_line = self._line_buf
         self._line_buf = ""
+        was_prefix_resolved = self._line_prefix_resolved
+        self._line_prefix_resolved = False
+        self._fence_lang = ""
         if self._in_fence:
             self._in_fence = False
             if trailing_line.strip().startswith("```"):
                 return f"{DIM}  ──────────{RESET}"
             return f"{CYAN}{trailing_line}{RESET}"
 
-        if not self._line_prefix_resolved:
-            self._line_prefix_resolved = True
+        if not was_prefix_resolved:
             return self._format_prose_line(trailing_line)
         return _style_inline_markdown(trailing_line)
 
@@ -355,7 +359,9 @@ class AnsiMarkdownStreamer:
             # Wait if the line might still become a code fence, heading, or bullet
             if not stripped:
                 return ""
-            if stripped.startswith(("`", "#")):
+            if stripped in ("`", "``") or stripped.startswith("```"):
+                return ""
+            if (len(stripped) <= 6 and set(stripped) == {"#"}) or re.match(r"^#{1,6}\s", stripped):
                 return ""
             if stripped in ("-", "*") or (len(stripped) >= 2 and stripped[0] in "-*" and stripped[1] == " "):
                 if len(stripped) < 3:

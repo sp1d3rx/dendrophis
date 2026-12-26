@@ -214,63 +214,112 @@ class AssistantMessage(Vertical):
 
         char_index = 0
         while char_index < len(text):
-            # Update code state by scanning from current position
+            # Always check think-tag state before scanning for backticks so code
+            # inside <think>...</think> never leaks into visible prose.
+            if self._in_think_tag:
+                remaining_think = text[char_index:]
+                close_pos, close_tag = _find_earliest_tag(remaining_think, _CLOSE_TAGS)
+                if close_tag:
+                    if close_pos:
+                        self._route_reasoning(remaining_think[:close_pos])
+                    self._in_think_tag = False
+                    char_index += close_pos + len(close_tag)
+                    continue
+                buffered = self._try_buffer_partial(remaining_think, _CLOSE_TAGS, self._route_reasoning)
+                if not buffered:
+                    self._route_reasoning(remaining_think)
+                break
+
             if code_state is None:
-                # Look for backticks
+                remaining_slice = text[char_index:]
                 inline_bt = text.find("`", char_index)
-                block_bt = text.find("```", char_index)
+                tag_pos, matched_open_tag = _find_earliest_tag(remaining_slice, _ALL_OPEN_TAGS)
+                tag_abs_pos = char_index + tag_pos if matched_open_tag else len(text)
 
-                # Find which comes first
-                next_bt = -1
-                if inline_bt != -1 and block_bt != -1:
-                    next_bt = min(inline_bt, block_bt)
-                elif inline_bt != -1:
-                    next_bt = inline_bt
-                elif block_bt != -1:
-                    next_bt = block_bt
-
-                if next_bt == -1:
-                    # No more backticks, process rest of text normally
-                    self._process_text_segment(text[char_index:], code_state)
+                if matched_open_tag and (inline_bt == -1 or tag_abs_pos < inline_bt):
+                    if tag_pos > 0:
+                        self._process_normal_text(remaining_slice[:tag_pos])
+                        if self._pending_buf:
+                            self._pending_buf += remaining_slice[tag_pos:]
+                            break
+                    if matched_open_tag in _OPEN_TAGS:
+                        self._in_think_tag = True
+                        char_index = tag_abs_pos + len(matched_open_tag)
+                        continue
+                    associated_close_tag = ""
+                    for open_tag, close_tag, _ in _TAG_CONFIG:
+                        if open_tag == matched_open_tag:
+                            associated_close_tag = close_tag
+                            break
+                    tool_end_pos = text.find(associated_close_tag, tag_abs_pos + len(matched_open_tag))
+                    if tool_end_pos != -1:
+                        char_index = tool_end_pos + len(associated_close_tag)
+                        continue
+                    self._pending_buf = text[tag_abs_pos:]
                     break
 
-                # Process text before backtick
-                if next_bt > char_index:
-                    self._process_text_segment(text[char_index:next_bt], code_state)
+                if inline_bt == -1:
+                    self._process_normal_text(remaining_slice)
+                    break
 
-                # Enter code state
-                if next_bt == block_bt:
+                if inline_bt > char_index:
+                    self._process_normal_text(text[char_index:inline_bt])
+                    if self._pending_buf:
+                        self._pending_buf += text[inline_bt:]
+                        break
+
+                tick_run = 0
+                while inline_bt + tick_run < len(text) and text[inline_bt + tick_run] == "`":
+                    tick_run += 1
+                # Buffer trailing 1-2 backticks so a split ``` fence across chunks
+                # does not mistakenly enter inline-code state.
+                if inline_bt + tick_run == len(text) and tick_run < 3:
+                    self._pending_buf = text[inline_bt:]
+                    break
+
+                if tick_run >= 3:
                     code_state = "```"
                     self._route_text("```")
-                    char_index = next_bt + 3
+                    char_index = inline_bt + 3
                 else:
                     code_state = "`"
                     self._route_text("`")
-                    char_index = next_bt + 1
+                    char_index = inline_bt + 1
 
             elif code_state == "`":
-                # Look for closing inline backtick
                 close_bt = text.find("`", char_index)
-                if close_bt == -1:
-                    # Still in inline code, emit rest as text
+                newline_pos = text.find("\n", char_index)
+                if newline_pos != -1 and (close_bt == -1 or newline_pos < close_bt):
+                    # Unclosed inline backtick resets on newline so tag parsing recovers.
+                    self._route_text(text[char_index : newline_pos + 1])
+                    code_state = None
+                    char_index = newline_pos + 1
+                elif close_bt != -1:
+                    self._route_text(text[char_index : close_bt + 1])
+                    code_state = None
+                    char_index = close_bt + 1
+                else:
                     self._route_text(text[char_index:])
                     break
-                # Emit code content as text
-                self._route_text(text[char_index : close_bt + 1])
-                code_state = None
-                char_index = close_bt + 1
 
             elif code_state == "```":
-                # Look for closing code block
                 close_bt = text.find("```", char_index)
-                if close_bt == -1:
-                    # Still in code block, emit rest as text
-                    self._route_text(text[char_index:])
+                if close_bt != -1:
+                    self._route_text(text[char_index : close_bt + 3])
+                    code_state = None
+                    char_index = close_bt + 3
+                else:
+                    trailing_ticks = 0
+                    while trailing_ticks < len(text) - char_index and text[len(text) - 1 - trailing_ticks] == "`":
+                        trailing_ticks += 1
+                    if 0 < trailing_ticks < 3:
+                        split_at = len(text) - trailing_ticks
+                        if split_at > char_index:
+                            self._route_text(text[char_index:split_at])
+                        self._pending_buf = text[split_at:]
+                    else:
+                        self._route_text(text[char_index:])
                     break
-                # Emit code content as text
-                self._route_text(text[char_index : close_bt + 3])
-                code_state = None
-                char_index = close_bt + 3
 
         self._code_state = code_state
 
@@ -589,7 +638,15 @@ class AssistantMessage(Vertical):
             # once here, at turn end.
             swapped_current = False
             for index, segment in enumerate(self._markdown_segments):
-                if not isinstance(segment, Static) or segment.parent is None:
+                if not isinstance(segment, Static):
+                    continue
+                if segment.parent is None:
+                    if segment is self._markdown and remaining_text and self.is_attached:
+                        markdown_widget = CustomMarkdown(remaining_text)
+                        await self.mount(markdown_widget)
+                        self._markdown_segments[index] = markdown_widget
+                        self._markdown = markdown_widget
+                        swapped_current = True
                     continue
                 if segment is self._markdown:
                     source = remaining_text
@@ -653,23 +710,29 @@ class AssistantMessage(Vertical):
 
         # Flush any buffered partial tag text before finalizing
         if self._pending_buf:
-            is_tag_content = (
-                self._pending_buf.startswith("<tool_call>")
-                or self._pending_buf.startswith("<tool_call|>")
-                or any(known_tag.startswith(self._pending_buf) for known_tag in _ALL_KNOWN_TAGS)
-            )
-            if not is_tag_content:
-                if was_thinking:
-                    self._route_reasoning(self._pending_buf)
-                else:
-                    self._route_text(self._pending_buf)
+            pending_text = self._pending_buf
             self._pending_buf = ""
+            if pending_text.startswith("<tool_call>") or pending_text.startswith("<tool_call|>"):
+                tag_length = len("<tool_call|>") if pending_text.startswith("<tool_call|>") else len("<tool_call>")
+                tool_body = pending_text[tag_length:].lstrip()
+                # Suppress only truncated JSON tool-call payloads; preserve plain prose mentions.
+                if not tool_body.startswith("{"):
+                    self._route_text(pending_text)
+            else:
+                is_known_tag_prefix = any(known_tag.startswith(pending_text) for known_tag in _ALL_KNOWN_TAGS)
+                if not is_known_tag_prefix:
+                    if was_thinking:
+                        self._route_reasoning(pending_text)
+                    else:
+                        self._route_text(pending_text)
 
         # Collapse the active thought bubble if thinking has finished
         if self._active_thought_bubble and not self._active_thought_bubble._collapsed:
             self._active_thought_bubble.collapse()
 
-        has_tools_or_status = any(isinstance(child, (InlineToolStatus, ToolResultMessage)) for child in self.children)
+        has_tools_or_status = bool(
+            self._tool_status_by_index or self._tool_status_by_id or self._last_status_widget
+        ) or any(isinstance(child, (InlineToolStatus, ToolResultMessage)) for child in self.children)
         if not self._all_parts and not self._has_reasoning and not has_tools_or_status:
             self.remove()
             return

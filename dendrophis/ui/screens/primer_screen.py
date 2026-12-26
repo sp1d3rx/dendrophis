@@ -106,6 +106,7 @@ class PrimerScreen(Screen):
         self._file_paths: list[str] = []
         self._completing: bool = False
         self._applying_suggestion: bool = False
+        self._suppressed_autocomplete_value: str | None = None
         # Paths clicked for removal; confirmed by the Untrack button or Del.
         self._mark_for_removal: set[str] = set()
 
@@ -252,30 +253,37 @@ class PrimerScreen(Screen):
         status = self.query_one("#status-label", Label)
         if table.row_count == 0:
             return
-        if self._mark_for_removal:
-            paths_to_remove = sorted(self._mark_for_removal)
-            self._mark_for_removal.clear()
+        previously_marked = set(self._mark_for_removal)
+        if previously_marked:
+            paths_to_remove = sorted(previously_marked)
         else:
             cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
             # RowKey is a StringKey wrapper; str() renders the object repr, not the path.
             cursor_path = cell_key.row_key.value
-            # The cursor row is auto-marked on highlight; remove it and unmark so
-            # the toggle state stays consistent.
             paths_to_remove = [cursor_path]
-            self._mark_for_removal.discard(cursor_path)
         removed: list[str] = []
         failed: list[str] = []
         for path in paths_to_remove:
             if self._session.untrack_file(path):
                 removed.append(path)
+                self._mark_for_removal.discard(path)
             else:
                 failed.append(path)
-        for path in removed:
-            status.update(f"Untracked '{escape(path)}'")
-        if failed:
-            status.update(f"[red]Could not untrack: {escape(', '.join(failed))}[/red]")
         if removed:
             self._refresh_list()
+            for failed_path in failed:
+                if failed_path in previously_marked:
+                    row_index = next(
+                        (index for index, tracked in enumerate(self._file_paths) if tracked == failed_path),
+                        None,
+                    )
+                    if row_index is not None:
+                        self._mark_for_removal.add(failed_path)
+                        table.update_cell_at((row_index, 0), f"✗ {failed_path}")
+        if failed:
+            status.update(f"[red]Could not untrack: {escape(', '.join(failed))}[/red]")
+        elif removed:
+            status.update(f"Untracked '{escape(removed[-1])}'")
 
     def action_untrack_selected(self) -> None:
         self._untrack_selected()
@@ -289,8 +297,6 @@ class PrimerScreen(Screen):
             self.dismiss()
         elif event.button.id == "save-btn":
             self._save_and_close()
-        elif event.button.id == "close-btn":
-            self.dismiss()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "add-input":
@@ -319,6 +325,11 @@ class PrimerScreen(Screen):
         if event.input.id == "add-input":
             if self._applying_suggestion:
                 return
+            if self._suppressed_autocomplete_value is not None:
+                suppressed_value = self._suppressed_autocomplete_value
+                self._suppressed_autocomplete_value = None
+                if event.value == suppressed_value:
+                    return
             self._update_autocomplete(event.value)
 
     def on_descendant_blur(self) -> None:
@@ -345,10 +356,13 @@ class PrimerScreen(Screen):
                     event.prevent_default()
                     event.stop()
                     self._applying_suggestion = True
-                    input_field.value = selected
-                    input_field.cursor_position = len(selected)
-                    self._close_autocomplete()
-                    self._applying_suggestion = False
+                    self._suppressed_autocomplete_value = selected
+                    try:
+                        input_field.value = selected
+                        input_field.cursor_position = len(selected)
+                        self._close_autocomplete()
+                    finally:
+                        self._applying_suggestion = False
                 return
 
             if event.key == "escape":
@@ -378,6 +392,9 @@ class PrimerScreen(Screen):
         if not self.is_mounted:
             return
         add_input = self.query_one("#add-input", Input)
+        if not add_input.has_focus:
+            self._close_autocomplete()
+            return
         prefix = add_input.value  # re-read: the user may have typed while walking
         matches = await asyncio.to_thread(
             find_matching_files,
@@ -387,7 +404,12 @@ class PrimerScreen(Screen):
         )
         if not self.is_mounted:
             return
-        if not matches or add_input.value.strip().lstrip("./") != prefix.strip().lstrip("./"):
+        if (
+            not add_input.has_focus
+            or self._suppressed_autocomplete_value == add_input.value
+            or not matches
+            or add_input.value.strip().lstrip("./") != prefix.strip().lstrip("./")
+        ):
             self._close_autocomplete()
             return
         autocomplete_dropdown = self.query_one(FileAutocomplete)

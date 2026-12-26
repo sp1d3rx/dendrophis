@@ -60,7 +60,9 @@ class AnsiInputReader:
         self._readline_module = None
         self._ghost_suffix = ""
         self._line_editor: LineEditor | None = None
-        if input_fn is None:
+        self._read_lock = threading.Lock()
+        self._active_read_future: concurrent.futures.Future[str] | None = None
+        if input_fn is None and not self._use_line_editor():
             self._configure_readline()
 
     def _use_line_editor(self) -> bool:
@@ -110,6 +112,8 @@ class AnsiInputReader:
         Used by the double-Ctrl+C exit path so the app can leave a blocked
         prompt without waiting for Enter.
         """
+        if self._active_read_future is not None and not self._active_read_future.done():
+            self._active_read_future.cancel()
         if self._line_editor is not None:
             self._line_editor.abort()
 
@@ -121,15 +125,26 @@ class AnsiInputReader:
         The worker thread stays parked on stdin until it wakes; its late result
         is discarded because the future is already cancelled.
         """
+        previous_future = self._active_read_future
+        if previous_future is not None and not previous_future.done():
+            previous_future.cancel()
+
         future: concurrent.futures.Future[str] = concurrent.futures.Future()
+        self._active_read_future = future
 
         def _worker() -> None:
             try:
-                line = self._read_one_line(prompt_label)
+                with self._read_lock:
+                    if future.cancelled():
+                        return
+                    line = self._read_one_line(prompt_label)
             except BaseException as read_error:
                 if not future.cancelled():
                     future.set_exception(read_error)
                 return
+            finally:
+                if self._active_read_future is future:
+                    self._active_read_future = None
             if not future.cancelled():
                 future.set_result(line)
 
@@ -208,6 +223,11 @@ class AnsiInputReader:
         self._ghost_suffix = ""
         return accepted_suffix
 
+    def _record_prompt_history(self, prompt_text: str) -> None:
+        cleaned_prompt = prompt_text.strip()
+        if cleaned_prompt and self._line_editor is not None:
+            self._line_editor.add_history(cleaned_prompt)
+
     async def read_prompt(self, prompt_label: str) -> str:
         """Read a single or multi-line user prompt off the asyncio event loop.
 
@@ -222,25 +242,37 @@ class AnsiInputReader:
             if stripped_first.startswith(fence_delimiter):
                 remainder = stripped_first[len(fence_delimiter) :]
                 if remainder.endswith(fence_delimiter) and len(remainder) >= len(fence_delimiter):
-                    return remainder[: -len(fence_delimiter)].strip()
+                    completed_prompt = remainder[: -len(fence_delimiter)].strip()
+                    self._record_prompt_history(completed_prompt)
+                    return completed_prompt
                 collected_lines = [first_line[first_line.find(fence_delimiter) + len(fence_delimiter) :]]
                 while True:
-                    next_line = await self._read_line_async("... ")
+                    try:
+                        next_line = await self._read_line_async("... ")
+                    except (KeyboardInterrupt, EOFError):
+                        return ""
                     if next_line.rstrip().endswith(fence_delimiter):
                         closing_part = next_line.rstrip()[: -len(fence_delimiter)]
                         if closing_part:
                             collected_lines.append(closing_part)
                         break
                     collected_lines.append(next_line)
-                return "\n".join(collected_lines).strip()
+                completed_prompt = "\n".join(collected_lines).strip()
+                self._record_prompt_history(completed_prompt)
+                return completed_prompt
 
         collected_lines = []
         current_line = first_line
         while current_line.endswith("\\"):
             collected_lines.append(current_line[:-1])
-            current_line = await self._read_line_async("... ")
+            try:
+                current_line = await self._read_line_async("... ")
+            except (KeyboardInterrupt, EOFError):
+                return ""
         collected_lines.append(current_line)
-        return "\n".join(collected_lines)
+        completed_prompt = "\n".join(collected_lines)
+        self._record_prompt_history(completed_prompt)
+        return completed_prompt
 
     def _read_one_line(self, prompt_label: str) -> str:
         """Read one line: cbreak line editor on TTYs, else the injected/plain input."""
@@ -248,10 +280,12 @@ class AnsiInputReader:
             return self._input_fn(prompt_label)
         if self._use_line_editor():
             editor = self._ensure_line_editor()
-            line = editor.read_line(prompt_label)
-            editor.add_history(line.strip())
-            return line
+            return editor.read_line(prompt_label)
         return self._input_fn(prompt_label)
+
+    def supports_choice_menu(self) -> bool:
+        """Return True when interactive arrow-key choice menus are supported."""
+        return self._input_fn is input and self._use_line_editor()
 
     async def read_choice(
         self,

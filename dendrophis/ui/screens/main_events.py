@@ -60,6 +60,15 @@ from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.input_bar import InputBar
 from dendrophis.ui.widgets.sidebar import Sidebar
 
+_CONFIRMATION_SCREEN_TYPES = (
+    ToolConfirmationScreen,
+    EditConfirmationScreen,
+    WriteConfirmationScreen,
+    AppendConfirmationScreen,
+    PythonExecConfirmationScreen,
+    MultipleChoiceScreen,
+)
+
 if TYPE_CHECKING:
     from dendrophis.events import EventBus
     from dendrophis.session.session import Session
@@ -132,6 +141,8 @@ class MainScreenEventHandler:
         """Handle error events."""
         self.query_one(ChatView).add_error(event.message)
         self.app.debug_log(f"[ERROR] {event.message}")
+        if getattr(self, "_stream_state", None) == "launching":
+            self._reset_streaming_ui_state(clear_worker=True)
 
     @listen
     def _on_retry(self, event: RetryEvent) -> None:
@@ -153,7 +164,10 @@ class MainScreenEventHandler:
     @listen
     def _on_streaming_started(self, event: StreamingStartedEvent) -> None:
         """Handle streaming started events."""
-        self._streaming = True
+        if hasattr(self, "_mark_stream_active"):
+            self._mark_stream_active()
+        else:
+            self._streaming = True
         self._reset_tool_call_progress_state()
         self._last_stream_activity = time.monotonic()
         self._start_silence_watchdog()
@@ -215,11 +229,12 @@ class MainScreenEventHandler:
         grace period without deltas, show wall-clock generation time instead so
         the placeholder never looks hung.
         """
+        self._stop_tool_call_generating_timer(index)
         self._tool_call_started_at[index] = time.monotonic()
         self._tool_call_saw_delta.discard(index)
 
         def _tick() -> None:
-            if index in self._tool_call_generating_timers and not self._tool_call_saw_delta:
+            if index in self._tool_call_generating_timers and index not in self._tool_call_saw_delta:
                 elapsed = time.monotonic() - self._tool_call_started_at.get(index, time.monotonic())
                 with contextlib.suppress(NoMatches):
                     self.query_one(ChatView).update_tool_call_generating(index, elapsed)
@@ -241,10 +256,14 @@ class MainScreenEventHandler:
     @listen
     def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
         """Handle streaming finished events."""
-        self._streaming = False
-        self._stop_silence_watchdog()
-        self._reset_tool_call_progress_state()
-        self.query_one(InputBar).set_streaming(False)
+        if hasattr(self, "_reset_streaming_ui_state"):
+            self._reset_streaming_ui_state(clear_worker=True)
+        else:
+            self._streaming = False
+            self._stream_worker = None
+            self._stop_silence_watchdog()
+            self._reset_tool_call_progress_state()
+            self.query_one(InputBar).set_streaming(False)
         chat = self.query_one(ChatView)
         chat.remove_retry_status()
         chat.finish_assistant_message()
@@ -337,25 +356,22 @@ class MainScreenEventHandler:
 
     @listen
     def _on_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
-        """Dismiss the confirmation modal when its request times out or is cancelled.
+        """Dismiss or cancel the confirmation modal when its request times out or is cancelled.
 
-        Only the top screen is popped — popping a buried modal would dismiss
-        whatever screen is actually on top. If the modal has not been pushed yet
-        (still queued in ``call_later``), record its ID so the deferred push is
-        skipped instead of stranding a zombie modal.
+        If the modal is currently on top, pop it immediately. If it is buried
+        in the stack, mark it cancelled so it cannot submit a stale approval and
+        auto-dismisses when uncovered. If it has not been pushed yet (still
+        queued in ``call_later``), record its ID so the deferred push is skipped.
         """
-        screen = self.app.screen
-        confirmation_screen_types = (
-            ToolConfirmationScreen,
-            EditConfirmationScreen,
-            WriteConfirmationScreen,
-            AppendConfirmationScreen,
-            PythonExecConfirmationScreen,
-            MultipleChoiceScreen,
-        )
-        if isinstance(screen, confirmation_screen_types) and screen.request_id == event.request_id:
-            self.app.pop_screen()
-            return
+        screen_stack = getattr(self.app, "screen_stack", None)
+        candidates = screen_stack if screen_stack else (self.app.screen,)
+        for stack_screen in candidates:
+            if isinstance(stack_screen, _CONFIRMATION_SCREEN_TYPES) and stack_screen.request_id == event.request_id:
+                stack_screen.mark_cancelled()
+                if stack_screen is self.app.screen:
+                    with contextlib.suppress(Exception):
+                        self.app.pop_screen()
+                return
         cancelled = MainScreenEventHandler._cancelled_request_ids(self)
         if event.request_id not in cancelled:
             cancelled.append(event.request_id)
@@ -540,11 +556,21 @@ class MainScreenEventHandler:
 
         self.call_later(focus_input)
 
+    def _compaction_call_id_queue(self) -> deque[str]:
+        call_id_queue = getattr(self, "_compaction_call_ids", None)
+        if call_id_queue is None:
+            call_id_queue = deque()
+            self._compaction_call_ids = call_id_queue
+        return call_id_queue
+
     @listen
     def _on_compaction_started(self, event: CompactionStartedEvent) -> None:
         """Render context compaction start inline as a tool call."""
         compaction_call_id = f"compact_{uuid.uuid4().hex[:8]}"
+        call_id_queue = self._compaction_call_id_queue()
+        call_id_queue.append(compaction_call_id)
         self._compaction_call_id = compaction_call_id
+        self._is_compacting = True
         self.query_one(ChatView).add_tool_status(
             "compact_context",
             description="",
@@ -556,8 +582,10 @@ class MainScreenEventHandler:
     @listen
     def _on_compaction_completed(self, event: CompactionCompletedEvent) -> None:
         """Render context compaction completion inline as a tool result."""
-        compaction_call_id = getattr(self, "_compaction_call_id", None)
-        self._compaction_call_id = None
+        call_id_queue = self._compaction_call_id_queue()
+        compaction_call_id = call_id_queue.popleft() if call_id_queue else getattr(self, "_compaction_call_id", None)
+        self._compaction_call_id = call_id_queue[0] if call_id_queue else None
+        self._is_compacting = bool(call_id_queue)
         self.query_one(ChatView).add_tool_result(
             "compact_context",
             event.summary,
@@ -576,8 +604,10 @@ class MainScreenEventHandler:
     @listen
     def _on_compaction_failed(self, event: CompactionFailedEvent) -> None:
         """Render context compaction failure or skip inline as a tool result."""
-        compaction_call_id = getattr(self, "_compaction_call_id", None)
-        self._compaction_call_id = None
+        call_id_queue = self._compaction_call_id_queue()
+        compaction_call_id = call_id_queue.popleft() if call_id_queue else getattr(self, "_compaction_call_id", None)
+        self._compaction_call_id = call_id_queue[0] if call_id_queue else None
+        self._is_compacting = bool(call_id_queue)
         self.query_one(ChatView).add_tool_result(
             "compact_context",
             event.reason,

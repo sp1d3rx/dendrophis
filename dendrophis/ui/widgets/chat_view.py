@@ -11,6 +11,7 @@ import contextlib
 import logging
 from collections import deque
 from collections.abc import Callable
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from textual.containers import VerticalScroll
@@ -57,6 +58,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class _FollowState(StrEnum):
+    FOLLOWING = "following"
+    SCROLLED_AWAY_CLEAN = "scrolled_away_clean"
+    SCROLLED_AWAY_NEW_OUTPUT = "scrolled_away_new_output"
+
+
 class ChatView(VerticalScroll):
     """Scrollable message log that streams assistant responses in real time.
 
@@ -73,6 +80,7 @@ class ChatView(VerticalScroll):
     MAX_SCROLLBACK = 200  # Maximum number of message widgets to keep
     SCROLL_THROTTLE_SECONDS = 0.1  # Throttle for scroll_end during high-speed streaming
     BOTTOM_SLACK_LINES = 3  # Slack tolerated when deciding the view is "at bottom"
+    _MAX_CONSECUTIVE_STICKY_CHECKS = 5
 
     def __init__(self, max_scrollback: int = MAX_SCROLLBACK) -> None:
         super().__init__()
@@ -107,6 +115,16 @@ class ChatView(VerticalScroll):
         # so a stale callback never fires against a new turn or empty log.
         self._throttle_timer: Timer | None = None
         self._force_follow_timer: Timer | None = None
+        self._consecutive_sticky_checks = 0
+
+    @property
+    def follow_state(self) -> _FollowState:
+        """Derived explicit follow state over the scroll-tracking latches."""
+        if not self._user_scrolled_away and self._is_following:
+            return _FollowState.FOLLOWING
+        if self._new_output_while_away:
+            return _FollowState.SCROLLED_AWAY_NEW_OUTPUT
+        return _FollowState.SCROLLED_AWAY_CLEAN
 
     def _throttled_scroll_end(self) -> None:
         """Throttled follow request during high-speed streaming.
@@ -148,6 +166,7 @@ class ChatView(VerticalScroll):
 
     def on_resize(self) -> None:
         """Layout changed (widget grew/shrank, terminal resized): re-evaluate follow."""
+        self._consecutive_sticky_checks = 0
         self._schedule_follow_check()
 
     def on_assistant_message_content_revealed(self) -> None:
@@ -167,6 +186,7 @@ class ChatView(VerticalScroll):
         sticky mode survives the thought finishing.
         """
         if self._active_bubble is not None and not self._user_scrolled_away:
+            self._consecutive_sticky_checks = 0
             self._is_following = True
             self._hide_follow_prompt()
             self._schedule_follow_check()
@@ -198,6 +218,8 @@ class ChatView(VerticalScroll):
         that land just short of the true end.
         """
         self._rearm_follow_at_bottom()
+        if self._user_scrolled_away and self.is_mounted:
+            self.call_after_refresh(self._rearm_follow_at_bottom)
 
     def on_key(self, event) -> None:
         """Keyboard scroll keys: up/pageup/home are intent away; pagedown/end
@@ -212,6 +234,8 @@ class ChatView(VerticalScroll):
             self._is_following = False
         elif event.key in ("pagedown", "end", "down"):
             self._rearm_follow_at_bottom()
+            if self._user_scrolled_away and self.is_mounted:
+                self.call_after_refresh(self._rearm_follow_at_bottom)
 
     def _rearm_follow_at_bottom(self) -> None:
         """Explicit scroll-down: if we've reached the bottom, resume sticky."""
@@ -260,6 +284,7 @@ class ChatView(VerticalScroll):
         (sending a message) and turn end pass ``force=True`` to jump back.
         """
         if force or self._at_bottom():
+            self._consecutive_sticky_checks = 0
             self._user_scrolled_away = False
             self._is_following = True
             self._hide_follow_prompt()
@@ -268,18 +293,25 @@ class ChatView(VerticalScroll):
             # Sticky latch still set: the viewport is not at the bottom only
             # because of transient layout churn (a widget collapsing, a
             # refresh mid-flight). Stay pinned and re-check after layout
-            # instead of flashing the banner for a geometry artifact.
+            # (bounded to avoid spinning forever if geometry stays stale).
             self.scroll_end(animate=False)
-            self._schedule_follow_check()
+            if self._consecutive_sticky_checks < self._MAX_CONSECUTIVE_STICKY_CHECKS:
+                self._consecutive_sticky_checks += 1
+                self._schedule_follow_check()
         elif self._new_output_while_away and (self._follow_prompt is None or not self._follow_prompt.is_mounted):
             # Only claim "new output" when output actually arrived while the
             # user was scrolled away — a follow-check triggered by layout
             # churn (resize, a stale timer) must not flash the
-            # banner on its own. Reuse the single mounted banner; build a
-            # fresh one only when the reference is stale (removed without the
-            # cache being cleared, e.g. removal racing an async teardown) —
-            # mounting a second banner would collide on the 'follow-prompt'
-            # ID and Textual aborts the app (DuplicateIdsError).
+            # banner on its own. Reuse any already-mounted banner (including
+            # one still awaiting async removal after clear()) so mounting a
+            # second banner never collides on the 'follow-prompt' ID.
+            existing_prompt = next(
+                (child for child in getattr(self, "children", ()) if isinstance(child, FollowPrompt)),
+                None,
+            )
+            if existing_prompt is not None:
+                self._follow_prompt = existing_prompt
+                return
             self._follow_prompt = self._make_follow_prompt()
             self.mount(self._follow_prompt)
 
@@ -298,6 +330,7 @@ class ChatView(VerticalScroll):
         Called when the banner is clicked, the user focuses the input line, or
         session replay finishes mounting messages.
         """
+        self._consecutive_sticky_checks = 0
         self._user_scrolled_away = False
         self._is_following = True
         if self._follow_prompt is not None:
@@ -447,6 +480,7 @@ class ChatView(VerticalScroll):
             self._schedule_follow_check()
 
     def append_text_delta(self, delta: str) -> None:
+        self._consecutive_sticky_checks = 0
         if self._user_scrolled_away:
             # Non-reasoning tokens arrived after the user became unsticky:
             # the jump-to-latest banner may claim "new output".
@@ -454,6 +488,7 @@ class ChatView(VerticalScroll):
         self._on_active_bubble(lambda bubble: bubble.append_delta(delta))
 
     def append_reasoning_delta(self, delta: str) -> None:
+        self._consecutive_sticky_checks = 0
         # Reasoning tokens never raise the jump-to-latest banner.
         self._on_active_bubble(lambda bubble: bubble.append_reasoning(delta))
 
@@ -468,8 +503,11 @@ class ChatView(VerticalScroll):
         self._force_follow_timer = self.set_timer(self.SCROLL_THROTTLE_SECONDS, self._force_follow)
 
     def _force_follow(self) -> None:
-        """Jump back to the bottom when a turn ends (timer callback)."""
+        """Follow to the bottom when a turn ends, unless the user scrolled away."""
         self._force_follow_timer = None
+        if self._user_scrolled_away:
+            self._follow_scroll_end(force=False)
+            return
         self._follow_scroll_end(force=True)
 
     def _cancel_force_follow_timer(self) -> None:
@@ -597,5 +635,6 @@ class ChatView(VerticalScroll):
         # Fresh log: re-arm follow so new content is tracked from the bottom.
         self._scroll_pending = False
         self._follow_check_pending = False
+        self._consecutive_sticky_checks = 0
         self._user_scrolled_away = False
         self._is_following = True

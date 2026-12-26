@@ -9,12 +9,16 @@ from __future__ import annotations
 from dendrophis.llm.tag_parser import _decode_tool_call_payload
 
 _THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<|channel|>thought\n", "<|channel|>"),
+    ("<|channel|>thought", "<|channel|>"),
     ("<|channel>thought\n", "<channel|>"),
+    ("<|channel>thought", "<channel|>"),
     ("<think>", "</think>"),
     ("<thought>", "</thought>"),
     ("<reflection>", "</reflection>"),
     ("<reasoning>", "</reasoning>"),
 )
+_THINK_CLOSE_BY_OPEN: dict[str, str] = dict(_THINK_TAG_PAIRS)
 _TOOL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<tool_call>", "</tool_call>"),
     ("<tool_call|>", "</tool_call|>"),
@@ -38,12 +42,16 @@ class _StreamTagFilter:
     """Backtick-aware streaming filter splitting inline think/tool tags without dropping prose."""
 
     def __init__(self) -> None:
-        self.in_think: bool = False
+        self._expected_think_close: str | None = None
         self.code_fence: str | None = None  # None | "`" | "```"
         self.pending: str = ""
 
+    @property
+    def in_think(self) -> bool:
+        return self._expected_think_close is not None
+
     def reset(self) -> None:
-        self.in_think = False
+        self._expected_think_close = None
         self.code_fence = None
         self.pending = ""
 
@@ -54,15 +62,16 @@ class _StreamTagFilter:
         emitted: list[tuple[str, str]] = []
 
         while buffer_text:
-            if self.in_think:
-                close_pos, close_tag = self._earliest(buffer_text, [pair[1] for pair in _THINK_TAG_PAIRS])
+            if self._expected_think_close is not None:
+                expected_close_tags = [self._expected_think_close]
+                close_pos, close_tag = self._earliest(buffer_text, expected_close_tags)
                 if close_tag:
                     if close_pos > 0:
                         emitted.append(("reasoning", buffer_text[:close_pos]))
-                    self.in_think = False
+                    self._expected_think_close = None
                     buffer_text = buffer_text[close_pos + len(close_tag) :]
                     continue
-                partial_len = self._trailing_prefix_len(buffer_text, [pair[1] for pair in _THINK_TAG_PAIRS])
+                partial_len = self._trailing_prefix_len(buffer_text, expected_close_tags)
                 if partial_len:
                     if len(buffer_text) > partial_len:
                         emitted.append(("reasoning", buffer_text[:-partial_len]))
@@ -141,7 +150,7 @@ class _StreamTagFilter:
             if think_open and (not tool_open or think_pos <= tool_pos):
                 if think_pos > 0:
                     emitted.append(("text", buffer_text[:think_pos]))
-                self.in_think = True
+                self._expected_think_close = _THINK_CLOSE_BY_OPEN[think_open]
                 buffer_text = buffer_text[think_pos + len(think_open) :]
                 continue
 
@@ -150,6 +159,12 @@ class _StreamTagFilter:
             matching_close = next(close_t for open_t, close_t in _TOOL_TAG_PAIRS if open_t == tool_open)
             close_index = buffer_text.find(matching_close, tool_pos + len(tool_open))
             if close_index == -1:
+                after_open = buffer_text[tool_pos + len(tool_open) :]
+                stripped_after = after_open.lstrip()
+                if stripped_after and stripped_after[0] not in ("{", "[", "<", "`"):
+                    emitted.append(("text", tool_open))
+                    buffer_text = after_open
+                    continue
                 self.pending = buffer_text[tool_pos:]
                 break
             inner_payload = buffer_text[tool_pos + len(tool_open) : close_index]

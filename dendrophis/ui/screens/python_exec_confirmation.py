@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import ClassVar
 
 from rich.syntax import Syntax
@@ -71,6 +72,7 @@ class PythonExecConfirmationScreen(ModalScreen[bool]):
         self.request_id = event.request_id
         self.code = event.code
         self.event_bus = event_bus
+        self._responded = False
 
     def compose(self) -> ComposeResult:
         preview_code = truncate_preview(self.code)
@@ -91,11 +93,29 @@ class PythonExecConfirmationScreen(ModalScreen[bool]):
     def on_mount(self) -> None:
         self.query_one("#approve", Button).focus()
 
+    def mark_cancelled(self) -> None:
+        """Mark this modal cancelled so it can never publish a stale approval."""
+        self._responded = True
+
+    def on_screen_resume(self) -> None:
+        """Auto-dismiss if this modal was cancelled while buried in the stack."""
+        if self._responded:
+            with contextlib.suppress(Exception):
+                self.dismiss(None)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        if self._responded:
+            return
+        self._responded = True
         approved = event.button.id == "approve"
         self.event_bus.publish(PythonExecApprovalEvent(request_id=self.request_id, approved=approved))
-        self.dismiss(approved)
+        with contextlib.suppress(Exception):
+            self.dismiss(approved)
 
     def action_dismiss_reject(self) -> None:
+        if self._responded:
+            return
+        self._responded = True
         self.event_bus.publish(PythonExecApprovalEvent(request_id=self.request_id, approved=False))
-        self.dismiss(False)
+        with contextlib.suppress(Exception):
+            self.dismiss(False)

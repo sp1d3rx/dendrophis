@@ -196,6 +196,9 @@ class MainScreenCommands:
             return
 
         chat.add_user_message(event.text)
+        # Latch streaming state immediately so rapid follow-up submits queue
+        # instead of launching a competing exclusive worker.
+        self._begin_stream_launch()
         # Start streaming in background - events will update UI
         self._stream_worker = self.run_worker(
             self._session.send_message(event.text), exclusive=True, exit_on_error=False
@@ -269,6 +272,11 @@ class MainScreenCommands:
         default group would be silently cancelled by the next send_message
         (leaving the compact status widget orphaned and the compaction lost).
         """
+        if self._streaming:
+            self.query_one(ChatView).add_system_message(
+                "Cannot compact while a response is streaming — wait for the turn to finish."
+            )
+            return
         if self._is_compacting:
             self.query_one(ChatView).add_system_message("Compaction already in progress — wait for it to finish.")
             return
@@ -289,7 +297,7 @@ class MainScreenCommands:
             except Exception as compaction_error:
                 self._debug_widget.write(f"[NOTIFY ERROR] Context compaction failed: {compaction_error}")
             finally:
-                self._is_compacting = False
+                self._is_compacting = bool(getattr(self, "_compaction_call_ids", ()))
 
         self.run_worker(do_compact(), group="compaction", exclusive=True, exit_on_error=False)
 

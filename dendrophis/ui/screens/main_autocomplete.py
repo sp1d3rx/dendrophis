@@ -29,11 +29,17 @@ class MainScreenAutocomplete:
             return
 
         if event.kind == "command":
-            self._complete_commands(autocomplete_widget, event.prefix)
+            self._complete_commands(autocomplete_widget, event.prefix, request_id=event.request_id)
         else:
-            self._complete_files(autocomplete_widget, event.prefix)
+            self._complete_files(autocomplete_widget, event.prefix, request_id=event.request_id)
 
-    def _complete_commands(self, autocomplete_widget: FileAutocomplete, prefix: str) -> None:
+    def _get_input_bar_or_none(self) -> InputBar | None:
+        try:
+            return self.query_one(InputBar)
+        except Exception:
+            return None
+
+    def _complete_commands(self, autocomplete_widget: FileAutocomplete, prefix: str, *, request_id: int = 0) -> None:
         """Filter available slash commands by prefix."""
         primer_enabled = self._session.config.caching.pr_enabled
         commands = [
@@ -76,28 +82,45 @@ class MainScreenAutocomplete:
         suggestions = [
             f"{command_name}  \u2014 {command_description}" for command_name, command_description in matched_commands
         ]
+        input_bar = self._get_input_bar_or_none()
+        if input_bar is not None and not input_bar.set_autocomplete_open(bool(suggestions), request_id=request_id):
+            return
         autocomplete_widget.set_suggestions(suggestions, kind="command")
 
-    def _complete_files(self, autocomplete_widget: FileAutocomplete, prefix: str) -> None:
+    def _complete_files(self, autocomplete_widget: FileAutocomplete, prefix: str, *, request_id: int = 0) -> None:
         """Find matching files asynchronously off the UI thread."""
         exclude_patterns = self._session.config.caching.primer_exclude_patterns
         if not getattr(self, "is_running", False):
-            autocomplete_widget.set_suggestions(_find_matching_files(prefix, 15, exclude_patterns), kind="file")
+            matched_files = _find_matching_files(prefix, 15, exclude_patterns)
+            input_bar = self._get_input_bar_or_none()
+            if input_bar is not None and not input_bar.set_autocomplete_open(
+                bool(matched_files), request_id=request_id
+            ):
+                return
+            autocomplete_widget.set_suggestions(matched_files, kind="file")
             return
         self.run_worker(
-            self._complete_files_async(autocomplete_widget, prefix, exclude_patterns),
+            self._complete_files_async(autocomplete_widget, prefix, exclude_patterns, request_id=request_id),
             group="file_autocomplete",
             exclusive=True,
         )
 
     async def _complete_files_async(
-        self, autocomplete_widget: FileAutocomplete, prefix: str, exclude_patterns: list[str]
+        self,
+        autocomplete_widget: FileAutocomplete,
+        prefix: str,
+        exclude_patterns: list[str],
+        *,
+        request_id: int = 0,
     ) -> None:
         """Run workspace file walk in a worker thread and apply suggestions."""
         matched_files = await asyncio.to_thread(_find_matching_files, prefix, 15, exclude_patterns)
-        input_bar = self.query_one(InputBar)
-        if input_bar._completing:
-            autocomplete_widget.set_suggestions(matched_files, kind="file")
+        input_bar = self._get_input_bar_or_none()
+        if input_bar is None:
+            return
+        if not input_bar.set_autocomplete_open(bool(matched_files), request_id=request_id):
+            return
+        autocomplete_widget.set_suggestions(matched_files, kind="file")
 
     def on_input_bar_navigate_autocomplete(self, event: InputBar.NavigateAutocomplete) -> None:
         """Navigate up/down in the suggestion list."""
@@ -114,8 +137,9 @@ class MainScreenAutocomplete:
         input_bar = self.query_one(InputBar)
         selected_item = autocomplete_widget.selected
 
-        # Hide immediately
+        # Hide immediately and close state so Enter never gets trapped.
         autocomplete_widget.set_suggestions([])
+        input_bar.set_autocomplete_open(False)
 
         if selected_item:
             row_index, column_index = input_bar.cursor_location
@@ -132,9 +156,7 @@ class MainScreenAutocomplete:
                 # Commands that take arguments are inserted with a trailing space
                 if command_name.startswith("/") and command_name not in _ARGUMENT_COMMANDS:
                     self._execute_slash_command(command_name)
-                    input_bar.text = ""
-                    input_bar._draft = ""
-                    input_bar._history_index = -1
+                    input_bar.reset_after_command()
                     input_bar.focus()
                     return
 

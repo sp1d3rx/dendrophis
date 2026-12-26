@@ -391,5 +391,56 @@ def test_read_choice_pty_keys_are_unbuffered(tmp_path: Path) -> None:
     assert "GOT:beta" in (after_down + rest).decode(errors="replace")
 
 
+def test_escape_sequence_parser_does_not_trap_unknown_sequences() -> None:
+    """Alt+key, lone ESC+Enter, ESC+ESC, and malformed CSI must reset back to NORMAL."""
+    from dendrophis.ui.ansi.line_editor import _EscapeParserState, _EscapeSequenceParser
+
+    parser = _EscapeSequenceParser()
+    assert parser.feed("\x1b") is None
+    assert parser.state == _EscapeParserState.ESC_SEEN
+    assert parser.feed("x") == ("ignored_esc", "\x1bx")
+    assert parser.state == _EscapeParserState.NORMAL
+    assert parser.feed("a") == ("key", "a")
+
+    assert parser.feed("\x1b") is None
+    assert parser.feed("\x1b") == ("lone_esc", "\x1b")
+    assert parser.state == _EscapeParserState.NORMAL
+
+    assert parser.feed("\x1b") is None
+    assert parser.feed("\r") == ("lone_esc", "\x1b")
+    assert parser.state == _EscapeParserState.NORMAL
+
+    assert parser.feed("\x1b") is None
+    assert parser.feed("[") is None
+    assert parser.feed("A") == ("sequence", "\x1b[A")
+    assert parser.state == _EscapeParserState.NORMAL
+
+    # Enter during a broken CSI must pass through instead of being swallowed.
+    assert parser.feed("\x1b") is None
+    assert parser.feed("[") is None
+    assert parser.feed("\r") == ("key", "\r")
+    assert parser.state == _EscapeParserState.NORMAL
+
+
+def test_erase_list_line_moves_cursor_back_up(tmp_path: Path) -> None:
+    """_erase_list_line must move cursor back up onto the input line after clearing."""
+    editor = _editor(tmp_path)
+    editor._list_active = True
+    editor._erase_list_line()
+    assert editor._list_active is False
+    assert "\x1b[1A" in editor._output_stream.getvalue()
+
+
+def test_cursor_move_refreshes_ghost_matches(tmp_path: Path) -> None:
+    """Moving the cursor into another token must refresh completion matches."""
+    editor = _editor(tmp_path)
+    _type(editor, "/he tail")
+    assert editor._ghost_suffix() == ""
+    for _step in range(5):
+        editor._handle_key("\x1b", "[D")
+    assert editor._cursor == 3
+    assert editor._ghost_suffix() == "lp"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
