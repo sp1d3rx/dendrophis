@@ -2830,7 +2830,7 @@ class EventBridge:
                     tool_arguments = str(function_dict.get("arguments") or "")
                     if call_id:
                         pending_tool_calls[call_id] = {"name": tool_name, "arguments": tool_arguments}
-                    tool_calls_payload.append({"id": call_id, "name": tool_name, "arguments": tool_arguments[:1000]})
+                    tool_calls_payload.append({"id": call_id, "name": tool_name, "arguments": tool_arguments[:4000]})
                 if reasoning_text or cleaned_text or tool_calls_payload:
                     normalized_messages.append(
                         {
@@ -2850,7 +2850,7 @@ class EventBridge:
                         "role": "tool",
                         "tool_call_id": call_id,
                         "tool_name": tool_name,
-                        "arguments": tool_arguments[:1000],
+                        "arguments": tool_arguments[:4000],
                         "is_error": self._is_tool_error_content(raw_text),
                     }
                 )
@@ -2860,6 +2860,7 @@ class EventBridge:
             "session_id": self._session_identity()["session_id"],
             "messages": windowed_messages,
             "total_messages": len(normalized_messages),
+            "cwd": str(Path.cwd()),
         }
 
     def _clear_chat_history_locked(self) -> None:

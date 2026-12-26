@@ -4202,6 +4202,167 @@
     return { detailsEl, textEl };
   }
 
+  // Server project root (from CHAT_HISTORY.cwd) so absolute tool paths can be
+  // shown relative to the repo, mirroring the TUI formatter.
+  let chatProjectRoot = '';
+
+  function relativizeToolPath(rawPath) {
+    const pathText = String(rawPath || '');
+    if (chatProjectRoot && pathText.startsWith(chatProjectRoot)) {
+      const relativePath = pathText.slice(chatProjectRoot.length).replace(/^\/+/, '');
+      if (relativePath) return relativePath;
+    }
+    return pathText;
+  }
+
+  function clipToolHead(value, maxLength) {
+    const text = String(value);
+    return text.length > maxLength ? text.slice(0, maxLength - 1) + '…' : text;
+  }
+
+  function clipToolTail(value, maxLength) {
+    const text = String(value);
+    return text.length > maxLength ? '…' + text.slice(-(maxLength - 1)) : text;
+  }
+
+  // Compact per-tool argument preview for chat tool lines. Mirrors the TUI
+  // formatter in dendrophis/ui/widgets/chat/formatting.py (plain text, no markup).
+  function formatToolArgs(toolName, argsText) {
+    if (!argsText) return '';
+    let args;
+    try {
+      args = JSON.parse(argsText);
+    } catch (parseError) {
+      // Truncated payloads (large write contents) still carry a readable file_path.
+      const truncatedMatch = String(argsText).match(/"file_path"\s*:\s*"([^"]+)"/);
+      if (truncatedMatch) return clipToolTail(relativizeToolPath(truncatedMatch[1]), 60);
+      return '';
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.keys(args).length) return '';
+    const tool = String(toolName || '');
+
+    if (tool === 'bash') {
+      if (args.command) return clipToolHead(args.command, 60);
+    }
+    if (tool === 'glob' || tool === 'ripgrep') {
+      const pattern = args.pattern;
+      const scopePath = args.path || args.directory || args.file_path || args.search_path;
+      if (pattern) return scopePath ? `${pattern} in ${scopePath}` : String(pattern);
+    }
+    if (tool === 'search_memory') {
+      const parts = [];
+      if (args.query) parts.push(clipToolHead(args.query, 60));
+      const tags = Array.isArray(args.tags) ? args.tags.filter(Boolean).join(', ') : args.tags;
+      if (tags) parts.push(`(${tags})`);
+      if (!parts.length) {
+        if (args.project_id) parts.push(`project: ${args.project_id}`);
+        if (args.limit != null) parts.push(`limit: ${args.limit}`);
+      }
+      if (parts.length) return parts.join(' ');
+    }
+    if (tool === 'recall_memory' || tool === 'delete_memory') {
+      const identifier = args.memory_id || args.id || args.query;
+      if (identifier) return clipToolHead(identifier, 60);
+    }
+    if (tool === 'save_memory') {
+      const content = args.content || args.memory || args.text;
+      if (content) {
+        const tags = Array.isArray(args.tags) ? args.tags.join(', ') : args.tags;
+        return tags ? `${clipToolHead(content, 60)} (${tags})` : clipToolHead(content, 60);
+      }
+    }
+    if (tool === 'ask_multiple_choice') {
+      const question = args.question || args.prompt;
+      if (question) return clipToolHead(question, 60);
+    }
+    if (tool === 'invoke_subagent') {
+      const agent = args.agent || args.subagent || args.role || args.name || '';
+      const task = args.task || args.prompt || args.description || '';
+      return `${agent} ${clipToolHead(task, 50)}`.trim();
+    }
+    if (tool === 'execute_code' || tool === 'python_exec') {
+      const code = args.code || args.script || args.command;
+      if (code) return clipToolHead(code, 60);
+    }
+    if (tool === 'todo') {
+      const item = args.text || args.todo_id || '';
+      return `${args.action || ''} ${item}`.trim();
+    }
+    if (
+      [
+        'read',
+        'edit',
+        'write',
+        'analyze_functions',
+        'get_function',
+        'replace_function',
+        'read_file',
+        'write_file',
+        'edit_function',
+        'list_dir',
+        'patch',
+      ].includes(tool)
+    ) {
+      const filePath =
+        args.file_path || args.path || args.directory || args.dir_path || args.target_file;
+      if (filePath != null && filePath !== '') {
+        const relativePath = clipToolTail(relativizeToolPath(filePath), 60);
+        if (tool === 'read' || tool === 'read_file') {
+          const offsetNumber = args.offset == null ? 1 : Number(args.offset);
+          if (args.limit == null || String(args.limit).toLowerCase() === 'all') {
+            return `${relativePath} [${offsetNumber}:all]`;
+          }
+          const limitNumber = Number(args.limit);
+          return `${relativePath} [${offsetNumber}:${offsetNumber + limitNumber - 1}]`;
+        }
+        if (tool === 'get_function' || tool === 'replace_function') {
+          if (args.function_name) return `${relativePath} (${args.function_name})`;
+        }
+        return relativePath;
+      }
+    }
+    const commonKeys = [
+      'file_path',
+      'path',
+      'command',
+      'pattern',
+      'query',
+      'memory_id',
+      'agent',
+      'question',
+      'prompt',
+      'code',
+      'content',
+      'text',
+      'directory',
+      'target_file',
+    ];
+    for (const keyName of commonKeys) {
+      const valueData = args[keyName];
+      if (valueData != null && valueData !== '') return clipToolHead(valueData, 60);
+    }
+    const fallbackParts = [];
+    for (const [argumentKey, argumentValue] of Object.entries(args)) {
+      if (argumentValue == null || argumentValue === '') continue;
+      const valueString =
+        typeof argumentValue === 'object' ? JSON.stringify(argumentValue) : String(argumentValue);
+      fallbackParts.push(`${argumentKey}=${clipToolHead(valueString, 40)}`);
+      if (fallbackParts.length >= 3) break;
+    }
+    return fallbackParts.join(', ');
+  }
+
+  // Set a tool line's argument preview, falling back to a raw slice when the
+  // payload is not parseable JSON.
+  function applyToolArgs(toolEntry, toolName, argsText) {
+    const preview = formatToolArgs(toolName, argsText);
+    toolEntry.argsEl.textContent = preview || String(argsText || '').slice(0, 240);
+    toolEntry.hasArgs = true;
+    // Keep the raw payload so the inspector can show Arguments even when the
+    // live execution record has been trimmed or never existed (history replay).
+    toolEntry.rawArgs = String(argsText || '');
+  }
+
   function createChatToolLine(iconText, toolName) {
     removeChatEmptyState();
     const lineEl = document.createElement('div');
@@ -4248,7 +4409,22 @@
           }
         }
       }
-      if (matchingExec) openToolInspector(matchingExec);
+      if (!matchingExec) {
+        // No live execution record (history replay or trimmed window): build a
+        // synthetic one from the line's own data so the click still inspects.
+        const lineIsError = lineEl.classList.contains('error');
+        matchingExec = {
+          id: toolDescriptor.toolCallId || '',
+          name: toolDescriptor.toolName || 'tool',
+          kind: 'tool',
+          status: toolDescriptor.isDone ? (lineIsError ? 'error' : 'success') : 'running',
+          arguments: toolDescriptor.rawArgs || '',
+          output: '',
+          diff: '',
+          duration_seconds: null,
+        };
+      }
+      openToolInspector(matchingExec);
     });
     chatMessagesEl.appendChild(lineEl);
     applyChatScrollbackLimit();
@@ -4359,6 +4535,9 @@
   function renderChatHistoryReplay(payload) {
     if (!chatMessagesEl) return;
     clearChatPanel();
+    if (payload && payload.cwd) {
+      chatProjectRoot = String(payload.cwd);
+    }
     const messagesList = Array.isArray(payload && payload.messages) ? payload.messages : [];
     messagesList.forEach((entry) => {
       if (!entry || typeof entry !== 'object') return;
@@ -4389,8 +4568,7 @@
           const toolEntry = createChatToolLine('⚙', toolName);
           toolEntry.toolName = toolName;
           if (toolCall.arguments) {
-            toolEntry.argsEl.textContent = String(toolCall.arguments).slice(0, 240);
-            toolEntry.hasArgs = true;
+            applyToolArgs(toolEntry, toolName, String(toolCall.arguments));
           }
           toolEntry.iconEl.textContent = '✓';
           toolEntry.statusEl.textContent = 'done';
@@ -4408,8 +4586,7 @@
         const toolName = String(entry.tool_name || 'tool');
         const toolEntry = findChatToolEntry(toolCallId, toolName) || createChatToolLine('⚙', toolName);
         if (!toolEntry.hasArgs && entry.arguments) {
-          toolEntry.argsEl.textContent = String(entry.arguments).slice(0, 240);
-          toolEntry.hasArgs = true;
+          applyToolArgs(toolEntry, toolName, String(entry.arguments));
         }
         const isError = Boolean(entry.is_error);
         toolEntry.isDone = true;
@@ -4502,7 +4679,9 @@
         toolEntry.toolCallId = toolCallId;
         chatToolLinesById.set(toolCallId, toolEntry);
       }
-      if (!toolEntry.hasArgs && fullText) {
+      // The bridge's "🛠️ Tool call [name] (id)" placeholder text is redundant
+      // with the tool name already shown on the line; keep the args slot clean.
+      if (!toolEntry.hasArgs && fullText && !fullText.startsWith('🛠️ Tool call [')) {
         toolEntry.argsEl.textContent = fullText;
       }
       if (!toolEntry.isDone && !toolEntry.statusEl.textContent) {
@@ -4544,6 +4723,11 @@
       (payload.phase === 'turn_complete' || fullText.startsWith('✅ Turn completed'))
     ) {
       setChatStreaming(false);
+      // Hand focus back to the input at turn end so the next prompt can be
+      // typed immediately, unless the user is already typing somewhere else.
+      if (chatInputEl && document.activeElement !== chatInputEl) {
+        chatInputEl.focus();
+      }
       if (!serverProvidesAvgTps && clientTurnTpsSamples > 0) {
         const turnMean = clientTurnTpsSum / clientTurnTpsSamples;
         clientAvgTps =
@@ -4599,15 +4783,18 @@
     chatToolArgLinesByIndex.delete(callIndex);
     const toolName = payload.name || 'tool';
     const argumentsText = String(payload.arguments || '');
-    const targetEntry =
-      argEntry ||
-      findChatToolEntry(payload.id || null, toolName, { matchPlaceholder: true }) ||
-      createChatToolLine('⚙', toolName);
+    // Prefer the streaming placeholder line so one call renders one card; the
+    // transient TOOL_CALL_DELTA arg line is folded into it and removed.
+    const placeholderEntry = findChatToolEntry(payload.id || null, toolName);
+    const targetEntry = placeholderEntry || argEntry || createChatToolLine('⚙', toolName);
+    if (argEntry && targetEntry !== argEntry) {
+      chatToolArgLinesByIndex.delete(callIndex);
+      argEntry.lineEl.remove();
+    }
     targetEntry.toolName = toolName;
     targetEntry.nameEl.textContent = toolName;
     if (argumentsText) {
-      targetEntry.argsEl.textContent = argumentsText.slice(0, 240);
-      targetEntry.hasArgs = true;
+      applyToolArgs(targetEntry, toolName, argumentsText);
     }
     if (!targetEntry.isDone) {
       targetEntry.statusEl.textContent = 'running';
