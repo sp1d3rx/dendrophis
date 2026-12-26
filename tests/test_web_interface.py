@@ -1236,3 +1236,76 @@ def test_approval_card_running_completion_and_bash_preview_wiring() -> None:
     assert "chat-approval-desc" in app_js
     assert "syncApprovalRunningState(incoming);" in app_js
     assert "cardToolName === 'edit' && toolName === 'patch'" in app_js
+
+
+@pytest.mark.asyncio
+async def test_memory_patch_endpoint_updates_content_and_tags() -> None:
+    """PATCH /api/memories/{id} updates content and deduplicated tags and rejects empty content."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    stored_record = {
+        "id": "mem-12345678",
+        "content": "Original note",
+        "summary": "",
+        "tags": ["alpha"],
+        "source": "agent",
+        "project_id": "global",
+        "session_id": "sess-1",
+        "created_at": "2026-12-26T00:00:00",
+        "updated_at": "2026-12-26T00:00:00",
+    }
+
+    class _FakeMemoryStore:
+        def update_memory(self, memory_id: str, **fields):
+            if memory_id != stored_record["id"]:
+                return None
+            stored_record.update(fields)
+            stored_record["updated_at"] = "2026-12-26T01:00:00"
+            return SimpleNamespace(to_dict=lambda: dict(stored_record, embedding_blob=b"ignored"))
+
+    bridge = EventBridge()
+    bridge.set_config_session(SimpleNamespace(memory_store=_FakeMemoryStore()))
+    app = create_app(bridge)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        bad_response = await http_client.patch("/api/memories/mem-12345678", json={"content": "   "})
+        assert bad_response.status_code == 400
+
+        missing_response = await http_client.patch("/api/memories/nope", json={"content": "Updated"})
+        assert missing_response.status_code == 404
+
+        ok_response = await http_client.patch(
+            "/api/memories/mem-12345678",
+            json={"content": "Updated note", "tags": ["beta", "alpha", "beta", " "]},
+        )
+        assert ok_response.status_code == 200
+        payload = ok_response.json()
+        assert payload["available"] is True
+        assert payload["memory"]["content"] == "Updated note"
+        assert payload["memory"]["tags"] == ["beta", "alpha"]
+        assert "embedding_blob" not in payload["memory"]
+
+
+def test_parallel_tool_calls_do_not_cross_wire_in_bridge_or_chat_js() -> None:
+    """Bridge broadcasts tool_call index and app.js isolates parallel tool_call_id rows."""
+    from dendrophis.events.types import ToolCallStartEvent
+
+    bridge = EventBridge()
+    bridge._handle_tool_start(ToolCallStartEvent(index=0, id="call-a", name="read"))
+    bridge._handle_tool_start(ToolCallStartEvent(index=1, id="call-b", name="read"))
+    bridge._handle_tool_start(ToolCallStartEvent(index=2, id="call-c", name="glob"))
+
+    tool_logs = [entry["payload"] for entry in bridge._history if entry["type"] == "THOUGHT_LOG"]
+    assert [(entry["tool_call_id"], entry["index"]) for entry in tool_logs] == [
+        ("call-a", 0),
+        ("call-b", 1),
+        ("call-c", 2),
+    ]
+
+    app_js = Path("dendrophis/web/static/app.js").read_text(encoding="utf-8")
+    assert "matchPlaceholder: !toolCallId," in app_js
+    assert "chatToolArgLinesByIndex.set(callIndex, toolEntry);" in app_js
+    assert "(!argEntry.toolCallId || argEntry.toolCallId === payload.id)" in app_js

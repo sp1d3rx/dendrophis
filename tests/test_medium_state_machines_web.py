@@ -225,13 +225,13 @@ def test_app_js_medium_state_machine_invariants() -> None:
     # #64 inspector close & memory search race/eviction
     assert "function closeInspectorDrawer()" in app_js
     assert "let memorySearchSeq = 0;" in app_js
-    assert "memoryFullCache.delete(memoryEntry.id);" in app_js
-    assert "memoryNodesMap.delete(memoryEntry.id);" in app_js
+    assert "memoryFullCache.delete(memoryId);" in app_js
+    assert "memoryNodesMap.delete(memoryId);" in app_js
     # #65 shadow TPS double-count guard
     assert "let serverProvidesAvgTps = false;" in app_js
     assert "!serverProvidesAvgTps && clientTurnTpsSamples > 0" in app_js
     # cache-bust bumped and brand assets wired
-    assert "/static/app.js?v=2.0.24" in index_html
+    assert "/static/app.js?v=2.0.27" in index_html
     assert "dendrophis-logo.png" in index_html
     assert "dendrophis-mark.png" in index_html
     assert 'id="app-splash"' in index_html

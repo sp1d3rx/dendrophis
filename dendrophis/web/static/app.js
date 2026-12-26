@@ -4432,29 +4432,51 @@
     return toolDescriptor;
   }
 
-  function findChatToolEntry(toolCallId, toolName, { matchPlaceholder = false } = {}) {
-    if (toolCallId && chatToolLinesById.has(toolCallId)) {
-      return chatToolLinesById.get(toolCallId);
+  function findChatToolEntry(toolCallId, toolName, { matchPlaceholder = false, callIndex = null } = {}) {
+    const isConnectedEntry = (candidateEntry) =>
+      Boolean(candidateEntry && candidateEntry.lineEl && candidateEntry.lineEl.isConnected);
+    if (toolCallId) {
+      if (chatToolLinesById.has(toolCallId)) {
+        const mappedEntry = chatToolLinesById.get(toolCallId);
+        if (isConnectedEntry(mappedEntry)) return mappedEntry;
+        chatToolLinesById.delete(toolCallId);
+      }
+      if (callIndex !== null && chatToolArgLinesByIndex.has(callIndex)) {
+        const indexedEntry = chatToolArgLinesByIndex.get(callIndex);
+        if (isConnectedEntry(indexedEntry) && (!indexedEntry.toolCallId || indexedEntry.toolCallId === toolCallId)) {
+          return indexedEntry;
+        }
+      }
+      return null;
+    }
+    if (callIndex !== null && chatToolArgLinesByIndex.has(callIndex)) {
+      const indexedEntry = chatToolArgLinesByIndex.get(callIndex);
+      if (isConnectedEntry(indexedEntry)) return indexedEntry;
     }
     if (toolName) {
       const entriesList = Array.from(chatToolLinesById.values());
       for (let entryIndex = entriesList.length - 1; entryIndex >= 0; entryIndex--) {
         const candidateEntry = entriesList[entryIndex];
-        if (!candidateEntry.isDone && candidateEntry.toolName === toolName) {
+        if (isConnectedEntry(candidateEntry) && !candidateEntry.isDone && candidateEntry.toolName === toolName) {
           return candidateEntry;
         }
       }
       const pendingArgEntries = Array.from(chatToolArgLinesByIndex.values());
       for (let pendingIndex = pendingArgEntries.length - 1; pendingIndex >= 0; pendingIndex--) {
         const candidateArg = pendingArgEntries[pendingIndex];
-        if (!candidateArg.isDone && candidateArg.toolName === toolName) {
+        if (isConnectedEntry(candidateArg) && !candidateArg.isDone && candidateArg.toolName === toolName) {
           return candidateArg;
         }
       }
     }
     if (matchPlaceholder) {
       for (const candidateArg of chatToolArgLinesByIndex.values()) {
-        if (!candidateArg.isDone && candidateArg.toolName === 'tool call' && !candidateArg.toolCallId) {
+        if (
+          isConnectedEntry(candidateArg) &&
+          !candidateArg.isDone &&
+          candidateArg.toolName === 'tool call' &&
+          !candidateArg.toolCallId
+        ) {
           return candidateArg;
         }
       }
@@ -4503,7 +4525,7 @@
     return (
       '<div class="chat-empty-state">' +
       '<div class="chat-empty-logo-card">' +
-      '<img src="/static/dendrophis-logo.png?v=2.0.24" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
+      '<img src="/static/dendrophis-logo.png?v=2.0.27" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
       '</div>' +
       '<div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>' +
       '</div>'
@@ -4668,7 +4690,12 @@
     if (levelName === 'tool') {
       const toolCallId = payload.tool_call_id || null;
       const toolName = payload.tool_name || 'tool';
-      let toolEntry = findChatToolEntry(toolCallId, toolName, { matchPlaceholder: true });
+      const callIndex =
+        typeof payload.index === 'number' && Number.isFinite(payload.index) ? payload.index : null;
+      let toolEntry = findChatToolEntry(toolCallId, toolName, {
+        matchPlaceholder: !toolCallId,
+        callIndex,
+      });
       if (!toolEntry) {
         toolEntry = createChatToolLine('⚡', toolName);
       } else if (toolName && toolName !== 'tool' && (!toolEntry.toolName || toolEntry.toolName === 'tool call')) {
@@ -4678,6 +4705,9 @@
       if (toolCallId) {
         toolEntry.toolCallId = toolCallId;
         chatToolLinesById.set(toolCallId, toolEntry);
+      }
+      if (callIndex !== null && !chatToolArgLinesByIndex.has(callIndex)) {
+        chatToolArgLinesByIndex.set(callIndex, toolEntry);
       }
       // The bridge's "🛠️ Tool call [name] (id)" placeholder text is redundant
       // with the tool name already shown on the line; keep the args slot clean.
@@ -4757,6 +4787,10 @@
     if (!chatMessagesEl || !payload) return;
     const callIndex = Number(payload.index || 0);
     let argEntry = chatToolArgLinesByIndex.get(callIndex);
+    if (argEntry && (!argEntry.lineEl || !argEntry.lineEl.isConnected)) {
+      chatToolArgLinesByIndex.delete(callIndex);
+      argEntry = undefined;
+    }
     if (!argEntry) {
       const toolLine = createChatToolLine('⚙', 'tool call');
       argEntry = {
@@ -4768,9 +4802,11 @@
       };
       chatToolArgLinesByIndex.set(callIndex, argEntry);
     }
-    argEntry.argumentText += payload.delta || '';
+    argEntry.argumentText = (argEntry.argumentText || '') + (payload.delta || '');
     argEntry.hasArgs = argEntry.argumentText.length > 0;
-    argEntry.statusEl.textContent = 'calling';
+    if (!argEntry.isDone) {
+      argEntry.statusEl.textContent = 'calling';
+    }
     argEntry.argsEl.textContent = argEntry.argumentText.slice(-240);
     chatScrollToBottom();
   }
@@ -4783,12 +4819,17 @@
     chatToolArgLinesByIndex.delete(callIndex);
     const toolName = payload.name || 'tool';
     const argumentsText = String(payload.arguments || '');
-    // Prefer the streaming placeholder line so one call renders one card; the
-    // transient TOOL_CALL_DELTA arg line is folded into it and removed.
-    const placeholderEntry = findChatToolEntry(payload.id || null, toolName);
-    const targetEntry = placeholderEntry || argEntry || createChatToolLine('⚙', toolName);
-    if (argEntry && targetEntry !== argEntry) {
-      chatToolArgLinesByIndex.delete(callIndex);
+    const existingEntry = findChatToolEntry(payload.id || null, toolName);
+    const reusableArgEntry =
+      argEntry &&
+      argEntry.lineEl &&
+      argEntry.lineEl.isConnected &&
+      (!argEntry.toolCallId || !payload.id || argEntry.toolCallId === payload.id)
+        ? argEntry
+        : null;
+    const targetEntry = existingEntry || reusableArgEntry || createChatToolLine('⚙', toolName);
+    // Only remove a transient delta line when it isn't owned by another tool_call_id.
+    if (argEntry && targetEntry !== argEntry && (!argEntry.toolCallId || argEntry.toolCallId === payload.id)) {
       argEntry.lineEl.remove();
     }
     targetEntry.toolName = toolName;
@@ -7511,9 +7552,17 @@
   // ---- Memory Viewer, Primer Manager, Theme Picker, Debug Log, Export ----
   const memoryBtnEl = document.getElementById('memory-btn');
   const memoryModalEl = document.getElementById('memory-modal');
+  const memoryViewerCountBadgeEl = document.getElementById('memory-viewer-count-badge');
+  const memoryRefreshBtnEl = document.getElementById('memory-refresh-btn');
   const memoryListEl = document.getElementById('memory-list');
+  const memoryDetailPaneEl = document.getElementById('memory-detail-pane');
+  const memoryTagFiltersEl = document.getElementById('memory-tag-filters');
+  const memorySortSelectEl = document.getElementById('memory-sort-select');
+  const memoryLoadMoreWrapEl = document.getElementById('memory-load-more-wrap');
+  const memoryLoadMoreBtnEl = document.getElementById('memory-load-more-btn');
   const memoryStatusEl = document.getElementById('memory-status');
   const memorySearchInputEl = document.getElementById('memory-search-input');
+  const memorySearchClearBtnEl = document.getElementById('memory-search-clear-btn');
   const memoryCloseBtnEl = document.getElementById('memory-close-btn');
 
   const primerManageBtnEl = document.getElementById('primer-manage-btn');
@@ -7652,80 +7701,501 @@
 
   let memorySearchSeq = 0;
   let memorySearchDebounceId = null;
+  let memoryViewerItems = [];
+  let memoryViewerSelectedId = '';
+  let memoryViewerActiveTag = '';
+  let memoryViewerSort = 'newest';
+  let memoryViewerLimit = 50;
+  let memoryViewerEditingId = '';
+  let memoryViewerDeleteArmedId = '';
+  let memoryViewerDeleteArmTimerId = null;
+  let memoryViewerAvailable = true;
+  let memoryViewerErrorText = '';
+
+  function clearMemoryDeleteArm() {
+    if (memoryViewerDeleteArmTimerId !== null) {
+      clearTimeout(memoryViewerDeleteArmTimerId);
+      memoryViewerDeleteArmTimerId = null;
+    }
+    memoryViewerDeleteArmedId = '';
+  }
+
+  function formatMemoryRelativeTime(isoString) {
+    if (!isoString) return '';
+    const parsedDate = new Date(isoString);
+    if (Number.isNaN(parsedDate.getTime())) return String(isoString).slice(0, 10);
+    const diffSeconds = Math.max(0, Math.floor((Date.now() - parsedDate.getTime()) / 1000));
+    if (diffSeconds < 60) return 'just now';
+    if (diffSeconds < 3600) return `${Math.floor(diffSeconds / 60)}m ago`;
+    if (diffSeconds < 86400) return `${Math.floor(diffSeconds / 3600)}h ago`;
+    if (diffSeconds < 86400 * 7) return `${Math.floor(diffSeconds / 86400)}d ago`;
+    return parsedDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  function getFilteredSortedMemories() {
+    const filteredItems = memoryViewerActiveTag
+      ? memoryViewerItems.filter((entry) => Array.isArray(entry.tags) && entry.tags.includes(memoryViewerActiveTag))
+      : memoryViewerItems.slice();
+    const parseTimestamp = (entry) => {
+      const timeVal = entry && entry.created_at ? Date.parse(entry.created_at) : 0;
+      return Number.isFinite(timeVal) ? timeVal : 0;
+    };
+    if (memoryViewerSort === 'oldest') {
+      filteredItems.sort((firstItem, secondItem) => parseTimestamp(firstItem) - parseTimestamp(secondItem));
+    } else if (memoryViewerSort === 'relevance') {
+      filteredItems.sort((firstItem, secondItem) => {
+        const firstScore = typeof firstItem.score === 'number' ? firstItem.score : -1;
+        const secondScore = typeof secondItem.score === 'number' ? secondItem.score : -1;
+        if (secondScore !== firstScore) return secondScore - firstScore;
+        return parseTimestamp(secondItem) - parseTimestamp(firstItem);
+      });
+    } else {
+      filteredItems.sort((firstItem, secondItem) => parseTimestamp(secondItem) - parseTimestamp(firstItem));
+    }
+    return filteredItems;
+  }
+
+  function renderMemoryTagFilters() {
+    if (!memoryTagFiltersEl) return;
+    const tagCounts = new Map();
+    memoryViewerItems.forEach((entry) => {
+      (Array.isArray(entry.tags) ? entry.tags : []).forEach((tagName) => {
+        if (!tagName) return;
+        tagCounts.set(tagName, (tagCounts.get(tagName) || 0) + 1);
+      });
+    });
+    if (tagCounts.size === 0) {
+      memoryTagFiltersEl.innerHTML = '';
+      memoryTagFiltersEl.classList.add('hidden');
+      return;
+    }
+    const sortedTags = Array.from(tagCounts.entries())
+      .sort((firstPair, secondPair) => secondPair[1] - firstPair[1] || firstPair[0].localeCompare(secondPair[0]))
+      .slice(0, 12);
+    memoryTagFiltersEl.innerHTML = '';
+    const appendFilterPill = (labelText, tagValue, countValue) => {
+      const pillBtn = document.createElement('button');
+      pillBtn.type = 'button';
+      pillBtn.className = 'memory-tag-filter-pill' + (memoryViewerActiveTag === tagValue ? ' active' : '');
+      const textSpan = document.createElement('span');
+      textSpan.textContent = labelText;
+      pillBtn.appendChild(textSpan);
+      if (typeof countValue === 'number') {
+        const countSpan = document.createElement('span');
+        countSpan.className = 'memory-tag-count';
+        countSpan.textContent = String(countValue);
+        pillBtn.appendChild(countSpan);
+      }
+      pillBtn.addEventListener('click', () => {
+        memoryViewerActiveTag = memoryViewerActiveTag === tagValue ? '' : tagValue;
+        clearMemoryDeleteArm();
+        renderMemoryTagFilters();
+        renderMemoryViewerWorkspace();
+      });
+      memoryTagFiltersEl.appendChild(pillBtn);
+    };
+    appendFilterPill('All', '', memoryViewerItems.length);
+    sortedTags.forEach(([tagName, tagCount]) => appendFilterPill(tagName, tagName, tagCount));
+    memoryTagFiltersEl.classList.remove('hidden');
+  }
+
+  function deleteMemoryById(memoryId) {
+    fetch(`/api/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE' })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        clearMemoryDeleteArm();
+        memoryFullCache.delete(memoryId);
+        memoryNodesMap.delete(memoryId);
+        memoryViewerItems = memoryViewerItems.filter((entry) => entry.id !== memoryId);
+        if (memoryViewerSelectedId === memoryId) memoryViewerSelectedId = '';
+        if (memoryViewerEditingId === memoryId) memoryViewerEditingId = '';
+        renderMemoryInsights();
+        renderD3MemoryNebula();
+        if (activeInspectorMemoryId === memoryId) {
+          closeInspectorDrawer();
+        }
+        renderMemoryTagFilters();
+        renderMemoryViewerWorkspace();
+        if (memoryStatusEl) memoryStatusEl.textContent = `Deleted ${memoryId.slice(0, 8)}`;
+      })
+      .catch((deleteError) => {
+        clearMemoryDeleteArm();
+        if (memoryStatusEl) memoryStatusEl.textContent = `Delete failed: ${deleteError.message}`;
+        renderMemoryViewerDetail();
+      });
+  }
+
+  function renderMemoryViewerDetail() {
+    if (!memoryDetailPaneEl) return;
+    const visibleItems = getFilteredSortedMemories();
+    const selectedRecord = visibleItems.find((entry) => entry.id === memoryViewerSelectedId);
+    memoryDetailPaneEl.innerHTML = '';
+    if (!selectedRecord) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'empty-state';
+      emptyEl.textContent = memoryViewerAvailable ? 'Select a memory to inspect or edit.' : 'Memory store unavailable.';
+      memoryDetailPaneEl.appendChild(emptyEl);
+      return;
+    }
+
+    if (memoryViewerEditingId === selectedRecord.id) {
+      const editorWrap = document.createElement('div');
+      editorWrap.className = 'memory-editor';
+      const headerRow = document.createElement('div');
+      headerRow.className = 'memory-detail-id';
+      headerRow.textContent = `Editing ${selectedRecord.id}`;
+      const contentLabel = document.createElement('label');
+      contentLabel.className = 'memory-editor-label';
+      contentLabel.textContent = 'Content';
+      const contentTextarea = document.createElement('textarea');
+      contentTextarea.className = 'memory-editor-textarea';
+      contentTextarea.value = String(selectedRecord.content || '');
+      contentLabel.appendChild(contentTextarea);
+
+      const tagsLabel = document.createElement('label');
+      tagsLabel.className = 'memory-editor-label';
+      tagsLabel.textContent = 'Tags (comma-separated)';
+      const tagsInput = document.createElement('input');
+      tagsInput.type = 'text';
+      tagsInput.className = 'memory-editor-tags-input';
+      tagsInput.value = (Array.isArray(selectedRecord.tags) ? selectedRecord.tags : []).join(', ');
+      tagsLabel.appendChild(tagsInput);
+
+      const errorEl = document.createElement('div');
+      errorEl.className = 'memory-editor-error hidden';
+
+      const actionsEl = document.createElement('div');
+      actionsEl.className = 'memory-editor-actions';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'settings-save-btn';
+      saveBtn.textContent = 'Save Changes';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'sidebar-mini-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => {
+        memoryViewerEditingId = '';
+        renderMemoryViewerDetail();
+      });
+      saveBtn.addEventListener('click', () => {
+        const nextContent = contentTextarea.value.trim();
+        if (!nextContent) {
+          errorEl.textContent = 'Content cannot be empty.';
+          errorEl.classList.remove('hidden');
+          return;
+        }
+        const nextTags = tagsInput.value
+          .split(',')
+          .map((tagPart) => tagPart.trim())
+          .filter(Boolean);
+        saveBtn.disabled = true;
+        errorEl.classList.add('hidden');
+        fetch(`/api/memories/${encodeURIComponent(selectedRecord.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: nextContent, tags: nextTags }),
+        })
+          .then(async (response) => {
+            if (response.status === 404 || response.status === 405) {
+              throw new Error('Inline editing requires restarting the Dendrophis web server.');
+            }
+            const responseBody = await response.json().catch(() => null);
+            if (!response.ok) {
+              throw new Error((responseBody && responseBody.error) || `HTTP ${response.status}`);
+            }
+            return responseBody && responseBody.memory ? responseBody.memory : null;
+          })
+          .then((updatedRecord) => {
+            const mergedRecord = {
+              ...selectedRecord,
+              ...(updatedRecord || { content: nextContent, tags: nextTags }),
+            };
+            memoryViewerItems = memoryViewerItems.map((entry) =>
+              entry.id === selectedRecord.id ? mergedRecord : entry
+            );
+            memoryFullCache.set(selectedRecord.id, mergedRecord);
+            if (memoryNodesMap.has(selectedRecord.id)) {
+              memoryNodesMap.set(selectedRecord.id, {
+                ...memoryNodesMap.get(selectedRecord.id),
+                content: mergedRecord.content,
+                tags: mergedRecord.tags,
+              });
+              renderMemoryInsights();
+              renderD3MemoryNebula();
+            }
+            memoryViewerEditingId = '';
+            renderMemoryTagFilters();
+            renderMemoryViewerWorkspace();
+            if (memoryStatusEl) memoryStatusEl.textContent = `Saved ${selectedRecord.id.slice(0, 8)}`;
+          })
+          .catch((saveError) => {
+            saveBtn.disabled = false;
+            errorEl.textContent = saveError.message;
+            errorEl.classList.remove('hidden');
+          });
+      });
+      actionsEl.append(saveBtn, cancelBtn);
+      editorWrap.append(headerRow, contentLabel, tagsLabel, errorEl, actionsEl);
+      memoryDetailPaneEl.appendChild(editorWrap);
+      contentTextarea.focus();
+      return;
+    }
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'memory-detail-header';
+    const idGroupEl = document.createElement('div');
+    idGroupEl.className = 'memory-detail-id-group';
+    const idEl = document.createElement('div');
+    idEl.className = 'memory-detail-id';
+    idEl.textContent = selectedRecord.id;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'memory-detail-meta';
+    const addMetaPill = (pillText, extraClass) => {
+      const pillEl = document.createElement('span');
+      pillEl.className = 'drawer-meta-pill' + (extraClass ? ` ${extraClass}` : '');
+      pillEl.textContent = pillText;
+      metaEl.appendChild(pillEl);
+    };
+    if (typeof selectedRecord.score === 'number' && Number.isFinite(selectedRecord.score)) {
+      const scorePct = Math.round(selectedRecord.score * 100);
+      addMetaPill(`match: ${scorePct}%`, scorePct >= 80 ? 'meta-success' : scorePct >= 60 ? 'meta-running' : '');
+    }
+    if (selectedRecord.source) addMetaPill(`source: ${selectedRecord.source}`);
+    if (selectedRecord.project_id) {
+      const projectLabel =
+        selectedRecord.project_id === 'global' ? 'global' : String(selectedRecord.project_id).slice(0, 24);
+      addMetaPill(`project: ${projectLabel}`);
+    }
+    if (selectedRecord.created_at) {
+      addMetaPill(`created: ${String(selectedRecord.created_at).slice(0, 19).replace('T', ' ')}`);
+    }
+    if (selectedRecord.updated_at && selectedRecord.updated_at !== selectedRecord.created_at) {
+      addMetaPill(`updated: ${String(selectedRecord.updated_at).slice(0, 19).replace('T', ' ')}`);
+    }
+    idGroupEl.append(idEl, metaEl);
+
+    const actionsEl = document.createElement('div');
+    actionsEl.className = 'memory-detail-actions';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'sidebar-mini-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.addEventListener('click', () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard
+          .writeText(String(selectedRecord.content || ''))
+          .then(() => {
+            copyBtn.textContent = 'Copied';
+            setTimeout(() => {
+              copyBtn.textContent = 'Copy';
+            }, 1200);
+          })
+          .catch(() => {});
+      }
+    });
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'sidebar-mini-btn';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', () => {
+      clearMemoryDeleteArm();
+      memoryViewerEditingId = selectedRecord.id;
+      renderMemoryViewerDetail();
+    });
+    const isDeleteArmed = memoryViewerDeleteArmedId === selectedRecord.id;
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'sidebar-mini-btn memory-delete-btn' + (isDeleteArmed ? ' armed' : '');
+    deleteBtn.textContent = isDeleteArmed ? 'Confirm Delete?' : 'Delete';
+    deleteBtn.addEventListener('click', () => {
+      if (memoryViewerDeleteArmedId === selectedRecord.id) {
+        deleteMemoryById(selectedRecord.id);
+        return;
+      }
+      clearMemoryDeleteArm();
+      memoryViewerDeleteArmedId = selectedRecord.id;
+      memoryViewerDeleteArmTimerId = setTimeout(() => {
+        memoryViewerDeleteArmTimerId = null;
+        memoryViewerDeleteArmedId = '';
+        renderMemoryViewerDetail();
+      }, 4000);
+      renderMemoryViewerDetail();
+    });
+    actionsEl.append(copyBtn, editBtn, deleteBtn);
+    headerEl.append(idGroupEl, actionsEl);
+    memoryDetailPaneEl.appendChild(headerEl);
+
+    const bodyCardEl = document.createElement('div');
+    bodyCardEl.className = 'memory-detail-body';
+    const rawContent = String(selectedRecord.content || '');
+    const parsedContent = tryParseJsonValue(rawContent);
+    if (parsedContent.ok) {
+      bodyCardEl.appendChild(createJsonTreeView(parsedContent.value, { defaultOpenDepth: 2 }));
+    } else {
+      const markdownEl = document.createElement('div');
+      markdownEl.className = 'memory-detail-markdown';
+      markdownEl.innerHTML = renderMarkdown(rawContent || '(empty)');
+      bodyCardEl.appendChild(markdownEl);
+    }
+    memoryDetailPaneEl.appendChild(bodyCardEl);
+
+    const recordTags = Array.isArray(selectedRecord.tags) ? selectedRecord.tags : [];
+    if (recordTags.length > 0) {
+      const tagsRowEl = document.createElement('div');
+      tagsRowEl.className = 'memory-detail-tags';
+      const tagsLabelEl = document.createElement('span');
+      tagsLabelEl.className = 'memory-detail-tags-label';
+      tagsLabelEl.textContent = 'Tags';
+      tagsRowEl.appendChild(tagsLabelEl);
+      recordTags.forEach((tagName) => {
+        const chipEl = document.createElement('button');
+        chipEl.type = 'button';
+        chipEl.className = 'memory-tag-chip clickable';
+        chipEl.textContent = tagName;
+        chipEl.addEventListener('click', () => {
+          memoryViewerActiveTag = memoryViewerActiveTag === tagName ? '' : tagName;
+          clearMemoryDeleteArm();
+          renderMemoryTagFilters();
+          renderMemoryViewerWorkspace();
+        });
+        tagsRowEl.appendChild(chipEl);
+      });
+      memoryDetailPaneEl.appendChild(tagsRowEl);
+    }
+  }
+
+  function renderMemoryViewerWorkspace() {
+    if (!memoryListEl) return;
+    const visibleItems = getFilteredSortedMemories();
+    if (memoryViewerCountBadgeEl) {
+      memoryViewerCountBadgeEl.textContent = memoryViewerActiveTag
+        ? `${visibleItems.length}/${memoryViewerItems.length}`
+        : String(memoryViewerItems.length);
+    }
+    if (!memoryViewerAvailable) {
+      memoryListEl.innerHTML = '<div class="empty-state">Memory store unavailable.</div>';
+      if (memoryStatusEl) memoryStatusEl.textContent = memoryViewerErrorText || 'Unavailable';
+      if (memoryLoadMoreWrapEl) memoryLoadMoreWrapEl.classList.add('hidden');
+      renderMemoryViewerDetail();
+      return;
+    }
+    if (visibleItems.length === 0) {
+      memoryViewerSelectedId = '';
+      memoryListEl.innerHTML = '<div class="empty-state">No memories match the current filter.</div>';
+      if (memoryStatusEl) memoryStatusEl.textContent = '0 memories shown';
+      if (memoryLoadMoreWrapEl) memoryLoadMoreWrapEl.classList.add('hidden');
+      renderMemoryViewerDetail();
+      return;
+    }
+    if (!visibleItems.some((entry) => entry.id === memoryViewerSelectedId)) {
+      memoryViewerSelectedId = visibleItems[0].id;
+    }
+
+    memoryListEl.innerHTML = '';
+    visibleItems.forEach((memoryEntry) => {
+      const cardBtn = document.createElement('button');
+      cardBtn.type = 'button';
+      cardBtn.className = 'memory-card' + (memoryEntry.id === memoryViewerSelectedId ? ' active' : '');
+      cardBtn.dataset.memoryId = memoryEntry.id;
+      cardBtn.addEventListener('click', () => {
+        if (memoryViewerSelectedId !== memoryEntry.id) {
+          clearMemoryDeleteArm();
+          memoryViewerEditingId = '';
+          memoryViewerSelectedId = memoryEntry.id;
+          memoryListEl.querySelectorAll('.memory-card').forEach((existingCard) => {
+            existingCard.classList.toggle('active', existingCard.dataset.memoryId === memoryEntry.id);
+          });
+          renderMemoryViewerDetail();
+        }
+      });
+
+      const previewEl = document.createElement('div');
+      previewEl.className = 'memory-card-preview';
+      previewEl.textContent = String(memoryEntry.content || '(empty)');
+      cardBtn.appendChild(previewEl);
+
+      const entryTags = Array.isArray(memoryEntry.tags) ? memoryEntry.tags : [];
+      if (entryTags.length > 0) {
+        const tagsRowEl = document.createElement('div');
+        tagsRowEl.className = 'memory-card-tags';
+        entryTags.slice(0, 4).forEach((tagName) => {
+          const tagSpan = document.createElement('span');
+          tagSpan.className = 'memory-tag-chip clickable';
+          tagSpan.textContent = tagName;
+          tagSpan.addEventListener('click', (clickEvent) => {
+            clickEvent.stopPropagation();
+            memoryViewerActiveTag = memoryViewerActiveTag === tagName ? '' : tagName;
+            clearMemoryDeleteArm();
+            renderMemoryTagFilters();
+            renderMemoryViewerWorkspace();
+          });
+          tagsRowEl.appendChild(tagSpan);
+        });
+        if (entryTags.length > 4) {
+          const moreSpan = document.createElement('span');
+          moreSpan.className = 'memory-tag-chip';
+          moreSpan.textContent = `+${entryTags.length - 4}`;
+          tagsRowEl.appendChild(moreSpan);
+        }
+        cardBtn.appendChild(tagsRowEl);
+      }
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'memory-card-meta';
+      const idSpan = document.createElement('span');
+      idSpan.className = 'memory-id-pill';
+      idSpan.textContent = String(memoryEntry.id || '').slice(0, 8);
+      metaEl.appendChild(idSpan);
+      if (typeof memoryEntry.score === 'number' && Number.isFinite(memoryEntry.score)) {
+        const scoreSpan = document.createElement('span');
+        scoreSpan.className = 'memory-score-pill';
+        scoreSpan.textContent = `${Math.round(memoryEntry.score * 100)}%`;
+        metaEl.appendChild(scoreSpan);
+      }
+      if (memoryEntry.created_at) {
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'memory-time-label';
+        timeSpan.textContent = formatMemoryRelativeTime(memoryEntry.created_at);
+        timeSpan.title = String(memoryEntry.created_at).slice(0, 19).replace('T', ' ');
+        metaEl.appendChild(timeSpan);
+      }
+      cardBtn.appendChild(metaEl);
+      memoryListEl.appendChild(cardBtn);
+    });
+
+    if (memoryLoadMoreWrapEl) {
+      const canLoadMore = memoryViewerItems.length >= memoryViewerLimit && memoryViewerLimit < 500;
+      memoryLoadMoreWrapEl.classList.toggle('hidden', !canLoadMore);
+    }
+    if (memoryStatusEl) {
+      const tagSuffix = memoryViewerActiveTag ? ` · tag: ${memoryViewerActiveTag}` : '';
+      memoryStatusEl.textContent = `${visibleItems.length} memory ${visibleItems.length === 1 ? 'entry' : 'entries'}${tagSuffix}`;
+    }
+    renderMemoryViewerDetail();
+  }
 
   function fetchMemories(queryText) {
     if (!memoryListEl) return;
     const requestSeq = ++memorySearchSeq;
     if (memoryStatusEl) memoryStatusEl.textContent = 'Loading…';
-    fetch(`/api/memories?query=${encodeURIComponent(queryText || '')}&limit=50`)
+    fetch(`/api/memories?query=${encodeURIComponent(queryText || '')}&limit=${memoryViewerLimit}`)
       .then((response) => response.json())
       .then((data) => {
         if (requestSeq !== memorySearchSeq) return;
-        const items = Array.isArray(data.memories) ? data.memories : [];
-        memoryListEl.innerHTML = '';
-        if (!data.available) {
-          memoryListEl.innerHTML = '<div class="empty-state">Memory store unavailable.</div>';
-          if (memoryStatusEl) memoryStatusEl.textContent = data.error || 'Unavailable';
-          return;
+        memoryViewerAvailable = Boolean(data && data.available);
+        memoryViewerErrorText = data && data.error ? String(data.error) : '';
+        memoryViewerItems = Array.isArray(data && data.memories) ? data.memories : [];
+        if (
+          memoryViewerActiveTag &&
+          !memoryViewerItems.some(
+            (entry) => Array.isArray(entry.tags) && entry.tags.includes(memoryViewerActiveTag)
+          )
+        ) {
+          memoryViewerActiveTag = '';
         }
-        if (items.length === 0) {
-          memoryListEl.innerHTML = '<div class="empty-state">No memories found.</div>';
-        }
-        items.forEach((memoryEntry) => {
-          const rowEl = document.createElement('div');
-          rowEl.className = 'session-row';
-          const mainEl = document.createElement('div');
-          mainEl.className = 'session-row-main session-row-clickable';
-          const openStoredMemory = () => {
-            openMemoryInspector({
-              ...memoryEntry,
-              action: 'stored',
-              relevance: typeof memoryEntry.score === 'number' ? memoryEntry.score : undefined,
-              _fullLoaded: true,
-            });
-          };
-          mainEl.addEventListener('click', openStoredMemory);
-          const previewEl = document.createElement('div');
-          previewEl.className = 'session-row-preview';
-          previewEl.textContent = memoryEntry.content || '(empty)';
-          const metaEl = document.createElement('div');
-          metaEl.className = 'session-row-meta';
-          const tagsLabel = (memoryEntry.tags || []).join(', ');
-          metaEl.textContent = `${memoryEntry.id.slice(0, 8)} · ${tagsLabel || 'no tags'}${memoryEntry.created_at ? ` · ${memoryEntry.created_at}` : ''}`;
-          mainEl.append(previewEl, metaEl);
-          const actionsEl = document.createElement('div');
-          actionsEl.className = 'session-row-actions';
-          const viewBtn = document.createElement('button');
-          viewBtn.type = 'button';
-          viewBtn.className = 'sidebar-mini-btn';
-          viewBtn.textContent = 'View';
-          viewBtn.addEventListener('click', openStoredMemory);
-          const deleteBtn = document.createElement('button');
-          deleteBtn.type = 'button';
-          deleteBtn.className = 'sidebar-mini-btn';
-          deleteBtn.textContent = 'Delete';
-          deleteBtn.addEventListener('click', () => {
-            fetch(`/api/memories/${encodeURIComponent(memoryEntry.id)}`, { method: 'DELETE' })
-              .then((response) => {
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                memoryFullCache.delete(memoryEntry.id);
-                memoryNodesMap.delete(memoryEntry.id);
-                renderMemoryInsights();
-                renderD3MemoryNebula();
-                if (activeInspectorMemoryId === memoryEntry.id) {
-                  closeInspectorDrawer();
-                }
-                fetchMemories(memorySearchInputEl ? memorySearchInputEl.value : '');
-              })
-              .catch((deleteError) => {
-                if (memoryStatusEl) memoryStatusEl.textContent = `Delete failed: ${deleteError.message}`;
-              });
-          });
-          actionsEl.append(viewBtn, deleteBtn);
-          rowEl.append(mainEl, actionsEl);
-          memoryListEl.appendChild(rowEl);
-        });
-        if (memoryStatusEl) memoryStatusEl.textContent = `${items.length} memory entries`;
+        renderMemoryTagFilters();
+        renderMemoryViewerWorkspace();
       })
       .catch((fetchError) => {
         if (requestSeq === memorySearchSeq && memoryStatusEl) {
@@ -7737,6 +8207,12 @@
   function openMemoryViewer() {
     if (!memoryModalEl) return;
     closeOtherModals(memoryModalEl);
+    clearMemoryDeleteArm();
+    memoryViewerEditingId = '';
+    if (memorySortSelectEl) memorySortSelectEl.value = memoryViewerSort;
+    if (memorySearchClearBtnEl && memorySearchInputEl) {
+      memorySearchClearBtnEl.classList.toggle('hidden', !memorySearchInputEl.value);
+    }
     memoryModalEl.classList.remove('hidden');
     fetchMemories(memorySearchInputEl ? memorySearchInputEl.value : '');
     if (memorySearchInputEl) memorySearchInputEl.focus();
@@ -7804,7 +8280,7 @@
       themeStylesheetEl.setAttribute('href', '');
       return;
     }
-    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.24`;
+    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.27`;
     if (themeStylesheetEl.getAttribute('href') !== cacheBustedHref) {
       themeStylesheetEl.setAttribute('href', cacheBustedHref);
     }
@@ -8176,9 +8652,58 @@
   }
 
   if (memoryBtnEl) memoryBtnEl.addEventListener('click', openMemoryViewer);
-  if (memoryCloseBtnEl) memoryCloseBtnEl.addEventListener('click', () => memoryModalEl && memoryModalEl.classList.add('hidden'));
+  if (memoryCloseBtnEl) {
+    memoryCloseBtnEl.addEventListener('click', () => {
+      clearMemoryDeleteArm();
+      memoryViewerEditingId = '';
+      if (memoryModalEl) memoryModalEl.classList.add('hidden');
+    });
+  }
+  if (memoryRefreshBtnEl) {
+    memoryRefreshBtnEl.addEventListener('click', () => {
+      fetchMemories(memorySearchInputEl ? memorySearchInputEl.value : '');
+    });
+  }
+  if (memorySortSelectEl) {
+    memorySortSelectEl.addEventListener('change', () => {
+      memoryViewerSort = memorySortSelectEl.value || 'newest';
+      renderMemoryViewerWorkspace();
+    });
+  }
+  if (memoryLoadMoreBtnEl) {
+    memoryLoadMoreBtnEl.addEventListener('click', () => {
+      if (memoryViewerLimit < 100) memoryViewerLimit = 100;
+      else if (memoryViewerLimit < 200) memoryViewerLimit = 200;
+      else memoryViewerLimit = 500;
+      fetchMemories(memorySearchInputEl ? memorySearchInputEl.value : '');
+    });
+  }
+  if (memorySearchClearBtnEl && memorySearchInputEl) {
+    memorySearchClearBtnEl.addEventListener('click', () => {
+      memorySearchInputEl.value = '';
+      memorySearchClearBtnEl.classList.add('hidden');
+      if (memoryViewerSort === 'relevance') {
+        memoryViewerSort = 'newest';
+        if (memorySortSelectEl) memorySortSelectEl.value = 'newest';
+      }
+      memoryViewerLimit = 50;
+      fetchMemories('');
+      memorySearchInputEl.focus();
+    });
+  }
   if (memorySearchInputEl) {
     memorySearchInputEl.addEventListener('input', () => {
+      const hasQuery = Boolean(memorySearchInputEl.value.trim());
+      if (memorySearchClearBtnEl) {
+        memorySearchClearBtnEl.classList.toggle('hidden', !memorySearchInputEl.value);
+      }
+      if (hasQuery && memoryViewerSort !== 'relevance') {
+        memoryViewerSort = 'relevance';
+        if (memorySortSelectEl) memorySortSelectEl.value = 'relevance';
+      } else if (!hasQuery && memoryViewerSort === 'relevance') {
+        memoryViewerSort = 'newest';
+        if (memorySortSelectEl) memorySortSelectEl.value = 'newest';
+      }
       if (memorySearchDebounceId !== null) clearTimeout(memorySearchDebounceId);
       memorySearchDebounceId = setTimeout(() => {
         memorySearchDebounceId = null;
@@ -8186,6 +8711,32 @@
       }, 150);
     });
   }
+  document.addEventListener('keydown', (keyEvent) => {
+    if (!memoryModalEl || memoryModalEl.classList.contains('hidden')) return;
+    if (memoryViewerEditingId) return;
+    const activeTag = document.activeElement ? document.activeElement.tagName.toLowerCase() : '';
+    if (activeTag === 'textarea' || activeTag === 'select') return;
+    if (keyEvent.key !== 'ArrowDown' && keyEvent.key !== 'ArrowUp') return;
+    const visibleItems = getFilteredSortedMemories();
+    if (!visibleItems.length) return;
+    keyEvent.preventDefault();
+    const currentIndex = visibleItems.findIndex((entry) => entry.id === memoryViewerSelectedId);
+    const stepDelta = keyEvent.key === 'ArrowDown' ? 1 : -1;
+    const nextIndex =
+      currentIndex === -1
+        ? 0
+        : Math.max(0, Math.min(visibleItems.length - 1, currentIndex + stepDelta));
+    const nextId = visibleItems[nextIndex].id;
+    if (nextId !== memoryViewerSelectedId) {
+      clearMemoryDeleteArm();
+      memoryViewerSelectedId = nextId;
+      renderMemoryViewerWorkspace();
+      const activeCard = memoryListEl && memoryListEl.querySelector(`.memory-card[data-memory-id="${nextId}"]`);
+      if (activeCard && typeof activeCard.scrollIntoView === 'function') {
+        activeCard.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  });
   if (primerManageBtnEl) primerManageBtnEl.addEventListener('click', openPrimerManager);
   if (primerCloseBtnEl) primerCloseBtnEl.addEventListener('click', () => primerModalEl && primerModalEl.classList.add('hidden'));
   if (primerAddBtnEl) {

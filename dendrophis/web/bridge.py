@@ -1542,6 +1542,7 @@ class EventBridge:
                 "level": "tool",
                 "tool_name": event.name,
                 "tool_call_id": event.id,
+                "index": event.index,
             },
         )
         with self._state_lock:
@@ -2445,6 +2446,63 @@ class EventBridge:
         if not deleted:
             return f"Memory not found: {memory_id}"
         return None
+
+    def update_memory(
+        self,
+        memory_id: str,
+        *,
+        content: str | None = None,
+        tags: list[str] | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Update a memory's content and/or tags; returns (record, error_message)."""
+        memory_store = getattr(self._config_session, "memory_store", None) or getattr(
+            self._config_session, "_memory_store", None
+        )
+        if memory_store is None:
+            return None, "Memory store unavailable."
+        if not memory_id:
+            return None, "Missing memory id."
+        update_fields: dict[str, Any] = {}
+        if content is not None:
+            cleaned_content = content.strip()
+            if not cleaned_content:
+                return None, "Memory content cannot be empty."
+            update_fields["content"] = cleaned_content
+        if tags is not None:
+            normalized_tags: list[str] = []
+            seen_tags: set[str] = set()
+            for raw_tag in tags:
+                cleaned_tag = str(raw_tag).strip()
+                if cleaned_tag and cleaned_tag not in seen_tags:
+                    seen_tags.add(cleaned_tag)
+                    normalized_tags.append(cleaned_tag)
+            update_fields["tags"] = normalized_tags
+        if not update_fields:
+            return None, "No fields to update."
+        try:
+            updated_entry = memory_store.update_memory(memory_id, **update_fields)
+        except ValueError as validation_error:
+            return None, str(validation_error)
+        except Exception as update_error:
+            logger.debug("Memory update failed for %s: %s", memory_id, update_error)
+            return None, f"Update failed: {update_error}"
+        if updated_entry is None:
+            return None, f"Memory not found: {memory_id}"
+        if hasattr(updated_entry, "to_dict"):
+            record = updated_entry.to_dict()
+            record.pop("embedding_blob", None)
+            return record, None
+        return {
+            "id": str(getattr(updated_entry, "id", "") or memory_id),
+            "content": str(getattr(updated_entry, "content", "")),
+            "summary": str(getattr(updated_entry, "summary", "") or ""),
+            "tags": list(getattr(updated_entry, "tags", []) or []),
+            "source": str(getattr(updated_entry, "source", "") or ""),
+            "project_id": str(getattr(updated_entry, "project_id", "") or ""),
+            "session_id": str(getattr(updated_entry, "session_id", "") or ""),
+            "created_at": str(getattr(updated_entry, "created_at", "") or ""),
+            "updated_at": str(getattr(updated_entry, "updated_at", "") or ""),
+        }, None
 
     def get_primer_payload(self) -> dict[str, Any]:
         """Return tracked primer files and metadata from the attached session."""

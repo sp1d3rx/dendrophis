@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,400,0,0&display=block" rel="stylesheet">
-  <link rel="icon" type="image/png" href="/static/dendrophis-mark.png?v=2.0.24">
-  <link rel="stylesheet" href="/static/style.css?v=2.0.24">
+  <link rel="icon" type="image/png" href="/static/dendrophis-mark.png?v=2.0.27">
+  <link rel="stylesheet" href="/static/style.css?v=2.0.27">
   <link id="theme-stylesheet" rel="stylesheet" href="">
   <!-- D3.js for visual rendering -->
   <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
@@ -18,7 +18,7 @@
   <div id="app-splash" class="app-splash" role="status" aria-live="polite" aria-label="Loading Dendrophis">
     <div class="splash-card">
       <div class="splash-logo-frame">
-        <img src="/static/dendrophis-logo.png?v=2.0.24" alt="Dendrophis AI Harness" class="splash-logo-img" />
+        <img src="/static/dendrophis-logo.png?v=2.0.27" alt="Dendrophis AI Harness" class="splash-logo-img" />
       </div>
       <div class="splash-progress-track" aria-hidden="true">
         <div class="splash-progress-bar"></div>
@@ -31,7 +31,7 @@
     <header class="navbar">
       <div class="brand">
         <div class="logo-icon">
-          <img src="/static/dendrophis-mark.png?v=2.0.24" alt="Dendrophis" class="brand-logo-img" />
+          <img src="/static/dendrophis-mark.png?v=2.0.27" alt="Dendrophis" class="brand-logo-img" />
         </div>
         <div class="brand-text">
           <h1>DENDROPHIS</h1>
@@ -365,7 +365,7 @@
         <div class="panel-body chat-body" id="chat-messages">
           <div class="chat-empty-state">
             <div class="chat-empty-logo-card">
-              <img src="/static/dendrophis-logo.png?v=2.0.24" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />
+              <img src="/static/dendrophis-logo.png?v=2.0.27" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />
             </div>
             <div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>
           </div>
@@ -657,17 +657,53 @@
 
     <!-- Memory Viewer Modal (TUI MemoryViewerScreen parity) -->
     <div id="memory-modal" class="settings-modal hidden">
-      <div class="settings-dialog settings-dialog-wide">
+      <div class="settings-dialog memory-dialog">
         <div class="settings-header">
-          <h3>Memory Viewer</h3>
-          <input id="memory-search-input" class="search-input" type="text" placeholder="Search memories…" />
-          <button id="memory-close-btn" class="btn-icon" title="Close Memory Viewer">✕</button>
+          <div class="debug-header-title">
+            <h3>Memory Viewer</h3>
+            <span id="memory-viewer-count-badge" class="badge">0</span>
+          </div>
+          <div class="debug-header-actions">
+            <button id="memory-refresh-btn" class="sidebar-mini-btn" type="button">Refresh</button>
+            <button id="memory-close-btn" class="btn-icon" type="button" title="Close Memory Viewer">✕</button>
+          </div>
         </div>
-        <div id="memory-list" class="session-list">
-          <div class="empty-state">Loading memories…</div>
+        <div class="memory-toolbar">
+          <div class="memory-search-wrap">
+            <span class="material-symbols-outlined memory-search-icon" aria-hidden="true">search</span>
+            <input
+              id="memory-search-input"
+              class="memory-search-input"
+              type="text"
+              placeholder="Search memories semantically or by keyword…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="memory-search-clear-btn" class="memory-search-clear hidden" type="button" title="Clear search" aria-label="Clear search">✕</button>
+          </div>
+          <select id="memory-sort-select" class="memory-sort-select" aria-label="Sort memories">
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+            <option value="relevance">Relevance</option>
+          </select>
         </div>
-        <div class="settings-footer">
+        <div id="memory-tag-filters" class="memory-tag-filters hidden"></div>
+        <div class="memory-workspace">
+          <div class="memory-list-pane">
+            <div id="memory-list" class="memory-list">
+              <div class="empty-state">Loading memories…</div>
+            </div>
+            <div id="memory-load-more-wrap" class="memory-load-more-wrap hidden">
+              <button id="memory-load-more-btn" class="sidebar-mini-btn" type="button">Load more</button>
+            </div>
+          </div>
+          <div id="memory-detail-pane" class="memory-detail-pane">
+            <div class="empty-state">Select a memory to inspect or edit.</div>
+          </div>
+        </div>
+        <div class="settings-footer memory-footer">
           <span id="memory-status" class="settings-status"></span>
+          <span class="memory-kbd-hint">↑/↓ navigate · Esc close</span>
         </div>
       </div>
     </div>
@@ -770,6 +806,6 @@
     <div id="ui-tooltip" class="ui-tooltip hidden" role="tooltip"></div>
   </div>
 
-  <script src="/static/app.js?v=2.0.24"></script>
+  <script src="/static/app.js?v=2.0.27"></script>
 </body>
 </html>

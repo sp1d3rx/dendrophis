@@ -298,7 +298,7 @@ def create_app(
     @app.get("/api/memories")
     async def get_memories(query: str = "", limit: int = 50) -> JSONResponse:
         """Browse or search stored memories for the Memory Viewer modal."""
-        bounded_limit = max(1, min(limit, 200))
+        bounded_limit = max(1, min(limit, 500))
         payload = await asyncio.to_thread(bridge.get_memories_payload, query, bounded_limit)
         return JSONResponse(payload)
 
@@ -308,6 +308,34 @@ def create_app(
         record = await asyncio.to_thread(bridge.get_memory_by_id, memory_id)
         if record is None:
             return JSONResponse({"error": "Memory not found"}, status_code=404)
+        return JSONResponse({"available": True, "memory": record}, headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/memories/{memory_id}")
+    async def patch_memory_endpoint(memory_id: str, request: Request) -> JSONResponse:
+        """Update a memory entry's content and/or tags."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        raw_content = body.get("content")
+        raw_tags = body.get("tags")
+        content_value = str(raw_content) if raw_content is not None else None
+        tags_value: list[str] | None = None
+        if raw_tags is not None:
+            if not isinstance(raw_tags, list):
+                return JSONResponse({"error": "Expected 'tags' to be a list of strings"}, status_code=400)
+            tags_value = [str(item) for item in raw_tags]
+        record, error_message = await asyncio.to_thread(
+            bridge.update_memory,
+            memory_id,
+            content=content_value,
+            tags=tags_value,
+        )
+        if error_message:
+            status_code = 404 if error_message.startswith("Memory not found:") else 400
+            return JSONResponse({"error": error_message}, status_code=status_code)
         return JSONResponse({"available": True, "memory": record}, headers={"Cache-Control": "no-store"})
 
     @app.delete("/api/memories/{memory_id}")
