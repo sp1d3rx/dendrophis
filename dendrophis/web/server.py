@@ -6,8 +6,10 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import uvicorn
@@ -36,7 +38,11 @@ def _is_allowed_origin(origin: str | None, allowed_origins: set[str] | None = No
     return parsed_origin.hostname in ("localhost", "127.0.0.1", "::1")
 
 
-def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) -> FastAPI:
+def create_app(
+    bridge: EventBridge,
+    allowed_origins: list[str] | None = None,
+    on_quit: Callable[[], None] | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(title="Dendrophis Web Observability Interface")
     allowed_origins_set = set(allowed_origins) if allowed_origins else None
@@ -64,16 +70,264 @@ def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) ->
         if not isinstance(body, dict):
             return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
         text = str(body.get("text", ""))
-        if not text.strip():
+        raw_images = body.get("images")
+        chat_images = raw_images if isinstance(raw_images, list) else None
+        if not text.strip() and not chat_images:
             return JSONResponse({"error": "Missing 'text'"}, status_code=400)
         if text.lstrip().startswith("/"):
             command_error = bridge.run_slash_command(text)
             if command_error:
                 return JSONResponse({"error": command_error}, status_code=400)
             return JSONResponse({"status": "accepted", "kind": "command"})
-        if not bridge.submit_chat(text):
+        if not bridge.submit_chat(text, images=chat_images):
             return JSONResponse({"error": "Chat unavailable: no event bus attached"}, status_code=503)
         return JSONResponse({"status": "accepted", "kind": "chat"})
+
+    @app.post("/api/approval")
+    async def post_approval(request: Request) -> JSONResponse:
+        """Non-WS fallback for answering an approval card ({type:'approval'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        approval_error = bridge.respond_to_approval(None, body)
+        if approval_error:
+            return JSONResponse({"error": approval_error}, status_code=400)
+        return JSONResponse({"status": "accepted", "kind": "approval"})
+
+    @app.post("/api/settings")
+    async def post_settings(request: Request) -> JSONResponse:
+        """Apply one settings-screen change (non-WS fallback for {type:'settings'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        settings_key = str(body.get("key", ""))
+        settings_error = bridge.apply_settings(settings_key, body.get("value"))
+        if settings_error:
+            return JSONResponse({"error": settings_error}, status_code=400)
+        return JSONResponse({"status": "accepted", "key": settings_key})
+
+    @app.post("/api/settings-save")
+    async def post_settings_save(request: Request) -> JSONResponse:
+        """Full settings-screen save (non-WS fallback for {type:'settings_save'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        error = bridge.save_settings(body)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        bridge.broadcast_settings_schema()
+        return JSONResponse({"status": "saved"})
+
+    @app.post("/api/settings-switch-config")
+    async def post_settings_switch_config(request: Request) -> JSONResponse:
+        """Switch the active config file (non-WS fallback for {type:'settings_switch_config'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        config_path = str(body.get("path", "")).strip()
+        error = bridge.switch_config_file(config_path)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        return JSONResponse({"status": "switched", "path": config_path})
+
+    @app.post("/api/settings-calibrate")
+    async def post_settings_calibrate(request: Request) -> JSONResponse:
+        """Start background model calibration (non-WS fallback for {type:'settings_calibrate'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        error = bridge.start_calibration(body)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        return JSONResponse({"status": "calibrating"})
+
+    @app.post("/api/model-favorite")
+    async def post_model_favorite(request: Request) -> JSONResponse:
+        """Toggle a model id as favorite (TUI model picker parity)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        model_id = str(body.get("id", ""))
+        if not model_id:
+            return JSONResponse({"error": "Missing 'id'"}, status_code=400)
+        favorite_result = bridge.toggle_favorite(model_id)
+        if favorite_result is None:
+            return JSONResponse({"error": "Model catalog unavailable"}, status_code=503)
+        is_favorite, favorites = favorite_result
+        return JSONResponse({"status": "ok", "favorite": is_favorite, "favorites": favorites})
+
+    @app.get("/api/sessions")
+    async def get_sessions() -> JSONResponse:
+        """Recent saved sessions for the resume picker (TUI session-picker parity)."""
+        from dendrophis.session.persister import scan_session_files
+
+        sessions_list = await asyncio.to_thread(scan_session_files, None, 50)
+        return JSONResponse({"sessions": sessions_list})
+
+    @app.post("/api/session-load")
+    async def post_session_load(request: Request) -> JSONResponse:
+        """Non-WS fallback for resuming/forking a session ({type:'session_load'})."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        load_error = bridge.load_session(str(body.get("path", "")), fork=bool(body.get("fork", False)))
+        if load_error:
+            return JSONResponse({"error": load_error}, status_code=400)
+        return JSONResponse({"status": "accepted", "kind": "session_load"})
+
+    @app.get("/api/memories")
+    async def get_memories(query: str = "", limit: int = 50) -> JSONResponse:
+        """Browse or search stored memories for the Memory Viewer modal."""
+        bounded_limit = max(1, min(limit, 200))
+        payload = await asyncio.to_thread(bridge.get_memories_payload, query, bounded_limit)
+        return JSONResponse(payload)
+
+    @app.get("/api/memories/{memory_id}")
+    async def get_memory_endpoint(memory_id: str) -> JSONResponse:
+        """Fetch a single full memory entry by id or unique prefix."""
+        record = await asyncio.to_thread(bridge.get_memory_by_id, memory_id)
+        if record is None:
+            return JSONResponse({"error": "Memory not found"}, status_code=404)
+        return JSONResponse({"available": True, "memory": record}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/memories/{memory_id}")
+    async def delete_memory_endpoint(memory_id: str) -> JSONResponse:
+        """Delete a memory entry by id."""
+        error_message = await asyncio.to_thread(bridge.delete_memory, memory_id)
+        if error_message:
+            return JSONResponse({"error": error_message}, status_code=400)
+        return JSONResponse({"status": "deleted", "id": memory_id})
+
+    @app.get("/api/primer")
+    async def get_primer() -> JSONResponse:
+        """List tracked primer files for the Primer Manager modal."""
+        payload = await asyncio.to_thread(bridge.get_primer_payload)
+        return JSONResponse(payload)
+
+    @app.post("/api/primer/track")
+    async def post_primer_track(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        error_message = bridge.track_primer_file(str(body.get("path", "")))
+        if error_message:
+            return JSONResponse({"error": error_message}, status_code=400)
+        return JSONResponse(bridge.get_primer_payload())
+
+    @app.post("/api/primer/untrack")
+    async def post_primer_untrack(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Expected a JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
+        error_message = bridge.untrack_primer_file(str(body.get("path", "")))
+        if error_message:
+            return JSONResponse({"error": error_message}, status_code=400)
+        return JSONResponse(bridge.get_primer_payload())
+
+    @app.get("/api/skills")
+    async def get_skills() -> JSONResponse:
+        payload = bridge.get_skills_payload()
+        return JSONResponse(payload or {"skills": []})
+
+    @app.get("/api/export")
+    async def get_export() -> JSONResponse:
+        filename, markdown_text = bridge.export_session_markdown()
+        return JSONResponse({"filename": filename, "content": markdown_text})
+
+    @app.get("/api/debug-log")
+    async def get_debug_log(limit: int = 200) -> JSONResponse:
+        bounded_limit = max(1, min(limit, 500))
+        return JSONResponse({"events": bridge.get_debug_log(bounded_limit)})
+
+    def _sample_sysinfo() -> dict[str, Any]:
+        import platform
+
+        import psutil
+
+        try:
+            cpu_usage = float(psutil.cpu_percent(interval=None))
+            memory_info = psutil.virtual_memory()
+            mem_avail_mb = round(memory_info.available / (1024 * 1024), 1)
+            mem_avail_pct = round((memory_info.available / memory_info.total) * 100.0, 1) if memory_info.total else 0.0
+            mem_used_pct = round(100.0 - mem_avail_pct, 1)
+            return {
+                "available": True,
+                "system": platform.system(),
+                "release": platform.release(),
+                "cpu_pct": round(cpu_usage, 1),
+                "mem_avail_mb": mem_avail_mb,
+                "mem_avail_pct": mem_avail_pct,
+                "mem_used_pct": mem_used_pct,
+            }
+        except Exception as sampling_error:
+            return {"available": False, "error": str(sampling_error)}
+
+    @app.get("/api/sysinfo")
+    async def get_sysinfo() -> JSONResponse:
+        """Return live CPU and memory metrics for the sidebar SysInfo panel."""
+        payload = await asyncio.to_thread(_sample_sysinfo)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/files")
+    async def get_files(prefix: str = "", limit: int = 20) -> JSONResponse:
+        """List workspace files matching a prefix for @file autocomplete."""
+        cleaned_prefix = prefix.strip().lstrip("./").lower()
+        bounded_limit = max(1, min(limit, 50))
+
+        def _scan_files() -> list[str]:
+            root_path = Path.cwd()
+            ignored_dirs = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"}
+            matched_files: list[str] = []
+            for candidate in sorted(root_path.rglob("*")):
+                if len(matched_files) >= bounded_limit:
+                    break
+                if not candidate.is_file():
+                    continue
+                rel_parts = candidate.relative_to(root_path).parts
+                if any(part in ignored_dirs for part in rel_parts):
+                    continue
+                rel_path = "/".join(rel_parts)
+                if not cleaned_prefix or cleaned_prefix in rel_path.lower():
+                    matched_files.append(rel_path)
+            return matched_files
+
+        files_list = await asyncio.to_thread(_scan_files)
+        return JSONResponse({"files": files_list})
+
+    @app.post("/api/quit")
+    async def post_quit() -> JSONResponse:
+        """Ask the host application to quit; the web server shuts down with it."""
+        if on_quit is None:
+            return JSONResponse({"error": "Quit handler not registered"}, status_code=503)
+        on_quit()
+        return JSONResponse({"status": "quitting"})
 
     @app.get("/events")
     async def sse_endpoint(request: Request) -> StreamingResponse:
@@ -143,6 +397,14 @@ def create_app(bridge: EventBridge, allowed_origins: list[str] | None = None) ->
     return app
 
 
+class _ServerState(StrEnum):
+    IDLE = "idle"
+    STARTING = "starting"
+    SERVING = "serving"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+
+
 class WebObservabilityServer:
     """Manages the server process lifecycle."""
 
@@ -152,17 +414,24 @@ class WebObservabilityServer:
         host: str = "127.0.0.1",
         port: int = 9320,
         allowed_origins: list[str] | None = None,
+        on_quit: Callable[[], None] | None = None,
     ) -> None:
         self.bridge = bridge
         self.host = host
         self.port = port
         self.allowed_origins = allowed_origins
-        self.app = create_app(bridge, allowed_origins=allowed_origins)
+        self.app = create_app(bridge, allowed_origins=allowed_origins, on_quit=on_quit)
         self._server: uvicorn.Server | None = None
         self._task: asyncio.Task | None = None
+        self._state: _ServerState = _ServerState.IDLE
+        self._stop_requested: bool = False
+        self._stopping_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         """Start the uvicorn server asynchronously in the current event loop."""
+        if self._stop_requested:
+            self._state = _ServerState.STOPPED
+            return
         config = uvicorn.Config(
             app=self.app,
             host=self.host,
@@ -170,9 +439,18 @@ class WebObservabilityServer:
             log_level="warning",
             access_log=False,
         )
-        self._server = uvicorn.Server(config)
+        server_instance = uvicorn.Server(config)
+        self._server = server_instance
+        if self._stop_requested:
+            server_instance.should_exit = True
+            self._state = _ServerState.STOPPED
+            return
+        self._state = _ServerState.SERVING
         logger.info("🌐 Dendrophis Web Observability interface running at http://%s:%s", self.host, self.port)
-        await self._server.serve()
+        try:
+            await server_instance.serve()
+        finally:
+            self._state = _ServerState.STOPPED
 
     def start_background(self) -> asyncio.Task:
         """Launch the server in a background asyncio task.
@@ -181,6 +459,11 @@ class WebObservabilityServer:
         (e.g. the port is already in use) is logged rather than lost, even if
         stop() is never called.
         """
+        if self._task is not None and not self._task.done():
+            return self._task
+        self._stop_requested = False
+        self._stopping_task = None
+        self._state = _ServerState.STARTING
         self._task = asyncio.create_task(self.start())
         self._task.add_done_callback(self._on_server_done)
         return self._task
@@ -201,16 +484,29 @@ class WebObservabilityServer:
         stalls, a hard cancel is the fallback. The task's exception is always
         retrieved (see _on_server_done).
         """
+        self._stop_requested = True
+        self._state = _ServerState.STOPPING
         if self._server is not None:
             self._server.should_exit = True
 
-        task = self._task
-        self._task = None
-        if task is None or task.done():
+        active_task = self._task or self._stopping_task
+        if active_task is None or active_task.done():
+            self._task = None
+            self._stopping_task = None
+            self._state = _ServerState.STOPPED
             return
 
-        _, pending = await asyncio.wait({task}, timeout=_SHUTDOWN_TIMEOUT_S)
-        if task in pending:
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
+        self._stopping_task = active_task
+        try:
+            _, pending = await asyncio.wait({active_task}, timeout=_SHUTDOWN_TIMEOUT_S)
+            if active_task in pending:
+                active_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await active_task
+        finally:
+            if active_task.done():
+                if self._task is active_task:
+                    self._task = None
+                if self._stopping_task is active_task:
+                    self._stopping_task = None
+                self._state = _ServerState.STOPPED

@@ -15,6 +15,7 @@ from dendrophis.events.types import (
     ReasoningDeltaEvent,
     StreamingStartedEvent,
     ToolCallStartEvent,
+    ToolResultEvent,
     TrackFileRequest,
 )
 from dendrophis.web.bridge import EventBridge
@@ -343,3 +344,703 @@ async def test_live_websocket_and_snapshot_over_uvicorn() -> None:
     finally:
         await server.stop()
         bus.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_quit_endpoint_invokes_handler() -> None:
+    """POST /api/quit calls the registered on_quit handler; 503 when absent."""
+    import socket
+
+    import requests
+
+    from dendrophis.web.server import WebObservabilityServer
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    quit_calls: list[int] = []
+    bridge = EventBridge(history_size=10)
+    server = WebObservabilityServer(bridge=bridge, port=free_port, on_quit=lambda: quit_calls.append(1))
+    server.start_background()
+    try:
+        await asyncio.sleep(0.1)
+        response = await asyncio.to_thread(requests.post, f"http://127.0.0.1:{free_port}/api/quit", timeout=5)
+        assert response.status_code == 200
+        assert response.json() == {"status": "quitting"}
+        assert quit_calls == [1]
+    finally:
+        await server.stop()
+
+    plain_server = WebObservabilityServer(bridge=bridge, port=free_port)
+    plain_server.start_background()
+    try:
+        await asyncio.sleep(0.1)
+        plain_response = await asyncio.to_thread(requests.post, f"http://127.0.0.1:{free_port}/api/quit", timeout=5)
+        assert plain_response.status_code == 503
+    finally:
+        await plain_server.stop()
+
+
+@pytest.mark.asyncio
+async def test_settings_endpoint_applies_change() -> None:
+    """POST /api/settings routes temperature through TemperatureChangeRequest."""
+    import socket
+
+    import requests
+
+    from dendrophis.events.types import TemperatureChangeRequest
+    from dendrophis.web.server import WebObservabilityServer
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    bus = EventBus(max_workers=2)
+    bus.set_event_loop(asyncio.get_running_loop())
+    bridge = EventBridge(history_size=20)
+    bridge.attach_event_bus(bus)
+    bridge.set_settings_provider(lambda: {"temperature": 0.7})
+    received: list[TemperatureChangeRequest] = []
+    bus.subscribe(TemperatureChangeRequest, lambda event: received.append(event))
+
+    server = WebObservabilityServer(bridge=bridge, port=free_port)
+    server.start_background()
+    try:
+        await asyncio.sleep(0.1)
+        response = await asyncio.to_thread(
+            requests.post,
+            f"http://127.0.0.1:{free_port}/api/settings",
+            json={"key": "temperature", "value": "0.7"},
+            timeout=5,
+        )
+        assert response.status_code == 200
+        await asyncio.sleep(0.1)
+        assert len(received) == 1
+        assert received[0].temperature == 0.7
+
+        bad_response = await asyncio.to_thread(
+            requests.post,
+            f"http://127.0.0.1:{free_port}/api/settings",
+            json={"key": "nope", "value": 1},
+            timeout=5,
+        )
+        assert bad_response.status_code == 400
+    finally:
+        await server.stop()
+        bus.shutdown(wait=False)
+
+
+def test_get_memories_payload_lists_and_searches(tmp_path: Path) -> None:
+    """EventBridge.get_memories_payload lists via list_memories and searches via MemorySearcher."""
+    from types import SimpleNamespace
+
+    from dendrophis.memory.memory import MemoryStore
+
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    try:
+        store.save_memory(content="Alpha deployment uses blue-green cutover", tags=["deploy"])
+        store.save_memory(content="Beta parser handles YAML anchors cleanly", tags=["parser"])
+
+        bridge = EventBridge(history_size=10)
+        bridge.set_config_session(SimpleNamespace(memory_store=store))
+
+        listed = bridge.get_memories_payload("", limit=50)
+        assert listed["available"] is True
+        assert len(listed["memories"]) == 2
+
+        searched = bridge.get_memories_payload("YAML anchors", limit=50)
+        assert searched["available"] is True
+        assert len(searched["memories"]) >= 1
+        assert "YAML anchors" in searched["memories"][0]["content"]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_exec_start_emits_tool_call_id() -> None:
+    """_handle_tool_exec_start includes tool_call_id in its THOUGHT_LOG broadcast."""
+    from dendrophis.events.types import ToolExecutionStartedEvent
+
+    bus = EventBus(max_workers=2)
+    bus.set_event_loop(asyncio.get_running_loop())
+
+    bridge = EventBridge(history_size=20)
+    bridge.attach_event_bus(bus)
+
+    bus.publish(ToolCallStartEvent(index=0, id="call_corr_42", name="search_memory"))
+    bus.publish(
+        ToolExecutionStartedEvent(
+            tool_name="search_memory",
+            description="Running search_memory",
+            arguments='{"query": "conventions"}',
+            tool_call_index=0,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    exec_logs = [
+        item
+        for item in bridge._history
+        if item["type"] == "THOUGHT_LOG"
+        and item["payload"].get("level") == "tool"
+        and "Executing" in item["payload"].get("text", "")
+    ]
+    assert len(exec_logs) == 1
+    assert exec_logs[0]["payload"]["tool_call_id"] == "call_corr_42"
+    bus.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_event_bridge_speed_tps_history_and_average() -> None:
+    """EventBridge mirrors TUI SpeedPanel: 30-sample TPS history, turn-weighted avg, and reset."""
+    from dendrophis.events.types import SessionResetEvent, StatsUpdatedEvent, StreamingFinishedEvent
+
+    bus = EventBus(max_workers=2)
+    bus.set_event_loop(asyncio.get_running_loop())
+
+    bridge = EventBridge(history_size=100)
+    bridge.attach_event_bus(bus)
+
+    # Turn 1: 35 samples -> capped to last 30 (6.0..35.0), turn mean = 18.0
+    bus.publish(StreamingStartedEvent(user_message="turn one"))
+    for sample_index in range(1, 36):
+        bus.publish(
+            StatsUpdatedEvent(
+                prompt_tokens=100,
+                completion_tokens=sample_index,
+                total_cost_usd=0.001,
+                tokens_per_sec=float(sample_index),
+                time_to_first_token=0.4,
+                cached_tokens=0,
+            )
+        )
+    bus.publish(StreamingFinishedEvent())
+    await asyncio.sleep(0.08)
+
+    snapshot_after_turn1 = bridge._stats_snapshot()
+    assert len(snapshot_after_turn1["tps_history"]) == 30
+    assert snapshot_after_turn1["tps_history"][0] == 6.0
+    assert snapshot_after_turn1["tps_history"][-1] == 35.0
+    assert snapshot_after_turn1["avg_tokens_per_sec"] == 18.0
+
+    # Turn 2 start clears sparkline history but preserves session avg_tokens_per_sec
+    bus.publish(StreamingStartedEvent(user_message="turn two"))
+    await asyncio.sleep(0.05)
+    snapshot_turn2_start = bridge._stats_snapshot()
+    assert snapshot_turn2_start["tps_history"] == []
+    assert snapshot_turn2_start["avg_tokens_per_sec"] == 18.0
+
+    # Turn 2 mean = 42.0 -> turn-weighted session avg = (18.0 + 42.0) / 2 = 30.0
+    bus.publish(
+        StatsUpdatedEvent(
+            prompt_tokens=200,
+            completion_tokens=50,
+            total_cost_usd=0.002,
+            tokens_per_sec=40.0,
+            time_to_first_token=0.3,
+            cached_tokens=0,
+        )
+    )
+    bus.publish(
+        StatsUpdatedEvent(
+            prompt_tokens=200,
+            completion_tokens=100,
+            total_cost_usd=0.003,
+            tokens_per_sec=44.0,
+            time_to_first_token=0.3,
+            cached_tokens=0,
+        )
+    )
+    bus.publish(StreamingFinishedEvent())
+    await asyncio.sleep(0.08)
+
+    snapshot_after_turn2 = bridge._stats_snapshot()
+    assert snapshot_after_turn2["tps_history"] == [40.0, 44.0]
+    assert snapshot_after_turn2["avg_tokens_per_sec"] == 30.0
+
+    # Session reset clears history and average
+    bus.publish(SessionResetEvent())
+    await asyncio.sleep(0.05)
+    snapshot_after_reset = bridge._stats_snapshot()
+    assert snapshot_after_reset["tps_history"] == []
+    assert snapshot_after_reset["avg_tokens_per_sec"] == 0.0
+    bus.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_memory_search_broadcasts_query_field() -> None:
+    """_handle_memory_search attaches the originating query to MEMORY_RETRIEVAL payloads."""
+    from dendrophis.events.types import MemorySearchResponse
+
+    bus = EventBus(max_workers=2)
+    bus.set_event_loop(asyncio.get_running_loop())
+
+    bridge = EventBridge(history_size=20)
+    bridge.attach_event_bus(bus)
+
+    bus.publish(
+        MemorySearchResponse(
+            query="user conventions",
+            results=[
+                {
+                    "memory_id": "mem_abc_123",
+                    "summary": "Prefers descriptive variable names",
+                    "score": 0.91,
+                    "tags": ["style", "naming"],
+                }
+            ],
+            count=1,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    matching_events = [
+        item
+        for item in bridge._history
+        if item["type"] == "MEMORY_RETRIEVAL" and item["payload"].get("id") == "mem_abc_123"
+    ]
+    assert len(matching_events) == 1
+    payload = matching_events[0]["payload"]
+    assert payload["query"] == "user conventions"
+    assert payload["relevance"] == 0.91
+    assert payload["content"] == "Prefers descriptive variable names"
+    assert payload["tags"] == ["style", "naming"]
+    bus.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_sysinfo_endpoint_returns_metrics() -> None:
+    """GET /api/sysinfo returns CPU and memory telemetry for the sidebar SysInfo panel."""
+    import socket
+
+    import httpx
+
+    from dendrophis.web.server import WebObservabilityServer
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    bridge = EventBridge(history_size=10)
+    server = WebObservabilityServer(bridge=bridge, port=free_port)
+    server.start_background()
+    try:
+        for _ in range(40):
+            try:
+                async with httpx.AsyncClient() as http_client:
+                    response = await http_client.get(f"http://127.0.0.1:{free_port}/api/sysinfo")
+                    if response.status_code == 200:
+                        body = response.json()
+                        assert body["available"] is True
+                        assert isinstance(body["cpu_pct"], (int, float))
+                        assert isinstance(body["mem_avail_mb"], (int, float))
+                        assert isinstance(body["mem_avail_pct"], (int, float))
+                        assert isinstance(body["mem_used_pct"], (int, float))
+                        return
+            except Exception:
+                await asyncio.sleep(0.05)
+        raise AssertionError("GET /api/sysinfo did not respond with 200")
+    finally:
+        await server.stop()
+
+
+def test_build_settings_payload_includes_ui_theme(tmp_path: Path) -> None:
+    """build_settings_payload exposes ui_theme so the Web UI knows when custom colors apply."""
+    from types import SimpleNamespace
+
+    from dendrophis.web.settings import build_settings_payload
+
+    config_obj = SimpleNamespace(
+        ui=SimpleNamespace(
+            theme="dendrophis-custom",
+            mode="tui",
+            scrollback_limit=200,
+            sidebar=SimpleNamespace(position="right", width=28, panels=["status"]),
+            colors=SimpleNamespace(
+                primary="#60A5FA",
+                secondary="#A78BFA",
+                success="#4ADE80",
+                warning="#FBBF24",
+                danger="#F87171",
+                surface="#14171C",
+                text="#D8DEE9",
+                neutral="#9CA3AF",
+            ),
+        ),
+        llm=SimpleNamespace(
+            base_url="",
+            api_key="",
+            timeout=120.0,
+            model="test-model",
+            code_writer_model=None,
+            code_reviewer_model=None,
+            context_limit=128000,
+            compaction_threshold=0.85,
+            max_tokens=4096,
+            temperature=0.2,
+            top_k=None,
+            top_p=0.95,
+            reasoning_effort=None,
+            thinking_start_mode=None,
+            preserve_reasoning="always",
+            prompt_cache_key=None,
+            tool_mode="auto",
+            use_responses_api=None,
+            stop=None,
+            visual_system_prompt=False,
+            visual_compaction=False,
+            visual_tool_results=False,
+            visual_user_prompts=False,
+            visual_threshold_chars=1000,
+        ),
+        tools=SimpleNamespace(max_consecutive_failures=3, parallel_tools=True),
+        permissions=SimpleNamespace(
+            denied_tools=[],
+            require_confirmation=[],
+            auto_approve_tools=[],
+            allowed_tools=[],
+            bash=SimpleNamespace(denied_categories=[], auto_approve_categories=[], allowed_categories=[]),
+        ),
+        caching=SimpleNamespace(
+            enabled=True,
+            tier1_system_prompt=True,
+            tier1_tool_definitions=True,
+            tier2_file_blocks=True,
+            tier2_file_blocks_stable_turns=3,
+            tier2_project_understanding=True,
+            tier2_project_understanding_min_turns=5,
+            pr_enabled=False,
+            primer_exclude_patterns=[],
+        ),
+        memory=SimpleNamespace(
+            base_url="",
+            api_key="",
+            model="",
+            dimension=1024,
+            association_min_interval=8,
+            association_max_interval=15,
+        ),
+        memory_db=str(tmp_path / "memory.db"),
+        system_prompt="",
+        mcp_servers={},
+    )
+    stub_loader = SimpleNamespace(
+        path=tmp_path / "config.yaml",
+        system_prompt_source="default",
+        raw_yaml="",
+    )
+    stub_session = SimpleNamespace(config=config_obj, config_loader=stub_loader)
+    payload = build_settings_payload(stub_session)
+    assert payload["ui_theme"] == "dendrophis-custom"
+
+
+@pytest.mark.asyncio
+async def test_get_memory_by_id_endpoint_returns_full_content(tmp_path: Path) -> None:
+    """GET /api/memories/{id} returns full untruncated memory content (exact or prefix match)."""
+    import socket
+    from types import SimpleNamespace
+
+    import httpx
+
+    from dendrophis.memory.memory import MemoryStore
+    from dendrophis.web.server import WebObservabilityServer
+
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    long_content = "Detailed architectural rule: " + ("always name variables descriptively. " * 25)
+    assert len(long_content) > 600
+    saved_entry = store.save_memory(content=long_content, tags=["style", "naming"])
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    bridge = EventBridge(history_size=10)
+    bridge.set_config_session(SimpleNamespace(memory_store=store))
+    server = WebObservabilityServer(bridge=bridge, port=free_port)
+    server.start_background()
+    try:
+        for _ in range(40):
+            try:
+                async with httpx.AsyncClient() as http_client:
+                    response = await http_client.get(f"http://127.0.0.1:{free_port}/api/memories/{saved_entry.id}")
+                    if response.status_code == 200:
+                        body = response.json()
+                        assert body["available"] is True
+                        assert body["memory"]["id"] == saved_entry.id
+                        assert body["memory"]["content"] == long_content
+                        assert body["memory"]["tags"] == ["style", "naming"]
+
+                        prefix_resp = await http_client.get(
+                            f"http://127.0.0.1:{free_port}/api/memories/{saved_entry.id[:8]}"
+                        )
+                        assert prefix_resp.status_code == 200
+                        assert prefix_resp.json()["memory"]["content"] == long_content
+
+                        missing_resp = await http_client.get(
+                            f"http://127.0.0.1:{free_port}/api/memories/nonexistent-id-xyz"
+                        )
+                        assert missing_resp.status_code == 404
+                        return
+            except Exception:
+                await asyncio.sleep(0.05)
+        raise AssertionError("GET /api/memories/{id} did not respond with 200")
+    finally:
+        await server.stop()
+        store.close()
+
+
+def test_memory_tool_result_does_not_emit_synthetic_memory_retrieval() -> None:
+    """Memory tool results stay in TOOL_TIMELINE without emitting truncated mem-tool-* MEMORY_RETRIEVAL events."""
+    bridge = EventBridge(history_size=20)
+    raw_json_output = '{"success": true, "memory_id": "abc123", "content": "example"}'
+    tool_result_event = ToolResultEvent(
+        name="save_memory",
+        tool_call_id="call_mem_987654",
+        content=raw_json_output,
+        arguments='{"content": "example"}',
+        description="save memory",
+        consecutive_failures=0,
+    )
+
+    bridge._handle_tool_result(tool_result_event)
+
+    timeline_events = [
+        history_item
+        for history_item in bridge._history
+        if history_item["type"] == "TOOL_TIMELINE"
+        and history_item["payload"].get("execution", {}).get("id") == "call_mem_987654"
+    ]
+    assert len(timeline_events) == 1
+    assert timeline_events[0]["payload"]["execution"]["output"] == raw_json_output
+
+    synthetic_memory_events = [
+        history_item
+        for history_item in bridge._history
+        if history_item["type"] == "MEMORY_RETRIEVAL"
+        and str(history_item["payload"].get("id", "")).startswith("mem-tool-")
+    ]
+    assert synthetic_memory_events == []
+
+
+def test_apply_settings_changes_separates_permissions_and_preserves_previous_model_settings(
+    tmp_path: Path,
+) -> None:
+    """tool_permissions and category_permissions must not cross-contaminate, and changing
+    llm.model must preserve the previous model's PER_MODEL_LLM_KEYS."""
+    from types import SimpleNamespace
+
+    from ruamel.yaml import YAML
+
+    from dendrophis.config.loader import ConfigLoader
+    from dendrophis.web.settings import apply_settings_changes
+
+    config_file = tmp_path / "dendrophis.yaml"
+    config_file.write_text(
+        "llm:\n"
+        '  base_url: "http://127.0.0.1:8000/v1"\n'
+        '  api_key: "key"\n'
+        '  model: "model-alpha"\n'
+        "  temperature: 0.2\n"
+        "  context_limit: 65536\n"
+        "permissions:\n"
+        "  auto_approve_tools: []\n"
+        "  denied_tools: []\n"
+        "  require_confirmation: []\n"
+        "  bash:\n"
+        "    auto_approve_categories: []\n"
+        "    denied_categories: []\n",
+        encoding="utf-8",
+    )
+    loader = ConfigLoader.load(config_path=str(config_file))
+    reloaded = []
+    fake_session = SimpleNamespace(config_loader=loader, reload_config=lambda: reloaded.append(True))
+
+    error = apply_settings_changes(
+        fake_session,
+        {
+            "changes": [
+                {"key_path": ["llm", "model"], "value": "model-beta"},
+                {"key_path": ["llm", "temperature"], "value": "0.8"},
+            ],
+            "tool_permissions": [
+                {"name": "read_file", "value": "allow"},
+                {"name": "write_file", "value": "confirm"},
+                {"name": "bad_tool", "value": "deny"},
+            ],
+            "category_permissions": [
+                {"name": "git_read", "value": "auto"},
+                {"name": "destructive", "value": "deny"},
+            ],
+        },
+    )
+    assert error is None
+    assert reloaded == [True]
+
+    saved = YAML().load(config_file.read_text(encoding="utf-8"))
+    perms = saved["permissions"]
+    assert perms["auto_approve_tools"] == ["read_file"]
+    assert perms["require_confirmation"] == ["write_file"]
+    assert perms["denied_tools"] == ["bad_tool"]
+    assert perms["bash"]["auto_approve_categories"] == ["git_read"]
+    assert perms["bash"]["denied_categories"] == ["destructive"]
+
+    assert saved["llm"]["model"] == "model-beta"
+    assert saved["llm"]["model_settings"]["model-alpha"]["temperature"] == 0.2
+    assert saved["llm"]["model_settings"]["model-alpha"]["context_limit"] == 65536
+    assert saved["llm"]["model_settings"]["model-beta"]["temperature"] == 0.8
+
+
+@pytest.mark.asyncio
+async def test_broadcast_timeout_closes_client_websocket(monkeypatch) -> None:
+    """Timed-out WebSocket send unregisters and closes the socket with code 1011."""
+    import dendrophis.web.bridge as bridge_module
+
+    monkeypatch.setattr(bridge_module, "_SEND_TIMEOUT_S", 0.05, raising=False)
+
+    class _HangingClosableWS:
+        def __init__(self) -> None:
+            self.send_started = False
+            self.close_calls: list[tuple[int, str]] = []
+
+        async def send_text(self, message: str) -> None:
+            self.send_started = True
+            await asyncio.Event().wait()
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.close_calls.append((code, reason))
+
+    bridge = EventBridge()
+    slow_client = _HangingClosableWS()
+    bridge.register_client(slow_client)
+
+    bridge.broadcast("THOUGHT_LOG", {"text": "ping"})
+    await asyncio.sleep(0.18)
+
+    assert slow_client.send_started
+    assert slow_client not in bridge._clients
+    assert slow_client.close_calls
+    assert slow_client.close_calls[0][0] == 1011
+    assert bridge._send_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_client_queue_overflow_drops_and_closes_slow_client(monkeypatch) -> None:
+    """Exceeding _CLIENT_QUEUE_MAX closes the lagging client for resync instead of dropping silently."""
+    import dendrophis.web.bridge as bridge_module
+
+    monkeypatch.setattr(bridge_module, "_CLIENT_QUEUE_MAX", 3, raising=False)
+
+    slow_client = AsyncMock()
+    bridge = EventBridge()
+    bridge.register_client(slow_client, defer_drain=True)
+
+    for message_index in range(4):
+        bridge.broadcast("THOUGHT_LOG", {"text": f"msg-{message_index}", "level": "info"})
+    await asyncio.sleep(0.02)
+
+    assert slow_client not in bridge._clients
+    slow_client.close.assert_awaited()
+    assert slow_client.close.call_args.kwargs.get("code") == 1008
+
+
+@pytest.mark.asyncio
+async def test_clear_screen_mid_stream_discards_buffered_deltas() -> None:
+    """Clearing mid-stream discards pending deltas so pre-clear text never resurrects."""
+    from dendrophis.events.types import TextDeltaEvent
+
+    bridge = EventBridge()
+    bridge._handle_text_delta(TextDeltaEvent(delta="before clear"))
+    bridge.clear_screen()
+    bridge._handle_text_delta(TextDeltaEvent(delta="after clear"))
+    bridge._flush_pending_stream_deltas(dispatch=False)
+
+    thought_entries = [entry for entry in bridge._history if entry["type"] == "THOUGHT_LOG"]
+    assert len(thought_entries) == 1
+    assert thought_entries[0]["payload"]["text"] == "after clear"
+    assert "before clear" not in str(list(bridge._history))
+
+
+@pytest.mark.asyncio
+async def test_interleaved_reasoning_and_response_streams_use_distinct_stream_ids() -> None:
+    """Switching reasoning -> response -> reasoning emits separate chronological bubbles."""
+    from dendrophis.events.types import TextDeltaEvent
+
+    bridge = EventBridge()
+    bridge._handle_reasoning(ReasoningDeltaEvent(delta="think1"))
+    bridge._handle_text_delta(TextDeltaEvent(delta="resp1"))
+    bridge._handle_reasoning(ReasoningDeltaEvent(delta="think2"))
+    bridge._flush_pending_stream_deltas(dispatch=False)
+
+    thought_entries = [entry for entry in bridge._history if entry["type"] == "THOUGHT_LOG"]
+    assert [entry["payload"]["level"] for entry in thought_entries] == ["thought", "assistant", "thought"]
+    assert [entry["payload"]["text"] for entry in thought_entries] == ["think1", "resp1", "think2"]
+    stream_ids = [entry["payload"]["stream_id"] for entry in thought_entries]
+    assert len(set(stream_ids)) == 3
+
+
+@pytest.mark.asyncio
+async def test_clear_screen_and_session_reset_clear_pending_approvals() -> None:
+    """clear_screen() and _reset_session_visual_state() clear stale pending approval kinds."""
+    from dendrophis.events.types import ToolConfirmationRequestEvent
+
+    event_bus = EventBus(max_workers=2)
+    event_bus.set_event_loop(asyncio.get_running_loop())
+    bridge = EventBridge()
+    bridge.attach_event_bus(event_bus)
+
+    bridge._handle_tool_confirmation_request(
+        ToolConfirmationRequestEvent(request_id="req-live", tool_name="bash", arguments="ls", reason="check")
+    )
+    assert bridge.respond_to_approval(None, {"request_id": "req-live", "approved": True}) is None
+
+    bridge._handle_tool_confirmation_request(
+        ToolConfirmationRequestEvent(request_id="req-clear", tool_name="bash", arguments="ls", reason="check")
+    )
+    bridge.clear_screen()
+    clear_error = bridge.respond_to_approval(None, {"request_id": "req-clear", "approved": True})
+    assert clear_error is not None
+    assert "No pending approval" in clear_error
+
+    bridge._handle_tool_confirmation_request(
+        ToolConfirmationRequestEvent(request_id="req-reset", tool_name="bash", arguments="ls", reason="check")
+    )
+    bridge._reset_session_visual_state()
+    reset_error = bridge.respond_to_approval(None, {"request_id": "req-reset", "approved": True})
+    assert reset_error is not None
+    assert "No pending approval" in reset_error
+
+    bridge._handle_tool_confirmation_request(
+        ToolConfirmationRequestEvent(request_id="req-nobus", tool_name="bash", arguments="ls", reason="check")
+    )
+    bridge.event_bus = None
+    nobus_error = bridge.respond_to_approval(None, {"request_id": "req-nobus", "approved": True})
+    assert nobus_error is not None
+    assert "no event bus" in nobus_error
+    assert "req-nobus" in bridge._pending_approval_kinds
+
+    event_bus.shutdown(wait=False)
+
+
+def test_subagent_thought_logs_include_agent_name() -> None:
+    """Subagent start/progress/finish THOUGHT_LOG payloads carry agent_name for UI filtering."""
+    from dendrophis.events.types import (
+        SubagentProgressEvent,
+        SubagentTaskFinishedEvent,
+        SubagentTaskStartedEvent,
+    )
+
+    bridge = EventBridge()
+    bridge._handle_subagent_started(
+        SubagentTaskStartedEvent(task_id="scout-1", agent_name="scout", payload={"task": "scan"})
+    )
+    bridge._handle_subagent_progress(
+        SubagentProgressEvent(task_id="scout-1", agent_name="scout", log_line="reading files")
+    )
+    bridge._handle_subagent_finished(
+        SubagentTaskFinishedEvent(task_id="scout-1", agent_name="scout", success=True, result={})
+    )
+
+    thought_entries = [entry for entry in bridge._history if entry["type"] == "THOUGHT_LOG"]
+    assert len(thought_entries) == 3
+    assert all(entry["payload"].get("agent_name") == "scout" for entry in thought_entries)

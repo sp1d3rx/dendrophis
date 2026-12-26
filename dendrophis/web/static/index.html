@@ -4,19 +4,37 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Dendrophis — Cognitive Observability Interface</title>
-  <link rel="stylesheet" href="/static/style.css?v=0.9.0">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,400,0,0&display=block" rel="stylesheet">
+  <link rel="icon" type="image/png" href="/static/dendrophis-mark.png?v=2.0.21">
+  <link rel="stylesheet" href="/static/style.css?v=2.0.21">
   <!-- D3.js for visual rendering -->
   <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
 </head>
 <body>
+  <div id="app-splash" class="app-splash" role="status" aria-live="polite" aria-label="Loading Dendrophis">
+    <div class="splash-card">
+      <div class="splash-logo-frame">
+        <img src="/static/dendrophis-logo.png?v=2.0.21" alt="Dendrophis AI Harness" class="splash-logo-img" />
+      </div>
+      <div class="splash-progress-track" aria-hidden="true">
+        <div class="splash-progress-bar"></div>
+      </div>
+      <div id="splash-status" class="splash-status">Connecting to Dendrophis…</div>
+    </div>
+  </div>
   <div class="app-container">
     <!-- Header -->
     <header class="navbar">
       <div class="brand">
-        <div class="logo-icon">🐍</div>
+        <div class="logo-icon">
+          <img src="/static/dendrophis-mark.png?v=2.0.21" alt="Dendrophis" class="brand-logo-img" />
+        </div>
         <div class="brand-text">
           <h1>DENDROPHIS</h1>
-          <span class="sub-brand">Cognitive Observability Platform</span>
+          <span class="sub-brand">AI Harness · Observability</span>
         </div>
       </div>
 
@@ -32,27 +50,91 @@
         </div>
       </div>
 
-      <div class="header-stats">
-        <div class="stat-badge">
+      <!-- Panel visibility menu (hide/fullscreen; sidebar excluded) -->
+      <div class="navbar-actions">
+        <div class="panels-menu-wrap">
+          <button id="panels-menu-btn" class="btn-icon" type="button" data-tooltip="Panel visibility" aria-label="Panel visibility">
+            <span class="material-symbols-outlined" aria-hidden="true">grid_view</span>
+            <span id="panels-hidden-badge" class="nav-btn-badge hidden"></span>
+          </button>
+          <div id="panels-menu" class="panels-menu hidden"></div>
+        </div>
+
+        <button id="sidebar-toggle-btn" class="btn-icon" type="button" data-tooltip="Toggle sidebar" aria-label="Toggle sidebar">
+          <span class="material-symbols-outlined" aria-hidden="true">dock_to_right</span>
+        </button>
+
+        <button id="export-btn" class="btn-icon" type="button" data-tooltip="Export session (Ctrl+E)" aria-label="Export session (Ctrl+E)">
+          <span class="material-symbols-outlined" aria-hidden="true">download</span>
+        </button>
+        <button id="memory-btn" class="btn-icon" type="button" data-tooltip="Memory viewer (Ctrl+M)" aria-label="Memory viewer (Ctrl+M)">
+          <span class="material-symbols-outlined" aria-hidden="true">database</span>
+        </button>
+        <button id="debug-btn" class="btn-icon" type="button" data-tooltip="Debug log (Ctrl+Shift+D)" aria-label="Debug log (Ctrl+Shift+D)">
+          <span class="material-symbols-outlined" aria-hidden="true">bug_report</span>
+        </button>
+        <button id="settings-btn" class="btn-icon settings-btn" type="button" data-tooltip="Settings (Ctrl+T)" aria-label="Settings (Ctrl+T)">
+          <span class="material-symbols-outlined" aria-hidden="true">settings</span>
+        </button>
+        <button id="quit-btn" class="btn-icon quit-btn" type="button" data-tooltip="Quit Dendrophis" aria-label="Quit Dendrophis">
+          <span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span>
+        </button>
+      </div>
+
+      <div class="model-picker-wrap">
+        <button id="model-picker-btn" class="model-picker-btn" type="button" title="Switch model">
           <span class="label">MODEL</span>
-          <span id="active-model-val" class="value">dendrophis-agent</span>
+          <span class="model-picker-btn-line">
+            <span id="active-model-val" class="value">dendrophis-agent</span>
+            <span class="model-picker-caret">▾</span>
+          </span>
+        </button>
+        <div id="model-picker" class="model-picker hidden">
+          <div class="model-picker-head">
+            <span class="model-picker-title">Switch Model</span>
+            <span id="model-picker-status" class="model-picker-status"></span>
+          </div>
+          <input
+            id="model-picker-search"
+            class="model-picker-search"
+            type="text"
+            placeholder="Search text models…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div id="model-picker-list" class="model-picker-list"></div>
+          <label class="model-picker-clear">
+            <input type="checkbox" id="model-picker-clear-context" />
+            <span>Clear conversation on switch</span>
+          </label>
+          <div class="model-picker-actions">
+            <button id="model-picker-fav" class="model-picker-fav-btn" type="button" title="Favorite">☆</button>
+            <button id="model-picker-switch" class="model-picker-switch-btn" type="button">Switch</button>
+            <button id="model-picker-cancel" class="model-picker-cancel-btn" type="button">Cancel</button>
+          </div>
         </div>
-        <div class="stat-badge">
-          <span class="label">THROUGHPUT</span>
-          <span id="speed-val" class="value">0.0 tok/s</span>
-          <span id="ttft-val" class="sub-value">TTFT: —</span>
+      </div>
+
+      <div class="header-stats">
+        <div class="stat-badge stat-badge-speed">
+          <span class="label">TPS</span>
+          <div class="speed-badge-row">
+            <span id="speed-val" class="value">0.0 tok/s</span>
+            <svg id="navbar-speed-sparkline" class="navbar-speed-sparkline" viewBox="0 0 60 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+          <span id="ttft-val" class="sub-value">Avg: 0.0 · TTFT: —</span>
         </div>
-        <div class="stat-badge">
+        <div class="stat-badge stat-badge-tokens">
           <span class="label">TOKENS &amp; CACHE</span>
           <span id="tokens-val" class="value">0 in / 0 out</span>
           <span id="cache-hit-val" class="sub-value">Cache: 0.0%</span>
         </div>
-        <div class="stat-badge">
+        <div class="stat-badge stat-badge-cost">
           <span class="label">COST / TURNS</span>
           <span id="cost-val" class="value">$0.0000</span>
           <span id="turn-count-val" class="sub-value">Turns: 0</span>
         </div>
-        <div class="stat-badge">
+        <div class="stat-badge stat-badge-events">
           <span class="label">EVENTS</span>
           <span id="event-count-val" class="value">0</span>
         </div>
@@ -65,42 +147,70 @@
 
     <!-- Main Dashboard Grid -->
     <main class="dashboard-grid">
-      <!-- Panel 1: Thought & Activity Stream -->
-      <section class="panel thought-panel">
+      <!-- Panel 1: Activity & Telemetry -->
+      <section class="panel thought-panel" data-panel="thought">
         <div class="panel-header">
-          <div class="panel-title">
-            <span class="panel-icon">🧠</span>
-            <h2>Cognitive &amp; Activity Stream</h2>
+          <div class="panel-header-top">
+            <div class="panel-title">
+              <span class="panel-icon material-symbols-outlined" aria-hidden="true">monitoring</span>
+              <h2>Activity &amp; Telemetry</h2>
+            </div>
+            <div class="panel-window-controls">
+              <span id="stream-live-badge" class="badge live-badge">LIVE</span>
+              <button type="button" class="btn-icon panel-hide-btn" title="Hide panel">
+                <span class="material-symbols-outlined" aria-hidden="true">remove</span>
+              </button>
+              <button type="button" class="btn-icon panel-fullscreen-btn" title="Fullscreen panel">
+                <span class="material-symbols-outlined icon-expand" aria-hidden="true">open_in_full</span>
+                <span class="material-symbols-outlined icon-compress" aria-hidden="true">close_fullscreen</span>
+              </button>
+            </div>
           </div>
           <div class="panel-actions">
             <div class="filter-group" id="stream-filters">
               <button class="filter-pill active" data-filter="all">All</button>
-              <button class="filter-pill" data-filter="thought">Thoughts</button>
-              <button class="filter-pill" data-filter="assistant">Output</button>
               <button class="filter-pill" data-filter="tool">Tools</button>
               <button class="filter-pill" data-filter="subagent">Agents</button>
+              <button class="filter-pill" data-filter="memory">Memory</button>
+              <button class="filter-pill" data-filter="system">System</button>
               <button class="filter-pill" data-filter="error">Errors</button>
             </div>
-            <input type="text" id="stream-search-input" class="search-input" placeholder="Filter stream..." />
-            <button id="pause-stream-btn" class="btn-icon" title="Pause Auto-Scroll">⏸️</button>
-            <button id="clear-stream-btn" class="btn-icon" title="Clear Stream">🧹</button>
-            <span id="stream-live-badge" class="badge live-badge">LIVE</span>
+            <input type="text" id="stream-search-input" class="search-input" placeholder="Filter activity..." />
+            <button id="pause-stream-btn" class="btn-icon" type="button" title="Pause Auto-Scroll">
+              <span class="material-symbols-outlined icon-pause" aria-hidden="true">pause</span>
+              <span class="material-symbols-outlined icon-play" aria-hidden="true">play_arrow</span>
+            </button>
+            <button id="clear-stream-btn" class="btn-icon" type="button" title="Clear Stream">
+              <span class="material-symbols-outlined" aria-hidden="true">delete_sweep</span>
+            </button>
           </div>
         </div>
         <div class="panel-body thought-body" id="thought-stream">
           <div class="log-entry system-msg">
             <span class="timestamp">[SYSTEM]</span>
-            <span class="msg-text">Awaiting event stream initialization...</span>
+            <span class="msg-text">Awaiting telemetry stream...</span>
           </div>
         </div>
       </section>
 
       <!-- Panel 2: Execution Waterfall & Tool Breakdown -->
-      <section class="panel graph-panel">
+      <section class="panel graph-panel" data-panel="graph">
         <div class="panel-header">
-          <div class="panel-title">
-            <span class="panel-icon">⏱️</span>
-            <h2>Execution Waterfall &amp; Tool Breakdown</h2>
+          <div class="panel-header-top">
+            <div class="panel-title">
+              <span class="panel-icon material-symbols-outlined" aria-hidden="true">schedule</span>
+              <h2>Execution Waterfall</h2>
+            </div>
+            <div class="panel-window-controls">
+              <span id="active-agent-pill" class="badge">IDLE</span>
+              <button type="button" class="btn-icon panel-hide-btn" title="Hide panel">
+                <span class="material-symbols-outlined" aria-hidden="true">remove</span>
+              </button>
+              <button type="button" class="btn-icon panel-fullscreen-btn" title="Fullscreen panel">
+                <span class="material-symbols-outlined icon-expand" aria-hidden="true">open_in_full</span>
+                <span class="material-symbols-outlined icon-compress" aria-hidden="true">close_fullscreen</span>
+              </button>
+            </div>
           </div>
           <div class="panel-actions">
             <div class="tab-group" id="orchestrator-tabs">
@@ -108,7 +218,6 @@
               <button class="tab-btn" data-tab="breakdown">Breakdown</button>
               <button class="tab-btn" data-tab="graph">Agents</button>
             </div>
-            <span id="active-agent-pill" class="badge">IDLE</span>
           </div>
         </div>
         <div class="panel-body timeline-body" id="orchestrator-timeline-view">
@@ -127,32 +236,88 @@
         </div>
       </section>
 
-      <!-- Panel 3: Memory Nebula -->
-      <section class="panel nebula-panel">
+      <!-- Panel 3: Memory Insights -->
+      <section class="panel nebula-panel" data-panel="nebula">
         <div class="panel-header">
-          <div class="panel-title">
-            <span class="panel-icon">🌌</span>
-            <h2>Memory Nebula</h2>
+          <div class="panel-header-top">
+            <div class="panel-title">
+              <span class="panel-icon material-symbols-outlined" aria-hidden="true">psychology</span>
+              <h2>Memory Insights</h2>
+            </div>
+            <div class="panel-window-controls">
+              <span id="memory-count-badge" class="badge">0 Memories</span>
+              <button type="button" class="btn-icon panel-hide-btn" title="Hide panel">
+                <span class="material-symbols-outlined" aria-hidden="true">remove</span>
+              </button>
+              <button type="button" class="btn-icon panel-fullscreen-btn" title="Fullscreen panel">
+                <span class="material-symbols-outlined icon-expand" aria-hidden="true">open_in_full</span>
+                <span class="material-symbols-outlined icon-compress" aria-hidden="true">close_fullscreen</span>
+              </button>
+            </div>
           </div>
           <div class="panel-actions">
-            <span class="node-legend"><span class="dot saved"></span> Saved</span>
-            <span class="node-legend"><span class="dot retrieved"></span> Recalled</span>
-            <span class="node-legend"><span class="dot association"></span> Assoc</span>
-            <span id="memory-count-badge" class="badge">0 Nodes</span>
+            <div class="tab-group" id="memory-tabs">
+              <button class="tab-btn active" type="button" data-tab="insights">Insights</button>
+              <button class="tab-btn" type="button" data-tab="graph">Tag Graph</button>
+            </div>
+            <button id="memory-sort-btn" class="tab-btn memory-sort-btn" type="button" data-tooltip="Toggle sort order (Relevance / Recent)">Score ↓</button>
+            <button id="memory-browse-btn" class="btn-icon" type="button" data-tooltip="Browse all stored memories (Ctrl+M)" aria-label="Browse all stored memories (Ctrl+M)">
+              <span class="material-symbols-outlined" aria-hidden="true">database</span>
+            </button>
           </div>
         </div>
-        <div class="panel-body nebula-body">
+        <div class="panel-body memory-insights-body" id="memory-insights-view">
+          <div class="memory-kpi-strip" id="memory-kpi-strip">
+            <div class="memory-kpi">
+              <span class="memory-kpi-label">Recalled</span>
+              <span id="memory-kpi-recalled" class="memory-kpi-val kpi-recalled">0</span>
+            </div>
+            <div class="memory-kpi">
+              <span class="memory-kpi-label">Saved</span>
+              <span id="memory-kpi-saved" class="memory-kpi-val kpi-saved">0</span>
+            </div>
+            <div class="memory-kpi">
+              <span class="memory-kpi-label">Assoc</span>
+              <span id="memory-kpi-assoc" class="memory-kpi-val kpi-assoc">0</span>
+            </div>
+            <div class="memory-kpi">
+              <span class="memory-kpi-label">Avg Match</span>
+              <span id="memory-kpi-score" class="memory-kpi-val kpi-score">—</span>
+            </div>
+          </div>
+          <div class="memory-query-bar hidden" id="memory-query-bar">
+            <span class="material-symbols-outlined memory-query-icon" aria-hidden="true">search</span>
+            <span id="memory-query-text" class="memory-query-text"></span>
+          </div>
+          <div class="memory-tag-bar hidden" id="memory-tag-bar"></div>
+          <div class="memory-cards-list" id="memory-cards-list">
+            <div class="empty-state">No memories recalled or saved in this session yet.</div>
+          </div>
+        </div>
+        <div class="panel-body nebula-body hidden" id="memory-graph-view">
           <svg id="memory-nebula" width="100%" height="100%"></svg>
           <div id="memory-tooltip" class="tooltip hidden"></div>
         </div>
       </section>
 
       <!-- Panel 4: Filesystem & Diff Inspector + Todos -->
-      <section class="panel files-panel">
+      <section class="panel files-panel" data-panel="files">
         <div class="panel-header">
-          <div class="panel-title">
-            <span class="panel-icon">📁</span>
-            <h2>Workspace &amp; Task Inspector</h2>
+          <div class="panel-header-top">
+            <div class="panel-title">
+              <span class="panel-icon material-symbols-outlined" aria-hidden="true">folder_open</span>
+              <h2>Workspace Inspector</h2>
+            </div>
+            <div class="panel-window-controls">
+              <span id="file-count-badge" class="badge">0 Tracked</span>
+              <button type="button" class="btn-icon panel-hide-btn" title="Hide panel">
+                <span class="material-symbols-outlined" aria-hidden="true">remove</span>
+              </button>
+              <button type="button" class="btn-icon panel-fullscreen-btn" title="Fullscreen panel">
+                <span class="material-symbols-outlined icon-expand" aria-hidden="true">open_in_full</span>
+                <span class="material-symbols-outlined icon-compress" aria-hidden="true">close_fullscreen</span>
+              </button>
+            </div>
           </div>
           <div class="panel-actions">
             <div class="tab-group" id="workspace-tabs">
@@ -160,7 +325,6 @@
               <button class="tab-btn" data-tab="todos">Todos (<span id="todo-count-badge">0</span>)</button>
             </div>
             <input type="text" id="file-search-input" class="search-input" placeholder="Filter files..." />
-            <span id="file-count-badge" class="badge">0 Tracked</span>
           </div>
         </div>
         <div class="panel-body files-body" id="file-inspector">
@@ -172,22 +336,43 @@
       </section>
 
       <!-- Panel 5: Chat Console -->
-      <section class="panel chat-panel">
+      <section class="panel chat-panel" data-panel="chat">
         <div class="panel-header">
-          <div class="panel-title">
-            <span class="panel-icon">💬</span>
-            <h2>Chat Console</h2>
-          </div>
-          <div class="panel-actions">
-            <span id="chat-turn-badge" class="badge">IDLE</span>
-            <button id="chat-clear-btn" class="btn-icon" title="Clear Conversation">🧹</button>
+          <div class="panel-header-top">
+            <div class="panel-title">
+              <span class="panel-icon material-symbols-outlined" aria-hidden="true">chat_bubble</span>
+              <h2>Chat Console</h2>
+            </div>
+            <div class="panel-window-controls">
+              <span id="chat-turn-badge" class="badge">IDLE</span>
+              <button id="chat-clear-btn" class="btn-icon" type="button" title="Clear Conversation">
+                <span class="material-symbols-outlined" aria-hidden="true">delete_sweep</span>
+              </button>
+              <button type="button" class="btn-icon panel-hide-btn" title="Hide panel">
+                <span class="material-symbols-outlined" aria-hidden="true">remove</span>
+              </button>
+              <button type="button" class="btn-icon panel-fullscreen-btn" title="Fullscreen panel">
+                <span class="material-symbols-outlined icon-expand" aria-hidden="true">open_in_full</span>
+                <span class="material-symbols-outlined icon-compress" aria-hidden="true">close_fullscreen</span>
+              </button>
+            </div>
           </div>
         </div>
         <div class="panel-body chat-body" id="chat-messages">
-          <div class="chat-empty-state">No messages yet — send a prompt below.</div>
+          <div class="chat-empty-state">
+            <div class="chat-empty-logo-card">
+              <img src="/static/dendrophis-logo.png?v=2.0.21" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />
+            </div>
+            <div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>
+          </div>
         </div>
+        <button id="chat-jump-bottom-btn" class="chat-jump-bottom hidden" type="button">
+          <span class="material-symbols-outlined" aria-hidden="true">arrow_downward</span>
+          <span>Jump to latest</span>
+        </button>
         <div class="chat-input-bar">
           <div id="chat-slash-menu" class="chat-slash-menu hidden"></div>
+          <div id="chat-image-tray" class="chat-image-tray hidden"></div>
           <textarea
             id="chat-input"
             class="chat-input"
@@ -196,15 +381,19 @@
             spellcheck="false"
             autocomplete="off"
           ></textarea>
-          <button id="chat-interrupt-btn" class="chat-interrupt-btn hidden" title="Interrupt turn (Esc)">■</button>
-          <button id="chat-send-btn" class="chat-send-btn" title="Send (Enter)">➤</button>
+          <button id="chat-interrupt-btn" class="chat-interrupt-btn hidden" type="button" title="Interrupt turn (Esc)">
+            <span class="material-symbols-outlined" aria-hidden="true">stop</span>
+          </button>
+          <button id="chat-send-btn" class="chat-send-btn" type="button" title="Send (Enter)">
+            <span class="material-symbols-outlined" aria-hidden="true">send</span>
+          </button>
         </div>
       </section>
-      <!-- Right Sidebar: TUI parity panels -->
+      <!-- Right Sidebar: TUI parity panels (always visible; excluded from hide/fullscreen) -->
       <aside class="sidebar" id="sidebar">
       <section class="sidebar-panel" data-panel="status">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">📡</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">sensors</span>
           <h3>Status</h3>
           <span id="sidebar-status-dot" class="status-dot"></span>
         </div>
@@ -214,9 +403,21 @@
         </div>
       </section>
 
+      <section class="sidebar-panel" data-panel="session">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">history</span>
+          <h3>Session</h3>
+          <button id="session-resume-btn" class="sidebar-mini-btn" type="button" title="Resume or fork session (Ctrl+O)">Resume</button>
+        </div>
+        <div class="sidebar-panel-body">
+          <div id="sidebar-session-val" class="sidebar-value">—</div>
+          <div id="sidebar-session-detail" class="sidebar-subvalue">No session file yet</div>
+        </div>
+      </section>
+
       <section class="sidebar-panel" data-panel="model">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">🧠</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">memory</span>
           <h3>Model</h3>
         </div>
         <div class="sidebar-panel-body">
@@ -227,7 +428,7 @@
 
       <section class="sidebar-panel" data-panel="context">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">🧭</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">data_usage</span>
           <h3>Context</h3>
           <span id="sidebar-context-pct" class="sidebar-panel-num">0.0%</span>
         </div>
@@ -242,7 +443,7 @@
 
       <section class="sidebar-panel" data-panel="cache">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">💾</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">cached</span>
           <h3>Cache</h3>
           <span id="sidebar-cache-pct" class="sidebar-panel-num">0.0%</span>
         </div>
@@ -254,7 +455,7 @@
 
       <section class="sidebar-panel" data-panel="tokens">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">🔢</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">numbers</span>
           <h3>Tokens</h3>
         </div>
         <div class="sidebar-panel-body">
@@ -265,30 +466,134 @@
 
       <section class="sidebar-panel" data-panel="speed">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">⚡</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">speed</span>
           <h3>Speed</h3>
+          <span id="sidebar-speed-peak" class="sidebar-panel-num"></span>
         </div>
         <div class="sidebar-panel-body">
-          <div id="sidebar-speed-val" class="sidebar-value">0.0 tok/s</div>
-          <div id="sidebar-speed-detail" class="sidebar-subvalue">TTFT: —</div>
+          <div class="sidebar-speed-grid">
+            <div class="sidebar-speed-row">
+              <span class="sidebar-speed-label">TPS</span>
+              <span id="sidebar-speed-val" class="sidebar-value accent-amber">0.0</span>
+            </div>
+            <div class="sidebar-speed-row">
+              <span class="sidebar-speed-label">TPS (Avg)</span>
+              <span id="sidebar-speed-avg" class="sidebar-value accent-amber">0.0</span>
+            </div>
+            <div class="sidebar-speed-row">
+              <span class="sidebar-speed-label">TTFT</span>
+              <span id="sidebar-speed-detail" class="sidebar-subvalue">0.00s</span>
+            </div>
+          </div>
+          <svg id="sidebar-speed-sparkline" class="sidebar-speed-sparkline" viewBox="0 0 180 28" preserveAspectRatio="none" role="img" aria-label="TPS sparkline"></svg>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="cost">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">attach_money</span>
+          <h3>Cost</h3>
+        </div>
+        <div class="sidebar-panel-body">
+          <div id="sidebar-cost-val" class="sidebar-value">$0.0000</div>
+          <div id="sidebar-cost-detail" class="sidebar-subvalue">Turns: 0</div>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="sysinfo">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">developer_board</span>
+          <h3>SysInfo</h3>
+          <span id="sidebar-sysinfo-os" class="sidebar-panel-num"></span>
+        </div>
+        <div class="sidebar-panel-body">
+          <div class="sidebar-sysinfo-metric">
+            <div class="sidebar-speed-row">
+              <span class="sidebar-speed-label">CPU</span>
+              <span id="sidebar-sysinfo-cpu" class="sidebar-subvalue">—</span>
+            </div>
+            <svg id="sidebar-cpu-sparkline" class="sidebar-sysinfo-sparkline" viewBox="0 0 180 20" preserveAspectRatio="none" role="img" aria-label="CPU usage sparkline"></svg>
+          </div>
+          <div class="sidebar-sysinfo-metric">
+            <div class="sidebar-speed-row">
+              <span class="sidebar-speed-label">Mem</span>
+              <span id="sidebar-sysinfo-mem" class="sidebar-subvalue">—</span>
+            </div>
+            <svg id="sidebar-mem-sparkline" class="sidebar-sysinfo-sparkline" viewBox="0 0 180 20" preserveAspectRatio="none" role="img" aria-label="Available memory sparkline"></svg>
+          </div>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="tuning">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">tune</span>
+          <h3>Sampling</h3>
+        </div>
+        <div class="sidebar-panel-body">
+          <div class="sidebar-sampling-row">
+            <span id="sidebar-temp-val" class="sidebar-value">Temp: —</span>
+            <div class="sidebar-stepper">
+              <button id="sidebar-temp-dec" class="sidebar-step-btn" type="button" data-tooltip="Decrease temperature (−0.1)">−</button>
+              <button id="sidebar-temp-inc" class="sidebar-step-btn" type="button" data-tooltip="Increase temperature (+0.1)">+</button>
+            </div>
+          </div>
+          <button id="sidebar-reasoning-btn" class="sidebar-cycle-btn" type="button" data-tooltip="Click to cycle reasoning effort">
+            <span id="sidebar-reasoning-val" class="sidebar-subvalue">Reasoning: —</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="mcp">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">extension</span>
+          <h3>MCP</h3>
+          <span id="sidebar-mcp-count" class="sidebar-panel-num">0</span>
+        </div>
+        <div class="sidebar-panel-body">
+          <div id="sidebar-mcp-val" class="sidebar-subvalue">Not synced</div>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="skills">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">auto_awesome</span>
+          <h3>Skills</h3>
+          <span id="sidebar-skills-count" class="sidebar-panel-num">0</span>
+        </div>
+        <div class="sidebar-panel-body">
+          <div id="sidebar-skills-list" class="sidebar-skills-list">
+            <div class="empty-state">No skills loaded.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sidebar-panel" data-panel="memory-assoc">
+        <div class="sidebar-panel-header">
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">lightbulb</span>
+          <h3>Associations</h3>
+          <span id="sidebar-assoc-count" class="sidebar-panel-num">0</span>
+        </div>
+        <div class="sidebar-panel-body">
+          <div id="sidebar-assoc-list" class="sidebar-subvalue">No associations yet.</div>
         </div>
       </section>
 
       <section class="sidebar-panel" data-panel="primer">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">📚</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">menu_book</span>
           <h3>Primer</h3>
+          <button id="primer-manage-btn" class="sidebar-mini-btn" type="button" title="Manage tracked primer files">Manage</button>
           <span id="sidebar-primer-count" class="sidebar-panel-num">0</span>
         </div>
         <div class="sidebar-panel-body">
           <div id="sidebar-primer-val" class="sidebar-subvalue">No primer loaded</div>
-          <div id="sidebar-primer-files" class="sidebar-file-list"></div>
+          <div id="sidebar-primer-files" class="sidebar-primer-facts"></div>
         </div>
       </section>
 
       <section class="sidebar-panel" data-panel="todo">
         <div class="sidebar-panel-header">
-          <span class="sidebar-panel-icon">✅</span>
+          <span class="sidebar-panel-icon material-symbols-outlined" aria-hidden="true">check_circle</span>
           <h3>Todo</h3>
           <span id="sidebar-todo-count" class="sidebar-panel-num">0</span>
         </div>
@@ -313,8 +618,146 @@
       <div id="drawer-meta" class="drawer-meta"></div>
       <div id="drawer-body" class="drawer-body"></div>
     </aside>
+
+    <!-- Settings Modal (schema-driven, mirrors the TUI settings screen) -->
+    <div id="settings-modal" class="settings-modal hidden">
+      <div class="settings-dialog settings-dialog-wide">
+        <div class="settings-header">
+          <h3>Settings</h3>
+          <select id="settings-config-file" class="model-select" title="Config file"></select>
+          <button id="settings-close-btn" class="btn-icon" title="Close Settings">✕</button>
+        </div>
+        <div id="settings-tabs" class="settings-tabs"></div>
+        <div id="settings-content" class="settings-body"></div>
+        <div class="settings-footer">
+          <span id="settings-status" class="settings-status"></span>
+          <button id="settings-save-btn" class="settings-save-btn">Save</button>
+        </div>
+      </div>
+    </div>
+    <!-- Session Resume Picker Modal (TUI SessionPickerScreen parity) -->
+    <div id="session-modal" class="settings-modal hidden">
+      <div class="settings-dialog settings-dialog-wide">
+        <div class="settings-header">
+          <h3>Resume / Fork Session</h3>
+          <button id="session-close-btn" class="btn-icon" title="Close Session Picker">✕</button>
+        </div>
+        <div id="session-list" class="session-list">
+          <div class="empty-state">Loading sessions…</div>
+        </div>
+        <div class="settings-footer">
+          <span id="session-status" class="settings-status"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Memory Viewer Modal (TUI MemoryViewerScreen parity) -->
+    <div id="memory-modal" class="settings-modal hidden">
+      <div class="settings-dialog settings-dialog-wide">
+        <div class="settings-header">
+          <h3>Memory Viewer</h3>
+          <input id="memory-search-input" class="search-input" type="text" placeholder="Search memories…" />
+          <button id="memory-close-btn" class="btn-icon" title="Close Memory Viewer">✕</button>
+        </div>
+        <div id="memory-list" class="session-list">
+          <div class="empty-state">Loading memories…</div>
+        </div>
+        <div class="settings-footer">
+          <span id="memory-status" class="settings-status"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Primer Manager Modal (TUI PrimerScreen parity) -->
+    <div id="primer-modal" class="settings-modal hidden">
+      <div class="settings-dialog settings-dialog-wide">
+        <div class="settings-header">
+          <h3>Primer Tracked Files</h3>
+          <button id="primer-close-btn" class="btn-icon" title="Close Primer Manager">✕</button>
+        </div>
+        <div class="primer-add-row">
+          <input id="primer-add-input" class="search-input" type="text" placeholder="Relative file path to track…" />
+          <button id="primer-add-btn" class="sidebar-mini-btn" type="button">Add File</button>
+        </div>
+        <div id="primer-file-list" class="session-list">
+          <div class="empty-state">No tracked files.</div>
+        </div>
+        <div class="settings-footer">
+          <span id="primer-status" class="settings-status"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Theme Picker Modal (TUI ThemePickerScreen parity) -->
+    <div id="theme-modal" class="settings-modal hidden">
+      <div class="settings-dialog">
+        <div class="settings-header">
+          <h3>Theme Picker</h3>
+          <button id="theme-close-btn" class="btn-icon" title="Close Theme Picker">✕</button>
+        </div>
+        <div id="theme-list" class="session-list"></div>
+      </div>
+    </div>
+
+    <!-- Debug Log Modal (TUI DebugLogScreen parity) -->
+    <div id="debug-modal" class="settings-modal hidden">
+      <div class="settings-dialog settings-dialog-wide">
+        <div class="settings-header">
+          <div class="debug-header-title">
+            <h3>Debug Event Log</h3>
+            <span id="debug-count-badge" class="badge">0 events</span>
+          </div>
+          <div class="debug-header-actions">
+            <button id="debug-expand-all-btn" class="sidebar-mini-btn" type="button">Expand All</button>
+            <button id="debug-refresh-btn" class="sidebar-mini-btn" type="button">Refresh</button>
+            <button id="debug-close-btn" class="btn-icon" title="Close Debug Log">✕</button>
+          </div>
+        </div>
+        <div class="debug-toolbar">
+          <div id="debug-type-filters" class="filter-group">
+            <button class="filter-pill active" type="button" data-filter="all">All</button>
+            <button class="filter-pill" type="button" data-filter="THOUGHT_LOG">Thought</button>
+            <button class="filter-pill" type="button" data-filter="TOOL">Tools</button>
+            <button class="filter-pill" type="button" data-filter="MEMORY_RETRIEVAL">Memory</button>
+            <button class="filter-pill" type="button" data-filter="SESSION_STATS">Stats</button>
+            <button class="filter-pill" type="button" data-filter="STATE">State</button>
+            <button class="filter-pill" type="button" data-filter="ERROR">Errors</button>
+          </div>
+          <input id="debug-search-input" class="search-input" type="text" placeholder="Filter events, types, payloads…" />
+        </div>
+        <div id="debug-log-body" class="debug-log-body"></div>
+      </div>
+    </div>
+
+    <div id="settings-model-picker" class="model-picker settings-model-picker hidden" role="dialog" aria-label="Choose model">
+      <div class="model-picker-head">
+        <span id="settings-model-picker-title" class="model-picker-title">Choose Model</span>
+        <span id="settings-model-picker-status" class="model-picker-status"></span>
+      </div>
+      <input
+        id="settings-model-picker-search"
+        class="model-picker-search"
+        type="text"
+        placeholder="Search models…"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <div id="settings-model-picker-list" class="model-picker-list"></div>
+      <label id="settings-model-picker-all-wrap" class="model-picker-clear hidden">
+        <input type="checkbox" id="settings-model-picker-show-all" />
+        <span>Show all catalog models</span>
+      </label>
+      <div class="model-picker-actions">
+        <button id="settings-model-picker-fav" class="model-picker-fav-btn" type="button" data-tooltip="Toggle favorite">☆</button>
+        <button id="settings-model-picker-clear" class="model-picker-cancel-btn hidden" type="button">Clear (Default)</button>
+        <button id="settings-model-picker-select" class="model-picker-switch-btn" type="button">Select</button>
+        <button id="settings-model-picker-cancel" class="model-picker-cancel-btn" type="button">Cancel</button>
+      </div>
+    </div>
+
+    <div id="ui-tooltip" class="ui-tooltip hidden" role="tooltip"></div>
   </div>
 
-  <script src="/static/app.js?v=0.9.0"></script>
+  <script src="/static/app.js?v=2.0.21"></script>
 </body>
 </html>
