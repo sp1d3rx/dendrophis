@@ -137,11 +137,14 @@ class SpeedPanel(EventPanel):
         self._turn_tps_samples = 0
 
     def update_display(self) -> None:
-        """Refresh the speed display."""
+        """Refresh the fixed 3-line speed display without full-screen layout reflow after initial render."""
+        has_rendered = getattr(self, "_label_rendered_once", False)
+        self._label_rendered_once = True
         self._label.update(
             f"TPS: [#f9e2af]{self._tokens_per_sec:.1f}[/]\n"
             f"TPS (Avg): [#f9e2af]{self._avg_tokens_per_sec:.1f}[/]\n"
-            f"TTFT: [#f9e2af]{self._time_to_first_token:.2f}s[/]"
+            f"TTFT: [#f9e2af]{self._time_to_first_token:.2f}s[/]",
+            layout=not has_rendered,
         )
 
     def update_value(self, *args, **kwargs) -> None:

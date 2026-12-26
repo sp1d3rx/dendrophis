@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.message import Message
@@ -12,7 +13,7 @@ from textual.widgets import Markdown, Static
 
 
 class UserMessage(Static):
-    """Chat bubble displaying a user's message."""
+    """Chat bubble displaying a user's message as a single leaf widget."""
 
     DEFAULT_CSS = """
     UserMessage {
@@ -21,16 +22,11 @@ class UserMessage(Static):
         padding: 0 1;
         color: $accent;
     }
-    UserMessage .label { text-style: bold; }
     """
 
     def __init__(self, text: str) -> None:
-        super().__init__()
+        super().__init__(Text.assemble(("👤 You\n", "bold"), (text,)), markup=False)
         self._text = text
-
-    def compose(self) -> ComposeResult:
-        yield Static("👤 You", classes="label")
-        yield Static(self._text, markup=False)
 
 
 class FollowPrompt(Static):
@@ -70,6 +66,7 @@ class LoadingIndicator(Static):
 
     DEFAULT_CSS = """
     LoadingIndicator {
+        height: 1;
         color: $primary;
         margin-top: 0;
         padding-left: 1;
@@ -85,7 +82,7 @@ class LoadingIndicator(Static):
     def _update_frame(self) -> None:
         elapsed = time.monotonic() - self._start_time
         frame = self._frames[self._index]
-        self.update(f"{frame} waiting... {elapsed:.1f}s")
+        self.update(f"{frame} waiting... {elapsed:.1f}s", layout=False)
         self._index = (self._index + 1) % len(self._frames)
 
 
@@ -113,12 +110,19 @@ class AssistantLabel(Static):
 
 
 class ThoughtBubble(VerticalScroll):
-    """Collapsible area for reasoning/thought tokens."""
+    """Collapsible area for reasoning/thought tokens.
+
+    Mounts its scrollable header/body child widgets only while streaming or
+    expanded. When collapsed (the steady state for historical turns), the
+    bubble renders its single-line expand header directly with zero child
+    widgets so tool-heavy turns do not keep dozens of idle MessagePump tasks.
+    """
 
     DEFAULT_CSS = """
     ThoughtBubble {
         background: $panel;
         border-left: solid $accent;
+        color: $accent;
         margin: 1 2;
         width: 100%;
         height: auto;
@@ -151,10 +155,10 @@ class ThoughtBubble(VerticalScroll):
         self._full_text_synced = False
         self._flush_pending = False
         self._flush_timer: Any = None
-        # Last header markup written to #thought-header, so a flush that does
-        # not change the header text skips the repaint instead of re-rendering
-        # the same line every 0.1s while the bubble grows.
-        self._header_text = ""
+        # Last header markup displayed, so unchanged flushes skip repaints.
+        self._header_text = "🧠 [bold]Thought[/bold]"
+        self._header_widget: Static | None = None
+        self._body_widget: Static | None = None
         # Coalesces the post-layout bottom-scroll correction: body.update()
         # leaves virtual_size stale until the next layout pass, so an immediate
         # scroll_end lands above the true bottom and the newest line sits below
@@ -168,12 +172,41 @@ class ThoughtBubble(VerticalScroll):
         # window) keep the single immediate scroll and skip the extra repaint.
         self._last_rendered_lines = 0
 
+    def render(self) -> Text:
+        """Render the collapsed 1-line header directly when no child widgets are mounted."""
+        return Text.from_markup(self._header_text)
+
+    def _ensure_children(self, *, initial_body: str = "") -> tuple[Static, Static]:
+        """Lazily mount the scrollable header and body widgets when expanded or streaming."""
+        if self._header_widget is not None and self._body_widget is not None:
+            return self._header_widget, self._body_widget
+        header_widget = Static(self._header_text, id="thought-header", markup=True)
+        body_widget = Static(initial_body, id="thought-text", markup=False)
+        self._header_widget = header_widget
+        self._body_widget = body_widget
+        self.mount(header_widget, body_widget)
+        return header_widget, body_widget
+
+    def _release_children(self) -> None:
+        """Remove header/body child widgets while collapsed to reclaim MessagePump tasks."""
+        header_widget = self._header_widget
+        body_widget = self._body_widget
+        self._header_widget = None
+        self._body_widget = None
+        if header_widget is not None:
+            header_widget.remove()
+        if body_widget is not None:
+            body_widget.remove()
+
     def _set_header(self, markup: str) -> None:
-        """Update the header only when its text actually changed."""
+        """Update the fixed 1-row header only when its text actually changed."""
         if markup == self._header_text:
             return
         self._header_text = markup
-        self.query_one("#thought-header", Static).update(markup)
+        if self._header_widget is not None:
+            self._header_widget.update(markup, layout=False)
+        elif self.is_mounted:
+            self.refresh(layout=False)
 
     def _schedule_bottom_scroll(self, rendered_lines: int) -> None:
         """Pin the viewport to the newest line, correcting after layout.
@@ -202,8 +235,9 @@ class ThoughtBubble(VerticalScroll):
         self.scroll_end(animate=False)
 
     def compose(self) -> ComposeResult:
-        yield Static("🧠 [bold]Thought[/bold]", id="thought-header", markup=True)
-        yield Static("", id="thought-text", markup=False)
+        # Children are mounted lazily only while streaming or expanded.
+        return
+        yield  # pragma: no cover - keeps generator signature for ComposeResult
 
     def on_mount(self) -> None:
         # is_mounted is still False while on_mount runs — Textual sets the
@@ -269,16 +303,20 @@ class ThoughtBubble(VerticalScroll):
                 self._set_header("🧠 [bold]Thinking...[/bold]")
             else:
                 self._set_header("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
-            body = self.query_one("#thought-text", Static)
-            body.styles.display = "block"
-            body.update(rendered_text)
+            had_children = self._body_widget is not None
+            _header_widget, body_widget = self._ensure_children(initial_body=rendered_text)
+            body_widget.styles.display = "block"
+            if had_children:
+                body_widget.update(rendered_text)
             if self.virtual_size.height > 6:
                 self.styles.height = 6
             else:
                 self.styles.height = "auto"
             self._schedule_bottom_scroll(rendered_text.count("\n") + 1)
         else:
-            self.query_one("#thought-text", Static).update(rendered_text)
+            self._set_header("🧠 [bold]Thought[/bold] [dim](click to expand)[/dim]")
+            self._release_children()
+            self.styles.height = 1
         if was_hidden:
             # Authoritative reveal notice: posted only once the body content
             # is rendered, so the chat's post-layout follow check sees the
@@ -324,9 +362,9 @@ class ThoughtBubble(VerticalScroll):
         """
         self._streaming = False
         self._cancel_flush_timer()
-        self._flush_thought()
         was_expanded = not self._collapsed
         self._collapsed = True
+        self._flush_thought()
         self._update_display_state()
         if was_expanded:
             # Bubble up so the chat can re-follow the shrunken content.
@@ -337,24 +375,25 @@ class ThoughtBubble(VerticalScroll):
         self._streaming = False
         self._cancel_flush_timer()
         self._collapsed = not self._collapsed
-        if not self._collapsed and not self._full_text_synced and self.is_mounted and self._parts:
-            self.query_one("#thought-text", Static).update("".join(self._parts))
-            self._full_text_synced = True
         self._update_display_state()
 
     def _update_display_state(self) -> None:
-        """Update display heights and text based on collapsed state."""
+        """Update display heights, child widgets, and text based on collapsed state."""
         if not self.is_mounted:
             return
-        body = self.query_one("#thought-text", Static)
-
         if self._collapsed:
-            body.styles.display = "none"
+            self._release_children()
             self.styles.height = 1
             self._set_header("🧠 [bold]Thought[/bold] [dim](click to expand)[/dim]")
         else:
-            body.styles.display = "block"
             self._set_header("🧠 [bold]Thought[/bold] [dim](click to collapse)[/dim]")
+            had_children = self._body_widget is not None
+            full_text = "".join(self._parts) if self._parts else ""
+            _header_widget, body_widget = self._ensure_children(initial_body=full_text)
+            body_widget.styles.display = "block"
+            if had_children and not self._full_text_synced and self._parts:
+                body_widget.update(full_text)
+            self._full_text_synced = True
             if self.virtual_size.height > 6:
                 self.styles.height = 6
             else:
@@ -406,13 +445,18 @@ class CustomMarkdown(Markdown):
 
 
 class InlineToolStatus(Static):
-    """Compact tool-call status line rendered inline inside an assistant bubble."""
+    """Compact 1-line tool-call status rendered inline inside an assistant bubble."""
 
     DEFAULT_CSS = """
     InlineToolStatus {
+        height: 1;
         color: $text-muted;
         text-style: italic;
         padding: 0 1;
         margin: 0;
     }
     """
+
+    def update(self, content: Any = "", *, layout: bool = False) -> None:
+        """Re-label in place without triggering full-screen layout reflow by default."""
+        super().update(content, layout=layout)

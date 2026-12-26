@@ -18,7 +18,7 @@ from textual.containers import VerticalScroll
 from textual.message import Message
 
 from dendrophis.ui.widgets.chat.assistant_message import AssistantMessage
-from dendrophis.ui.widgets.chat.flattened_history import KEEP_WINDOW, FlattenedMessage, flatten_widget
+from dendrophis.ui.widgets.chat.flattened_history import KEEP_WINDOW, FlattenedMessage, FrozenHistory, flatten_widget
 from dendrophis.ui.widgets.chat.formatting import _format_tool_args
 from dendrophis.ui.widgets.chat.message_widgets import (
     AssistantLabel,
@@ -86,10 +86,11 @@ class ChatView(VerticalScroll):
         super().__init__()
         self._active_bubble: AssistantMessage | None = None
         self._retry_status: RetryStatus | None = None
+        self._frozen_history: FrozenHistory | None = None
         self._max_scrollback = max_scrollback
-        # Deque of all mounted message widgets (excluding loading/retry/status)
-        # Note: Do NOT use maxlen here, as we need to manually .remove() widgets from DOM
-        self._message_widgets: deque[Widget] = deque()
+        # Deque of all tracked message entries (FlattenedMessage records + live widgets)
+        # Note: Do NOT use maxlen before explicit .remove() eviction runs
+        self._message_widgets: deque[Widget | FlattenedMessage] = deque()
         self._scroll_pending = False
         # Coalesces post-layout follow checks: while a check is queued, further
         # requests are dropped so a burst of deltas/reveals produces exactly one
@@ -352,53 +353,69 @@ class ChatView(VerticalScroll):
             if prompt_to_hide.is_mounted:
                 prompt_to_hide.remove()
 
+    def _ensure_frozen_history(self) -> FrozenHistory:
+        """Return the single virtualized FrozenHistory slab, mounting it at index 0 on first use."""
+        if self._frozen_history is None or not self._frozen_history.is_attached:
+            frozen_history = FrozenHistory()
+            self._frozen_history = frozen_history
+            if self.children:
+                self.mount(frozen_history, before=0)
+            else:
+                self.mount(frozen_history)
+        return self._frozen_history
+
     def _flatten_old_messages(self) -> None:
-        """Flatten messages beyond the keep-window into full-content statics.
+        """Flatten messages beyond the keep-window into the single FrozenHistory slab.
 
         Keeps the newest KEEP_WINDOW messages fully interactive; older ones are
-        replaced in place by a FlattenedMessage holding their complete content
-        (rendered once). Old messages never change, so no hydration or scroll
-        anchoring is needed — scrolling is pure scrolling, and scroll-back
-        shows the actual messages. Mounted widget count stays bounded
-        regardless of session length (every mounted child costs a layout pass
-        and a MessagePump task — the source of long-session lag).
+        converted once into lightweight FlattenedMessage records rendered by
+        one line-virtualized FrozenHistory widget. Runs incrementally in O(1)
+        when older entries are already flattened.
         """
-        messages = list(self._message_widgets)
-        if len(messages) <= KEEP_WINDOW:
+        total_tracked = len(self._message_widgets)
+        if total_tracked <= KEEP_WINDOW:
             return
 
-        flatten_count = len(messages) - KEEP_WINDOW
-        flattened_prefix: list[Widget] = []
-        for widget in messages[:flatten_count]:
-            if isinstance(widget, FlattenedMessage):
-                flattened_prefix.append(widget)
-                continue
-            try:
-                flat = flatten_widget(widget)
-            except TypeError:
-                # Unsupported widget type: keep it live rather than crashing
-                # the whole flatten pass.
-                logger.debug("Skipping flatten for unsupported widget %s", type(widget).__name__)
-                flattened_prefix.append(widget)
-                continue
-            # Mount the flattened static immediately before the old widget,
-            # then remove the old one — preserves scroll order (no
-            # Widget.replace in Textual 8.x).
-            try:
-                self.mount(flat, before=widget)
-            except Exception:
-                # The old widget was already removed from the DOM; nothing to
-                # replace, so drop it from tracking along with it.
-                logger.debug("Flatten mount skipped: widget already removed")
-                continue
-            with contextlib.suppress(Exception):
-                widget.remove()
-            flattened_prefix.append(flat)
+        flatten_boundary = total_tracked - KEEP_WINDOW
+        first_unflattened = flatten_boundary
+        while first_unflattened > 0 and not isinstance(self._message_widgets[first_unflattened - 1], FlattenedMessage):
+            first_unflattened -= 1
+        if first_unflattened >= flatten_boundary:
+            return
 
-        self._message_widgets = deque(
-            [*flattened_prefix, *messages[flatten_count:]],
-            maxlen=self._max_scrollback,
-        )
+        dropped_indices: list[int] = []
+        for slot_index in range(first_unflattened, flatten_boundary):
+            candidate = self._message_widgets[slot_index]
+            if isinstance(candidate, FlattenedMessage):
+                continue
+            if not getattr(candidate, "is_attached", True):
+                logger.debug("Flatten skipped: widget already detached from DOM")
+                dropped_indices.append(slot_index)
+                continue
+            try:
+                flattened_entry = flatten_widget(candidate)
+            except TypeError:
+                logger.debug("Skipping flatten for unsupported widget %s", type(candidate).__name__)
+                continue
+
+            self._ensure_frozen_history().append_entry(flattened_entry)
+            # Cancel only workers owned by the retiring widget (never app.workers.cancel_all(),
+            # which is app-wide in Textual and would cancel MainScreen's active stream worker).
+            candidate_workers = getattr(candidate, "workers", None)
+            if candidate_workers is not None:
+                with contextlib.suppress(Exception):
+                    candidate_workers.cancel_node(candidate)
+            with contextlib.suppress(Exception):
+                candidate.remove()
+            self._message_widgets[slot_index] = flattened_entry
+
+        if dropped_indices:
+            dropped_set = set(dropped_indices)
+            surviving_entries = [
+                entry for entry_index, entry in enumerate(self._message_widgets) if entry_index not in dropped_set
+            ]
+            current_maxlen = self._message_widgets.maxlen
+            self._message_widgets = deque(surviving_entries, maxlen=current_maxlen)
 
     @property
     def keep_window(self) -> int:
@@ -431,29 +448,34 @@ class ChatView(VerticalScroll):
             self._message_widgets = deque(self._message_widgets, maxlen=limit)
 
     def add_flattened_message(self, widget: FlattenedMessage) -> None:
-        """Mount a pre-flattened history message (session-replay fast path).
+        """Append a pre-flattened history message to FrozenHistory (session-replay fast path).
 
         No per-message follow-scroll: the replay caller snaps to the bottom
         once the whole window is mounted.
         """
-        self._evict_if_needed()
-        self.mount(widget)
+        self._evict_oldest_past_cap(incoming_count=1)
+        self._ensure_frozen_history().append_entry(widget)
         self._message_widgets.append(widget)
 
-    def _evict_if_needed(self) -> None:
-        """Flatten old messages, then hard-drop the oldest past the scrollback cap."""
-        self._flatten_old_messages()
-        while len(self._message_widgets) >= self._max_scrollback:
+    def _evict_oldest_past_cap(self, incoming_count: int = 1) -> None:
+        """Hard-drop the oldest tracked entries so appending ``incoming_count`` stays within cap."""
+        target_len = max(0, self._max_scrollback - incoming_count)
+        while len(self._message_widgets) > target_len:
             oldest = self._message_widgets.popleft()
             with contextlib.suppress(Exception):
                 oldest.remove()
 
+    def _evict_if_needed(self) -> None:
+        """Flatten old messages, then hard-drop the oldest past the scrollback cap."""
+        self._flatten_old_messages()
+        self._evict_oldest_past_cap(incoming_count=1)
+
     def _mount_message(self, widget: Widget, *, force: bool) -> None:
-        """Flatten/evict if needed, mount, track in the deque, and follow the bottom."""
-        self._evict_if_needed()
+        """Evict if needed, mount, track in the deque, flatten aged-out item, and follow."""
+        self._evict_oldest_past_cap(incoming_count=1)
         self.mount(widget)
         self._message_widgets.append(widget)
-        # Flatten after appending so the keep-window counts the incoming message.
+        # Flatten once after appending so the keep-window counts the incoming message.
         self._flatten_old_messages()
         if self._user_scrolled_away:
             self._new_output_while_away = True
@@ -469,7 +491,7 @@ class ChatView(VerticalScroll):
         # A new turn invalidates any pending turn-end force-follow from the
         # previous turn; letting it fire would force-scroll the new bubble.
         self._cancel_force_follow_timer()
-        self._evict_if_needed()
+        self._evict_oldest_past_cap(incoming_count=1)
         bubble = AssistantMessage(model_id=model_id, loading=loading)
         self._active_bubble = bubble
         self.mount(bubble)
@@ -626,6 +648,9 @@ class ChatView(VerticalScroll):
         # leaves them running, and a stale throttle/force-follow callback
         # would otherwise fire against the fresh (empty) chat.
         self._cancel_pending_timers()
+        if self._frozen_history is not None:
+            self._frozen_history.clear_entries()
+            self._frozen_history = None
         self.remove_children()
         self._active_bubble = None
         self._retry_status = None

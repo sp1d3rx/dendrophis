@@ -1025,7 +1025,10 @@ class LLMClient:
         }
 
         try:
-            serialized_payload = json.dumps(payload)
+            if len(payload.get("messages") or ()) >= 80:
+                serialized_payload = await asyncio.to_thread(json.dumps, payload)
+            else:
+                serialized_payload = json.dumps(payload)
         except Exception as serialize_error:
             yield ErrorEvent(message=f"Failed to serialize request payload: {serialize_error!s}")
             return

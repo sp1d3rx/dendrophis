@@ -55,6 +55,8 @@ async def test_session_picker_loading(tmp_path: Path):
         # Mock the Textual query_one calls to avoid DOM matching errors
         mock_status_label = MagicMock()
         mock_option_list = MagicMock()
+        mock_option_list.highlighted = None
+        mock_option_list.option_count = 0
 
         def mock_query_one(selector, expect_type=None):
             if "status" in selector:
@@ -116,6 +118,8 @@ async def test_session_picker_deletion(tmp_path: Path):
         # Mock the Textual query_one calls
         mock_status_label = MagicMock()
         mock_option_list = MagicMock()
+        mock_option_list.highlighted = None
+        mock_option_list.option_count = 0
         mock_search_input = MagicMock(value="")
 
         def mock_query_one(selector, expect_type=None):

@@ -500,3 +500,51 @@ def test_prune_invalidates_raw_read_hashes_for_non_file_read_tools() -> None:
 
     context.append_tool_result("call_glob_2", "glob", glob_output)
     assert "unchanged_since_last_read" not in context.messages[-1]["content"]
+
+
+def test_prune_watermark_skips_already_pruned_prefix_and_resets_on_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated prune() calls must skip already-pruned prefix messages until context mutates structurally."""
+    import dendrophis.llm.compactor as compactor_module
+
+    config = DendrophisConfig()
+    context = ContextManager(config)
+    context.messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "objective"},
+        *[
+            {"role": "tool", "name": "bash", "tool_call_id": f"call_{idx}", "content": json.dumps({"returncode": 0})}
+            for idx in range(20)
+        ],
+        *[{"role": "user", "content": f"recent {idx}"} for idx in range(16)],
+    ]
+    context.recalculate_tokens()
+
+    stub_calls = 0
+    real_stub = compactor_module._prune_tool_stub
+
+    def counting_stub(message_dict: dict, raw_content: str) -> tuple[str, str | None]:
+        nonlocal stub_calls
+        stub_calls += 1
+        return real_stub(message_dict, raw_content)
+
+    monkeypatch.setattr(compactor_module, "_prune_tool_stub", counting_stub)
+
+    first_stats = prune(context)
+    assert first_stats["tool_results_stubbed"] == 20
+    assert stub_calls == 20
+
+    stub_calls = 0
+    second_stats = prune(context)
+    assert second_stats["tool_results_stubbed"] == 0
+    assert stub_calls == 0
+
+    context.append_user("new recent turn")
+    stub_calls = 0
+    third_stats = prune(context)
+    assert third_stats["tool_results_stubbed"] == 0
+    assert stub_calls == 0
+
+    context.reset_prune_watermark()
+    context.messages[2]["content"] = json.dumps({"returncode": 1, "stdout": "re-inserted"})
+    fourth_stats = prune(context)
+    assert fourth_stats["tool_results_stubbed"] == 1

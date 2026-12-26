@@ -89,17 +89,18 @@ async def test_replay_restores_reasoning_text(tmp_path) -> None:
         assert host._debug_widget.lines == []
         bubbles = list(chat.query(ThoughtBubble))
         assert len(bubbles) == 2
-        texts = [_body_text(bubble) for bubble in bubbles]
-        assert texts[0] == "some reasoning text here"
-        assert texts[1] == "more reasoning text"
-        # Finalized bubbles rest collapsed with an expand affordance.
+        # Finalized bubbles rest collapsed with zero child widgets (1 task instead of 3).
         assert all(bubble._collapsed for bubble in bubbles)
+        assert all(len(bubble.children) == 0 for bubble in bubbles)
+        assert "expand" in str(bubbles[0].render())
 
-        # Expanding shows the reasoning text.
+        # Expanding mounts the body widget and shows the restored reasoning text.
         bubbles[0].on_click()
-        await pilot.pause()
+        bubbles[1].on_click()
+        await _settle(pilot, rounds=10)
         assert bubbles[0]._collapsed is False
         assert _body_text(bubbles[0]) == "some reasoning text here"
+        assert _body_text(bubbles[1]) == "more reasoning text"
 
 
 @pytest.mark.asyncio

@@ -334,3 +334,107 @@ async def test_flatten_on_new_prompt_stays_pinned_to_bottom() -> None:
         flattened_messages = [widget for widget in chat_view._message_widgets if isinstance(widget, FlattenedMessage)]
         assert len(flattened_messages) == 1
         assert "xxxxxxxxxx" not in _flattened_text(flattened_messages[0])
+
+
+@pytest.mark.asyncio
+async def test_frozen_history_consolidates_retired_messages_into_single_dom_widget() -> None:
+    """Retired messages must share one FrozenHistory DOM widget instead of N per-message widgets."""
+    from dendrophis.ui.widgets.chat.flattened_history import FrozenHistory
+
+    chat_view = ChatView(max_scrollback=100)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW + 22)
+        await pilot.pause()
+
+        frozen_widgets = list(chat_view.query(FrozenHistory))
+        assert len(frozen_widgets) == 1
+        # ChatView direct children stay bounded to 1 FrozenHistory + KEEP_WINDOW live widgets.
+        assert len(chat_view.children) == 1 + KEEP_WINDOW
+
+        frozen_slab = frozen_widgets[0]
+        total_lines = frozen_slab.get_content_height(chat_view.size, chat_view.size, 76)
+        assert total_lines > 22
+        rendered_preview = "\n".join(
+            frozen_slab.render_line(row_index).text for row_index in range(min(15, total_lines))
+        )
+        assert "message 0" in rendered_preview
+
+        chat_view.clear()
+        await pilot.pause()
+        assert list(chat_view.query(FrozenHistory)) == []
+
+
+@pytest.mark.asyncio
+async def test_flattened_markdown_prebake_left_aligns_headings_and_rewraps() -> None:
+    """Pre-baked Markdown entries keep H1 left-aligned, clamp rules, and re-wrap across cold widths."""
+    from dendrophis.ui.widgets.chat.flattened_history import FrozenHistory
+
+    chat_view = ChatView(max_scrollback=100)
+    app = _ChatApp(chat_view)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        entry = flatten_message(
+            {
+                "role": "assistant",
+                "content": "# Heading One\n\nBody paragraph with **bold** text.\n\n---\n\n```python\nval = 1\n```",
+            }
+        )
+        assert entry is not None
+        chat_view.add_flattened_message(entry)
+        await pilot.pause()
+
+        frozen_slab = chat_view.query_one(FrozenHistory)
+        height_wide = frozen_slab.get_content_height(chat_view.size, chat_view.size, 80)
+        rendered_wide = "\n".join(frozen_slab.render_line(row_index).text for row_index in range(height_wide))
+        assert entry._baked_content is not None
+        heading_line = next(line for line in rendered_wide.splitlines() if "Heading One" in line)
+        assert not heading_line.startswith("          ")
+        assert "val = 1" in rendered_wide
+
+        height_narrow = frozen_slab.get_content_height(chat_view.size, chat_view.size, 40)
+        rendered_narrow = "\n".join(frozen_slab.render_line(row_index).text for row_index in range(height_narrow))
+        assert "Heading One" in rendered_narrow
+        assert all(len(line) <= 40 for line in rendered_narrow.splitlines())
+
+
+@pytest.mark.asyncio
+async def test_flattening_old_message_does_not_cancel_unrelated_stream_worker() -> None:
+    """Flattening past KEEP_WINDOW must cancel only the retiring widget's workers, not app-wide workers."""
+    import asyncio
+
+    chat_view = ChatView(max_scrollback=100)
+    app = _ChatApp(chat_view)
+    worker_cancelled = False
+    worker_completed = asyncio.Event()
+    proceed_signal = asyncio.Event()
+
+    async def simulated_stream_worker() -> None:
+        nonlocal worker_cancelled
+        try:
+            await proceed_signal.wait()
+            worker_completed.set()
+        except asyncio.CancelledError:
+            worker_cancelled = True
+            raise
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await _add_user_messages(pilot, chat_view, KEEP_WINDOW)
+        await pilot.pause()
+
+        stream_worker = app.run_worker(simulated_stream_worker(), exclusive=True)
+        await pilot.pause()
+
+        # Starting a new assistant bubble pushes the oldest message past KEEP_WINDOW -> triggers flatten.
+        chat_view.add_user_message("new prompt after loading session")
+        chat_view.start_assistant_message(model_id="test-model", loading=True)
+        await pilot.pause()
+
+        assert not stream_worker.is_cancelled
+        assert not worker_cancelled
+
+        proceed_signal.set()
+        await asyncio.wait_for(worker_completed.wait(), timeout=2.0)
+        assert not worker_cancelled

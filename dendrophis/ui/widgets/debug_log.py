@@ -9,9 +9,17 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Button, Label, Log, Static
 
+_MAX_DEBUG_LINES = 200
+_MAX_SINGLE_LOG_CHARS = 2000
+
 
 class DebugLogWidget(Static):
-    """Docked debug log widget that appears at the top of the main screen."""
+    """Docked debug log widget that appears at the top of the main screen.
+
+    Buffers log lines in a fixed-capacity ring buffer while hidden so background
+    tool calls and toasts incur zero Textual Log layout/cell-width work until the
+    user actually opens the debug drawer (Ctrl+Shift+D).
+    """
 
     DEFAULT_CSS = """
     DebugLogWidget {
@@ -53,7 +61,8 @@ class DebugLogWidget(Static):
         super().__init__()
         self._log: Log | None = None
         self._visible = False
-        self._lines: deque[str] = deque(maxlen=200)
+        self._lines: deque[str] = deque(maxlen=_MAX_DEBUG_LINES)
+        self._log_needs_sync = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="title-bar"):
@@ -61,11 +70,21 @@ class DebugLogWidget(Static):
             yield Button("📋 Copy", id="copy")
             yield Button("🗑 Clear", id="clear")
             yield Button("✕", id="close")
-        self._log = Log(id="debug-log")
+        self._log = Log(id="debug-log", max_lines=_MAX_DEBUG_LINES)
         yield self._log
 
     def on_mount(self) -> None:
         self._log = self.query_one(Log)
+        if self._visible and self._log_needs_sync:
+            self._sync_buffered_lines_to_log()
+
+    def _sync_buffered_lines_to_log(self) -> None:
+        if self._log is None:
+            return
+        self._log.clear()
+        if self._lines:
+            self._log.write_lines(entry.rstrip("\n") for entry in self._lines)
+        self._log_needs_sync = False
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close":
@@ -73,6 +92,7 @@ class DebugLogWidget(Static):
         elif event.button.id == "clear" and self._log:
             self._log.clear()
             self._lines.clear()
+            self._log_needs_sync = False
         elif event.button.id == "copy":
             content = "".join(self._lines)
             if content:
@@ -80,23 +100,32 @@ class DebugLogWidget(Static):
                 self.app.notify("Debug log copied to clipboard!", severity="information", timeout=2)
 
     def write(self, message: str) -> None:
-        """Write a message to the debug log."""
-        if self._log:
-            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            # Ensure message ends with newline for Log widget
-            if not message.endswith("\n"):
-                message += "\n"
+        """Record a message in the bounded debug log."""
+        if len(message) > _MAX_SINGLE_LOG_CHARS:
+            omitted_chars = len(message) - _MAX_SINGLE_LOG_CHARS
+            message = f"{message[:_MAX_SINGLE_LOG_CHARS]}… [{omitted_chars} chars truncated]"
 
-            full_msg = f"[{timestamp}] {message}"
-            self._log.write(full_msg)
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        if not message.endswith("\n"):
+            message += "\n"
 
-            # Keep track of lines for copying (limit to last 200 lines)
-            self._lines.append(full_msg)
+        full_msg = f"[{timestamp}] {message}"
+        self._lines.append(full_msg)
+
+        if self._visible and self._log is not None:
+            if self._log_needs_sync:
+                self._sync_buffered_lines_to_log()
+            else:
+                self._log.write(full_msg)
+        else:
+            self._log_needs_sync = True
 
     def toggle(self) -> None:
         """Toggle the debug log visibility."""
         self._visible = not self._visible
         if self._visible:
+            if self._log_needs_sync:
+                self._sync_buffered_lines_to_log()
             self.add_class("visible")
         else:
             self.remove_class("visible")

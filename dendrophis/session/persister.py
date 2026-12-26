@@ -8,6 +8,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -21,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from dendrophis.context.tokenizer import count_messages_tokens
 from dendrophis.llm.models import supports_prompt_cache_key_by_id
 from dendrophis.utils import ensure_secure_dir, ensure_secure_file
 
@@ -264,28 +266,16 @@ class SessionPersister:
         if self._debug_logger:
             self._debug_logger(message)
 
-    def save(
+    def _prepare_save_request(
         self,
         session_id: str,
-        session_file: Path | None = None,
-        fork_name: str | None = None,
-        parent_session_id: str | None = None,
-    ) -> Path | None:
-        """Save the current session to a JSON file.
-
-        Args:
-            session_id: The session identifier.
-            session_file: Optional path to save to (for resaving existing session).
-            fork_name: Optional custom fork name.
-            parent_session_id: Optional ID of parent session if this is a fork.
-
-        Returns:
-            The path to the saved file, or None if there are no messages to save.
-        """
+        session_file: Path | None,
+        fork_name: str | None,
+        parent_session_id: str | None,
+    ) -> tuple[Path, dict[str, Any], int] | None:
         if not self._context.messages:
             return None
 
-        # Create sessions directory if it doesn't exist
         sessions_dir = self.DEFAULT_SESSIONS_DIR
         ensure_secure_dir(sessions_dir)
 
@@ -296,13 +286,14 @@ class SessionPersister:
             timestamp = datetime.now().strftime("%Y-%m-%d.%H%M%S")
             filepath = sessions_dir / f"session-{short_id}.{timestamp}.json.xz"
 
-        # Build session data — omit transcript when identical to messages (~2x smaller archive;
-        # load() deep-copies messages as transcript when transcript is absent).
+        # Shallow-copy message lists so background serialization sees a stable snapshot.
+        working_messages = list(self._context.messages)
+        transcript_messages = list(self._context.transcript)
         session_data: dict[str, Any] = {
             "session_id": session_id,
             "timestamp": datetime.now().isoformat(),
             "model": self._config.llm.model,
-            "messages": self._context.messages,
+            "messages": working_messages,
             "stats": {
                 "prompt_tokens": self._stats.prompt_tokens,
                 "completion_tokens": self._stats.completion_tokens,
@@ -310,18 +301,26 @@ class SessionPersister:
                 "total_cost_usd": self._stats.total_cost_usd,
             },
         }
-        if self._context.transcript != self._context.messages:
-            session_data["transcript"] = self._context.transcript
+        if transcript_messages != working_messages:
+            session_data["transcript"] = transcript_messages
 
         if fork_name is not None:
             session_data["fork_name"] = fork_name
         if parent_session_id is not None:
             session_data["parent_session_id"] = parent_session_id
-
-        # Save prompt_cache_key if set (for cache continuity across session loads)
         if self._config.llm.prompt_cache_key is not None:
             session_data["prompt_cache_key"] = self._config.llm.prompt_cache_key
 
+        retention_days = getattr(self._config.sessions, "session_retention_days", 0)
+        return filepath, session_data, retention_days
+
+    def _write_session_bundle(
+        self,
+        filepath: Path,
+        session_data: dict[str, Any],
+        retention_days: int,
+        sessions_dir: Path,
+    ) -> Path | None:
         tmp_path = filepath.parent / f".{filepath.name}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             data = json.dumps(session_data, ensure_ascii=False).encode("utf-8")
@@ -333,8 +332,6 @@ class SessionPersister:
             ensure_secure_file(tmp_path)
             tmp_path.replace(filepath)
         except Exception as save_error:
-            # A failed save means the session did not persist — record why instead
-            # of dropping the error silently (the caller only sees None).
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
             self._log(f"save_session failed for {filepath}: {save_error!s}")
@@ -354,16 +351,56 @@ class SessionPersister:
         except OSError as index_error:
             self._log(f"Failed to update session index: {index_error}")
 
-        # Enforce retention: drop saved sessions older than the configured age.
-        # Runs only AFTER the current session is safely on disk, and prune
-        # failures must never affect the save result — a broken prune must not
-        # cost the user their session file.
         try:
-            prune_old_sessions(self.DEFAULT_SESSIONS_DIR, getattr(self._config.sessions, "session_retention_days", 0))
+            prune_old_sessions(sessions_dir, retention_days)
         except Exception as prune_error:
             self._log(f"prune_old_sessions failed: {prune_error!s}")
 
         return filepath
+
+    def save(
+        self,
+        session_id: str,
+        session_file: Path | None = None,
+        fork_name: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> Path | None:
+        """Save the current session to a JSON file.
+
+        Args:
+            session_id: The session identifier.
+            session_file: Optional path to save to (for resaving existing session).
+            fork_name: Optional custom fork name.
+            parent_session_id: Optional ID of parent session if this is a fork.
+
+        Returns:
+            The path to the saved file, or None if there are no messages to save.
+        """
+        prepared = self._prepare_save_request(session_id, session_file, fork_name, parent_session_id)
+        if prepared is None:
+            return None
+        filepath, session_data, retention_days = prepared
+        return self._write_session_bundle(filepath, session_data, retention_days, self.DEFAULT_SESSIONS_DIR)
+
+    async def save_async(
+        self,
+        session_id: str,
+        session_file: Path | None = None,
+        fork_name: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> Path | None:
+        """Save the current session with JSON/LZMA/disk I/O offloaded off the event loop."""
+        prepared = self._prepare_save_request(session_id, session_file, fork_name, parent_session_id)
+        if prepared is None:
+            return None
+        filepath, session_data, retention_days = prepared
+        return await asyncio.to_thread(
+            self._write_session_bundle,
+            filepath,
+            session_data,
+            retention_days,
+            self.DEFAULT_SESSIONS_DIR,
+        )
 
     def find_saved_session_file(self, session_id: str) -> Path | None:
         """Return the most recent saved file for a session ID, or None.
@@ -379,6 +416,83 @@ class SessionPersister:
             reverse=True,
         )
         return candidate_files[0] if candidate_files else None
+
+    def _read_session_bundle(
+        self,
+        filepath: Path,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], int] | None:
+        try:
+            if filepath.suffix == ".xz":
+                with lzma.open(filepath, "rb") as file_handle:
+                    session_payload = json.loads(file_handle.read().decode())
+            else:
+                with open(filepath, encoding="utf-8") as file_handle:
+                    session_payload = json.load(file_handle)
+
+            loaded_messages = _sanitize_tool_messages(session_payload.get("messages", []))
+            loaded_transcript = session_payload.get("transcript")
+            if loaded_transcript is None:
+                loaded_transcript = deepcopy(loaded_messages)
+            sanitized_transcript = _sanitize_tool_messages(loaded_transcript)
+            token_count = count_messages_tokens(loaded_messages)
+            return session_payload, loaded_messages, sanitized_transcript, token_count
+        except Exception as load_error:
+            self._log(f"load_session failed for {filepath}: {load_error!s}")
+            return None
+
+    def _apply_session_bundle(
+        self,
+        filepath: Path,
+        bundle: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], int],
+        *,
+        as_fork: bool,
+    ) -> tuple[dict[str, Any], str, Path | None]:
+        session_payload, loaded_messages, sanitized_transcript, token_count = bundle
+        original_session_id = session_payload.get("session_id", "")
+        if as_fork:
+            session_id = uuid.uuid4().hex
+            session_file = None
+            parent_session_id = original_session_id
+            fork_name = session_payload.get("fork_name")
+        else:
+            session_id = original_session_id
+            session_file = filepath
+            parent_session_id = session_payload.get("parent_session_id")
+            fork_name = session_payload.get("fork_name")
+
+        self._context.messages = loaded_messages
+        self._context.transcript = sanitized_transcript
+        self._context.clear_read_hashes()
+        self._context.token_count = token_count
+
+        # Restore stats (reset first so transient fields like visual_tokens_saved/TPS do not bleed across sessions)
+        self._stats.reset()
+        stats_data = session_payload.get("stats", {})
+        self._stats.prompt_tokens = stats_data.get("prompt_tokens", 0)
+        self._stats.completion_tokens = stats_data.get("completion_tokens", 0)
+        self._stats.cached_tokens = stats_data.get("cached_tokens", 0)
+        self._stats.total_cost_usd = stats_data.get("total_cost_usd", 0.0)
+
+        saved_model = session_payload.get("model")
+        if saved_model:
+            self._config.llm.model = saved_model
+
+        if as_fork:
+            if supports_prompt_cache_key_by_id(self._config.llm.model):
+                self._config.llm.prompt_cache_key = f"dendrophis-{session_id[:16]}"
+        else:
+            saved_prompt_cache_key = session_payload.get("prompt_cache_key")
+            if saved_prompt_cache_key:
+                self._config.llm.prompt_cache_key = saved_prompt_cache_key
+
+        session_summary = {
+            "message_count": sum(1 for message in self._context.transcript if message.get("role") != "system"),
+            "model": saved_model,
+            "fork_name": fork_name,
+            "parent_session_id": parent_session_id,
+            "is_fork": as_fork,
+        }
+        return session_summary, session_id, session_file
 
     def load(
         self,
@@ -400,74 +514,23 @@ class SessionPersister:
             self._log(f"load_session: file not found: {filepath}")
             return None, "", None
 
-        try:
-            if filepath.suffix == ".xz":
-                with lzma.open(filepath, "rb") as file_handle:
-                    session_payload = json.loads(file_handle.read().decode())
-            else:
-                with open(filepath, encoding="utf-8") as file_handle:
-                    session_payload = json.load(file_handle)
-
-            original_session_id = session_payload.get("session_id", "")
-            if as_fork:
-                session_id = uuid.uuid4().hex
-                session_file = None
-                parent_session_id = original_session_id
-                fork_name = session_payload.get("fork_name")
-            else:
-                session_id = original_session_id
-                session_file = filepath
-                parent_session_id = session_payload.get("parent_session_id")
-                fork_name = session_payload.get("fork_name")
-
-            # Restore messages and sanitize
-            loaded_messages = session_payload.get("messages", [])
-            loaded_messages = _sanitize_tool_messages(loaded_messages)
-            self._context.messages = loaded_messages
-            # Restore the full-fidelity transcript. Sessions saved before the
-            # transcript existed fall back to the (already lossy) working set;
-            # deep-copied so later in-place pruning cannot corrupt it.
-            loaded_transcript = session_payload.get("transcript")
-            if loaded_transcript is None:
-                loaded_transcript = deepcopy(loaded_messages)
-            self._context.transcript = _sanitize_tool_messages(loaded_transcript)
-            self._context.clear_read_hashes()
-            self._context.recalculate_tokens()
-
-            # Restore stats (reset first so transient fields like visual_tokens_saved/TPS do not bleed across sessions)
-            self._stats.reset()
-            stats_data = session_payload.get("stats", {})
-            self._stats.prompt_tokens = stats_data.get("prompt_tokens", 0)
-            self._stats.completion_tokens = stats_data.get("completion_tokens", 0)
-            self._stats.cached_tokens = stats_data.get("cached_tokens", 0)
-            self._stats.total_cost_usd = stats_data.get("total_cost_usd", 0.0)
-
-            # Optionally restore model if specified
-            saved_model = session_payload.get("model")
-            if saved_model:
-                self._config.llm.model = saved_model
-
-            # Restore prompt_cache_key if it was saved (or generate new if forking)
-            if as_fork:
-                if supports_prompt_cache_key_by_id(self._config.llm.model):
-                    self._config.llm.prompt_cache_key = f"dendrophis-{session_id[:16]}"
-            else:
-                saved_prompt_cache_key = session_payload.get("prompt_cache_key")
-                if saved_prompt_cache_key:
-                    self._config.llm.prompt_cache_key = saved_prompt_cache_key
-
-            session_summary = {
-                "message_count": sum(1 for message in self._context.transcript if message.get("role") != "system"),
-                "model": saved_model,
-                "fork_name": fork_name,
-                "parent_session_id": parent_session_id,
-                "is_fork": as_fork,
-            }
-
-            return session_summary, session_id, session_file
-
-        except Exception as load_error:
-            # A failed load corrupts nothing, but the caller only sees (None, "", None)
-            # without this — record why the session failed to restore.
-            self._log(f"load_session failed for {filepath}: {load_error!s}")
+        bundle = self._read_session_bundle(filepath)
+        if bundle is None:
             return None, "", None
+        return self._apply_session_bundle(filepath, bundle, as_fork=as_fork)
+
+    async def load_async(
+        self,
+        path: str,
+        as_fork: bool = False,
+    ) -> tuple[dict[str, Any] | None, str, Path | None]:
+        """Load a session with LZMA/JSON decoding and token counting offloaded off the event loop."""
+        filepath = Path(path).expanduser()
+        if not filepath.exists():
+            self._log(f"load_session: file not found: {filepath}")
+            return None, "", None
+
+        bundle = await asyncio.to_thread(self._read_session_bundle, filepath)
+        if bundle is None:
+            return None, "", None
+        return self._apply_session_bundle(filepath, bundle, as_fork=as_fork)

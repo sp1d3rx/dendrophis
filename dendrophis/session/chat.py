@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,13 +53,27 @@ from dendrophis.utils import _tool_log
 
 logger = logging.getLogger(__name__)
 
+# Single-worker executor for ordered background debug-log file appends so
+# per-turn logging never blocks Textual's main UI event loop on disk I/O.
+_FILE_LOG_EXECUTOR: ThreadPoolExecutor | None = None
+_FILE_LOG_LOCK = threading.Lock()
+
+
+def _get_file_log_executor() -> ThreadPoolExecutor:
+    global _FILE_LOG_EXECUTOR
+    if _FILE_LOG_EXECUTOR is None:
+        with _FILE_LOG_LOCK:
+            if _FILE_LOG_EXECUTOR is None:
+                _FILE_LOG_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-file-log")
+    return _FILE_LOG_EXECUTOR
+
 
 def _file_log(message: str, log_path: Path) -> None:
     """Write a message to the debug log file."""
     timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a") as log_file:
+        with open(log_path, "a", encoding="utf-8") as log_file:
             log_file.write(f"[{timestamp}] {message}\n")
     except OSError as write_error:
         logger.warning("Failed to write debug log: %s", write_error)
@@ -234,8 +249,12 @@ class ChatOrchestrator:
     _verdict_cursor: int = 0
 
     def _log(self, message: str) -> None:
-        """Log a debug message to file."""
+        """Log a debug message to file without blocking a running asyncio UI loop."""
         log_path = Path(self.config.debug_log).expanduser()
+        if asyncio._get_running_loop() is not None:
+            with contextlib.suppress(RuntimeError):
+                _get_file_log_executor().submit(_file_log, message, log_path)
+                return
         _file_log(message, log_path)
 
     def _emit(self, event: Any) -> None:
@@ -824,9 +843,13 @@ class ChatOrchestrator:
             )
             # Deterministic pruning pass first: cheap token recovery (strip
             # historical reasoning traces, collapse old tool outputs to one-line
-            # stubs) before paying for an LLM compaction round.
+            # stubs) before paying for an LLM compaction round. Offload large
+            # contexts off the UI loop so tiktoken recounts don't stall frames.
             if self.context.token_pct >= PRUNE_THRESHOLD_PCT:
-                prune_stats = prune(self.context)
+                if self.context.token_count >= 40_000:
+                    prune_stats = await asyncio.to_thread(prune, self.context)
+                else:
+                    prune_stats = prune(self.context)
                 if prune_stats["tokens_reclaimed"] > 0:
                     self._emit(
                         ContextUpdatedEvent(

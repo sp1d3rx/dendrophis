@@ -91,7 +91,7 @@ async def test_thought_bubble_cancels_timer_and_keeps_header_after_stop() -> Non
 
         await asyncio.sleep(0.15)
         await pilot.pause()
-        header_text = str(bubble.query_one("#thought-header", Static).render())
+        header_text = str(bubble.render())
         assert "Thinking..." not in header_text
         assert "Thought" in header_text
 
@@ -101,14 +101,16 @@ async def test_thought_bubble_cancels_timer_and_keeps_header_after_stop() -> Non
         assert bubble._flush_timer is None
         await asyncio.sleep(0.15)
         await pilot.pause()
-        collapsed_header = str(bubble.query_one("#thought-header", Static).render())
+        collapsed_header = str(bubble.render())
         assert "Thinking..." not in collapsed_header
         assert "expand" in collapsed_header
+        assert len(bubble.children) == 0
 
         # Calling _flush_thought directly while expanded and non-streaming preserves Thought header.
         bubble._collapsed = False
         bubble._streaming = False
         bubble._flush_thought()
+        await pilot.pause()
         expanded_header = str(bubble.query_one("#thought-header", Static).render())
         assert "Thinking..." not in expanded_header
         assert "collapse" in expanded_header

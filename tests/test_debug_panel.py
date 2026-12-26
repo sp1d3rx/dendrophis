@@ -123,3 +123,73 @@ async def test_text_panel_refresh_timer_fires_update() -> None:
         await asyncio.sleep(0.15)
         await pilot.pause()
         assert CountingPanel.tick_count > after_mount, "timer never drove a re-render (tick count frozen)"
+
+
+@pytest.mark.asyncio
+async def test_text_panel_same_height_update_skips_layout_reflow() -> None:
+    """TextPanel updates that do not change rendered height must pass layout=False."""
+    from textual.app import App
+
+    from dendrophis.ui.widgets.panels.base import TextPanel
+
+    class FixedLinePanel(TextPanel):
+        current_text = "[#89b4fa]●[/] Ready"
+
+        def render_value(self) -> str:
+            return self.current_text
+
+    panel = FixedLinePanel()
+
+    class Host(App):
+        def on_mount(self) -> None:
+            self.mount(panel)
+
+    app = Host()
+    async with app.run_test(size=(40, 20)) as pilot:
+        await pilot.pause()
+        layout_flags: list[bool] = []
+        original_update = panel.update
+
+        def record_update(content, *, layout: bool = True):
+            layout_flags.append(layout)
+            return original_update(content, layout=layout)
+
+        panel.update = record_update  # type: ignore[method-assign]
+
+        panel.current_text = "[#fef08a]●[/] Ready"
+        panel.update_value()
+        assert layout_flags == [False]
+
+        panel.current_text = "[#fef08a]●[/] Ready\nextra second line"
+        panel.update_value()
+        assert layout_flags == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_debug_log_widget_buffers_while_hidden_and_truncates_oversized_entries() -> None:
+    """Hidden DebugLogWidget buffers lines without writing to Log until toggled visible."""
+    from textual.app import App
+
+    from dendrophis.ui.widgets.debug_log import DebugLogWidget
+
+    debug_widget = DebugLogWidget()
+
+    class Host(App):
+        def on_mount(self) -> None:
+            self.mount(debug_widget)
+
+    app = Host()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        assert debug_widget._log is not None
+        assert debug_widget._log.max_lines == 200
+
+        oversized_payload = "A" * 3500
+        debug_widget.write(oversized_payload)
+        assert debug_widget._log.line_count == 0
+        assert len(debug_widget._lines) == 1
+        assert "chars truncated" in debug_widget._lines[0]
+
+        debug_widget.show()
+        await pilot.pause()
+        assert debug_widget._log.line_count >= 1

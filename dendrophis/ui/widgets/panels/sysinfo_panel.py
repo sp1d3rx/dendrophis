@@ -73,15 +73,21 @@ class SysInfoPanel(EventPanel):
     def _on_refresh_tick(self) -> None:
         """Update metrics and sparklines."""
         try:
+            needs_layout = not getattr(self, "_labels_rendered_once", False)
+            self._labels_rendered_once = True
+
             # Update Header
-            self._header_label.update(f"[#a6adc8]{platform.system()}[/] [dim]{platform.release()}[/]")
+            self._header_label.update(
+                f"[#a6adc8]{platform.system()}[/] [dim]{platform.release()}[/]",
+                layout=needs_layout,
+            )
 
             # CPU
             cpu_usage = psutil.cpu_percent()
             self._cpu_history.append(cpu_usage)
             self._cpu_history = self._cpu_history[-self._max_history :]
             self._cpu_sparkline.data = self._cpu_history
-            self._cpu_label.update(f"CPU: [#a6adc8]{cpu_usage:>4.0f}%[/]")
+            self._cpu_label.update(f"CPU: [#a6adc8]{cpu_usage:>4.0f}%[/]", layout=needs_layout)
 
             # CPU threshold coloring (higher is worse)
             if cpu_usage >= 90:
@@ -101,7 +107,7 @@ class SysInfoPanel(EventPanel):
             self._mem_history.append(mem_avail_pct)
             self._mem_history = self._mem_history[-self._max_history :]
             self._mem_sparkline.data = self._mem_history
-            self._mem_label.update(f"Mem: [#a6adc8]{mem_avail_mb:.0f} MB avail[/]")
+            self._mem_label.update(f"Mem: [#a6adc8]{mem_avail_mb:.0f} MB avail[/]", layout=needs_layout)
 
             # Memory threshold coloring (lower available % is worse)
             mem_used_pct = 100 - mem_avail_pct

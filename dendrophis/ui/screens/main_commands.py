@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -428,14 +429,29 @@ class MainScreenCommands:
             return False
 
         fork_name_argument = argument_text or None
-        new_session_id = self._session.fork(name=fork_name_argument)
-        self.app._update_title()
+        fork_async = getattr(self._session, "fork_async", None)
+        if not inspect.iscoroutinefunction(fork_async):
+            new_session_id = self._session.fork(name=fork_name_argument)
+            self.app._update_title()
+            name_label = f" named '[bold cyan]{fork_name_argument}[/bold cyan]'" if fork_name_argument else ""
+            chat.add_system_message(
+                f"🍴 Context forked into new session branch [bold green]{new_session_id[:8]}[/bold green]{name_label}! "
+                "Subsequent messages will be saved to this new session branch."
+            )
+            return None
 
-        name_label = f" named '[bold cyan]{fork_name_argument}[/bold cyan]'" if fork_name_argument else ""
-        chat.add_system_message(
-            f"🍴 Context forked into new session branch [bold green]{new_session_id[:8]}[/bold green]{name_label}! "
-            "Subsequent messages will be saved to this new session branch."
-        )
+        async def _run_fork() -> None:
+            new_session_id = await fork_async(name=fork_name_argument)
+            if not self.is_mounted:
+                return
+            self.app._update_title()
+            name_label = f" named '[bold cyan]{fork_name_argument}[/bold cyan]'" if fork_name_argument else ""
+            chat.add_system_message(
+                f"🍴 Context forked into new session branch [bold green]{new_session_id[:8]}[/bold green]{name_label}! "
+                "Subsequent messages will be saved to this new session branch."
+            )
+
+        self.run_worker(_run_fork(), group="session-io", exclusive=True, exit_on_error=False)
         return None
 
     def _set_command(self, argument_text: str) -> bool | None:

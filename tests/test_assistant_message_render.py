@@ -147,3 +147,56 @@ async def test_replay_pre_mount_finalize_renders_latest_response_without_cancell
         assert all(isinstance(segment, CustomMarkdown) for segment in latest_bubble._markdown_segments)
         assert 'Noted - "test" received.' in latest_bubble._markdown.source
         assert chat_view._at_bottom()
+
+
+@pytest.mark.asyncio
+async def test_chained_tool_calls_without_prose_do_not_mount_empty_markdown_widgets() -> None:
+    """Reasoning + tool-call chains without prose must not leave empty CustomMarkdown segments."""
+    bubble = AssistantMessage(model_id="m", loading=False)
+    app = _BubbleApp(bubble)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        for step_index in range(6):
+            call_identifier = f"call_{step_index}"
+            bubble.append_reasoning(f"step {step_index} reasoning")
+            bubble.add_tool_placeholder(step_index, "read", tool_call_id=call_identifier)
+            bubble.add_inline_status(
+                "read", "", '{"file_path": "a.py"}', index=step_index, tool_call_id=call_identifier
+            )
+            bubble.add_inline_result("read", '{"content": "ok"}', "", '{"file_path": "a.py"}', 0, call_identifier)
+            await pilot.pause()
+
+        bubble.append_reasoning("final reasoning")
+        bubble.append_delta("Final answer after chained tools.")
+        bubble.finalize()
+        await _settle(pilot)
+
+        assert len(bubble._markdown_segments) == 1
+        assert isinstance(bubble._markdown_segments[0], CustomMarkdown)
+        assert "Final answer after chained tools." in bubble._markdown_segments[0].source
+
+
+@pytest.mark.asyncio
+async def test_flatten_during_finalize_does_not_raise_mount_error() -> None:
+    """Removing/flattening an AssistantMessage while md_finalize is in flight must exit cleanly."""
+    from dendrophis.ui.widgets.chat.flattened_history import KEEP_WINDOW
+    from dendrophis.ui.widgets.chat_view import ChatView
+
+    chat_view = ChatView(max_scrollback=50)
+
+    class _ChatHost(App):
+        def on_mount(self) -> None:
+            self.mount(chat_view)
+
+    app = _ChatHost()
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        chat_view.start_assistant_message(model_id="m", loading=False)
+        chat_view.append_text_delta("segment one\n\n```python\nval = 1\n```")
+        chat_view.add_tool_placeholder(0, "bash", tool_call_id="call_0")
+        chat_view.append_text_delta("segment two\n\n```python\nval = 2\n```")
+        chat_view.finish_assistant_message()
+        # Immediately push past KEEP_WINDOW without pausing so flatten races md_finalize.
+        for prompt_index in range(KEEP_WINDOW + 2):
+            chat_view.add_user_message(f"prompt {prompt_index}")
+        await _settle(pilot)

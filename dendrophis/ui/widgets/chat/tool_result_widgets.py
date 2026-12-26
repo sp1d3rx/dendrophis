@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, NamedTuple
 
-from textual.app import ComposeResult
-from textual.containers import Vertical
+from rich.text import Text
 from textual.widgets import Static
 
 from dendrophis.ui.widgets.chat.formatting import _escape_markup_value, _format_tool_args
@@ -59,8 +58,8 @@ def process_tool_result(tool_name: str, content: str, consecutive_failures: int 
     return ProcessedToolResult(full_output_content, is_error, parsed_bash)
 
 
-class ToolResultMessage(Vertical):
-    """Displays tool call results with success/failure indicator."""
+class ToolResultMessage(Static):
+    """Single leaf widget displaying tool call results with click-to-expand output."""
 
     DEFAULT_CSS = """
     ToolResultMessage {
@@ -68,29 +67,11 @@ class ToolResultMessage(Vertical):
         padding: 0 1;
         height: auto;
     }
-    ToolResultMessage .success {
-        color: $success;
-    }
-    ToolResultMessage .error {
-        color: $error;
-    }
-    ToolResultMessage .content {
-        color: $text;
-        background: $surface-darken-1;
-        padding: 0 1;
-        margin-top: 1;
-    }
-    ToolResultMessage .expansion-hint {
-        color: $text-muted;
-        background: $surface-darken-1;
-        padding: 0 1;
-    }
     """
 
     def __init__(
         self, tool_name: str, content: str, description: str = "", arguments: str = "", consecutive_failures: int = 0
     ) -> None:
-        super().__init__()
         self._tool_name = tool_name
         self._content = content
         self._description = description
@@ -102,46 +83,12 @@ class ToolResultMessage(Vertical):
         self._is_error = processed.is_error
         self._parsed_bash = processed.parsed_bash
         self._full_output_content = processed.full_output_content
+        self._output_lines: list[str] | None = None
+        self._header_text = self._build_header_text()
+        super().__init__(self._build_display_text(), markup=False)
 
-    def on_mount(self) -> None:
-        """Initialize widget states once mounted."""
-        self._update_display_state()
-
-    def on_click(self) -> None:
-        """Toggle expanded view on click."""
-        self._expanded = not self._expanded
-        self._update_display_state()
-
-    def _update_display_state(self) -> None:
-        """Update visibility and text of child widgets based on expansion state."""
-        lines_count = len(self._full_output_content.splitlines())
-        is_bash = self._tool_name == "bash"
-
-        # 1. Update content widget
-        if is_bash:
-            self._content_static.styles.display = "block" if self._full_output_content else "none"
-            if lines_count > 10 and not self._expanded:
-                truncated_content = "\n".join(self._full_output_content.splitlines()[:10])
-                self._content_static.update(truncated_content)
-            else:
-                self._content_static.update(self._full_output_content)
-        else:
-            show_content = self._expanded or (self._is_error and self._show_detail)
-            self._content_static.styles.display = "block" if (show_content and self._full_output_content) else "none"
-            self._content_static.update(self._full_output_content)
-
-        # 2. Update hint widget
-        if is_bash and lines_count > 10:
-            self._hint_static.styles.display = "block"
-            if self._expanded:
-                self._hint_static.update("(click to collapse)")
-            else:
-                self._hint_static.update(f"... ({lines_count - 10} more lines, click to expand)")
-        else:
-            self._hint_static.styles.display = "none"
-
-    def compose(self) -> ComposeResult:
-        """Render tool name with key arguments; show error detail only on repeated failures."""
+    def _build_header_text(self) -> Text:
+        """Build the styled 1-line tool header once."""
         display_args = _format_tool_args(self._tool_name, self._arguments, self._content)
 
         exit_str = ""
@@ -150,19 +97,53 @@ class ToolResultMessage(Vertical):
             exit_str = " [green](exit: 0)[/green]" if returncode == 0 else f" [red](exit: {returncode})[/red]"
 
         escaped_description = _escape_markup_value(self._description) if self._description else ""
-
         label = f"{self._tool_name}{display_args}{exit_str}"
         if escaped_description:
             label = f"{label} ({escaped_description})"
 
-        header_classes = "error" if self._is_error else "success"
-        yield Static(f"[{header_classes}]●[/{header_classes}] {label}", classes=header_classes)
+        indicator_color = "red" if self._is_error else "green"
+        return Text.from_markup(f"[{indicator_color}]●[/{indicator_color}] {label}")
 
-        self._content_static = Static("", markup=False, classes="content")
-        yield self._content_static
+    def _get_output_lines(self) -> list[str]:
+        if self._output_lines is None:
+            self._output_lines = self._full_output_content.splitlines()
+        return self._output_lines
 
-        self._hint_static = Static("", markup=False, classes="expansion-hint")
-        yield self._hint_static
+    def _build_display_text(self) -> Text:
+        """Build the visible Rich Text without parsing hidden payloads when collapsed."""
+        is_bash = self._tool_name == "bash"
+        show_content = is_bash or self._expanded or (self._is_error and self._show_detail)
+        if not show_content or not self._full_output_content:
+            return self._header_text
+
+        rendered = self._header_text.copy()
+        if is_bash:
+            output_lines = self._get_output_lines()
+            lines_count = len(output_lines)
+            if lines_count > 10 and not self._expanded:
+                rendered.append("\n\n")
+                rendered.append("\n".join(output_lines[:10]))
+                rendered.append(f"\n... ({lines_count - 10} more lines, click to expand)", style="dim")
+            elif lines_count > 10:
+                rendered.append("\n\n")
+                rendered.append(self._full_output_content)
+                rendered.append("\n(click to collapse)", style="dim")
+            else:
+                rendered.append("\n\n")
+                rendered.append(self._full_output_content)
+        else:
+            rendered.append("\n\n")
+            rendered.append(self._full_output_content)
+        return rendered
+
+    def on_click(self) -> None:
+        """Toggle expanded view on click."""
+        self._expanded = not self._expanded
+        self._update_display_state()
+
+    def _update_display_state(self) -> None:
+        """Refresh displayed renderable after expansion state changes."""
+        self.update(self._build_display_text())
 
 
 class RetryStatus(Static):
@@ -170,6 +151,7 @@ class RetryStatus(Static):
 
     DEFAULT_CSS = """
     RetryStatus {
+        height: 1;
         color: $warning;
         text-style: bold italic;
         margin: 0 0 0 1;
@@ -187,7 +169,7 @@ class RetryStatus(Static):
 
     def _tick(self) -> None:
         if self._remaining <= 0:
-            self.update(f"🔄 {self._message}. Retrying now...")
+            self.update(f"🔄 {self._message}. Retrying now...", layout=False)
         else:
-            self.update(f"🔄 {self._message}. Retrying in {self._remaining:.1f}s...")
+            self.update(f"🔄 {self._message}. Retrying in {self._remaining:.1f}s...", layout=False)
             self._remaining -= 0.1

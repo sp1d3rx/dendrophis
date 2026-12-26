@@ -211,6 +211,11 @@ class MainScreenEventHandler:
         """Record that a delta just arrived (resets the silence watchdog)."""
         self._last_stream_activity = time.monotonic()
 
+    # Minimum interval / token jump between live tool-call progress UI updates
+    # so small high-frequency SSE chunks don't repaint on every token.
+    _TOOL_PROGRESS_THROTTLE_SECONDS = 0.08
+    _TOOL_PROGRESS_TOKEN_JUMP = 32
+
     def _reset_tool_call_progress_state(self) -> None:
         """Clear per-stream tool-call progress tracking (indices restart at 0 each turn)."""
         for timer in self._tool_call_generating_timers.values():
@@ -218,6 +223,12 @@ class MainScreenEventHandler:
                 timer.stop()
         self._tool_call_generating_timers.clear()
         self._tool_call_stream_tokens.clear()
+        last_ui_update = getattr(self, "_tool_call_last_ui_update", None)
+        if isinstance(last_ui_update, dict):
+            last_ui_update.clear()
+        last_ui_tokens = getattr(self, "_tool_call_last_ui_tokens", None)
+        if isinstance(last_ui_tokens, dict):
+            last_ui_tokens.clear()
         self._tool_call_started_at.clear()
         self._tool_call_saw_delta.clear()
 
@@ -251,7 +262,17 @@ class MainScreenEventHandler:
     @listen
     def _on_tool_call_done(self, event: ToolCallDoneEvent) -> None:
         """Stop progress tracking once a tool call's arguments are complete."""
-        self._stop_tool_call_generating_timer(event.tool_call.index)
+        call_index = event.tool_call.index
+        self._stop_tool_call_generating_timer(call_index)
+        final_tokens = self._tool_call_stream_tokens.get(call_index)
+        last_ui_tokens = getattr(self, "_tool_call_last_ui_tokens", None)
+        if final_tokens is not None and (
+            not isinstance(last_ui_tokens, dict) or last_ui_tokens.get(call_index) != final_tokens
+        ):
+            if isinstance(last_ui_tokens, dict):
+                last_ui_tokens[call_index] = final_tokens
+            with contextlib.suppress(NoMatches):
+                self._get_chat_view().update_tool_call_progress(call_index, final_tokens)
 
     @listen
     def _on_streaming_finished(self, event: StreamingFinishedEvent) -> None:
@@ -311,7 +332,27 @@ class MainScreenEventHandler:
         delta_tokens = max(1, (delta_len + 3) // 4) if delta_len else 0
         token_estimate = self._tool_call_stream_tokens.get(event.index, 0) + delta_tokens
         self._tool_call_stream_tokens[event.index] = token_estimate
-        self._get_chat_view().update_tool_call_progress(event.index, token_estimate)
+
+        last_ui_update = getattr(self, "_tool_call_last_ui_update", None)
+        if not isinstance(last_ui_update, dict):
+            last_ui_update = {}
+            self._tool_call_last_ui_update = last_ui_update
+        last_ui_tokens = getattr(self, "_tool_call_last_ui_tokens", None)
+        if not isinstance(last_ui_tokens, dict):
+            last_ui_tokens = {}
+            self._tool_call_last_ui_tokens = last_ui_tokens
+
+        now = time.monotonic()
+        previous_emit_time = last_ui_update.get(event.index)
+        previous_emit_tokens = last_ui_tokens.get(event.index, 0)
+        if (
+            previous_emit_time is None
+            or (now - previous_emit_time) >= self._TOOL_PROGRESS_THROTTLE_SECONDS
+            or (token_estimate - previous_emit_tokens) >= self._TOOL_PROGRESS_TOKEN_JUMP
+        ):
+            last_ui_update[event.index] = now
+            last_ui_tokens[event.index] = token_estimate
+            self._get_chat_view().update_tool_call_progress(event.index, token_estimate)
 
     def _cancelled_request_ids(self) -> deque[str]:
         """Return bounded deque of confirmation request IDs cancelled before push."""

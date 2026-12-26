@@ -447,6 +447,29 @@ class AssistantMessage(Vertical):
         self._token_count += 1
         self._schedule_render()
 
+    def _is_current_segment_empty(self) -> bool:
+        """True when the trailing Static segment holds no visible prose yet."""
+        if self._clean_parts:
+            return False
+        if not isinstance(self._markdown, Static):
+            return False
+        content = self._markdown.content
+        if isinstance(content, Text):
+            return not content.plain.strip()
+        if isinstance(content, str):
+            return not content.strip()
+        return False
+
+    def _mount_before_trailing_empty_or_append(self, widget: Static | ThoughtBubble) -> bool:
+        """Mount ``widget`` before an empty trailing Static so no empty segment is left behind.
+
+        Returns True when ``self._markdown`` was empty and reused as the trailing segment.
+        """
+        if self._is_current_segment_empty() and self._markdown.parent is self:
+            self.mount(widget, before=self._markdown)
+            return True
+        return False
+
     def _route_reasoning(self, text: str) -> None:
         """Append text to the active thought bubble.
 
@@ -459,14 +482,14 @@ class AssistantMessage(Vertical):
         if not text.strip() and not self._has_reasoning:
             return
         if self._text_since_last_thought:
-            # Freeze current markdown and create new segment for post-thought text
-            self._freeze_current_segment()
             new_bubble = ThoughtBubble()
-            new_md = Static("")
-            self._markdown_segments.append(new_md)
-            self._markdown = new_md
-            # Mount thought bubble then new markdown, both after current content
-            self.mount(new_bubble, new_md)
+            if not self._mount_before_trailing_empty_or_append(new_bubble):
+                # Freeze current non-empty markdown and create new segment for post-thought text
+                self._freeze_current_segment()
+                new_md = Static("")
+                self._markdown_segments.append(new_md)
+                self._markdown = new_md
+                self.mount(new_bubble, new_md)
             self._active_thought_bubble = new_bubble
             self._text_since_last_thought = False
         self._has_reasoning = True
@@ -490,7 +513,6 @@ class AssistantMessage(Vertical):
         if self._has_reasoning and self._active_thought_bubble and not self._active_thought_bubble._collapsed:
             self._active_thought_bubble.collapse()
         self._text_since_last_thought = True
-        self._freeze_current_segment()
 
         status = InlineToolStatus(f"⚙ {tool_name} [dim]…[/dim]")
         self._tool_status_by_index[index] = status
@@ -499,11 +521,12 @@ class AssistantMessage(Vertical):
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status
 
-        new_md = Static("")
-        self._markdown_segments.append(new_md)
-        self._markdown = new_md
-
-        self.mount(status, new_md)
+        if not self._mount_before_trailing_empty_or_append(status):
+            self._freeze_current_segment()
+            new_md = Static("")
+            self._markdown_segments.append(new_md)
+            self._markdown = new_md
+            self.mount(status, new_md)
         # Newly visible status line: let the chat keep following the stream.
         self.post_message(self.ContentRevealed())
 
@@ -565,17 +588,17 @@ class AssistantMessage(Vertical):
             return
 
         # No placeholder — create the widget now (e.g. execution started without prior streaming)
-        self._freeze_current_segment()
         status = InlineToolStatus(label)
         if tool_call_id:
             self._tool_status_by_id[tool_call_id] = status
         self._last_status_widget = status
 
-        new_md = Static("")
-        self._markdown_segments.append(new_md)
-        self._markdown = new_md
-
-        self.mount(status, new_md)
+        if not self._mount_before_trailing_empty_or_append(status):
+            self._freeze_current_segment()
+            new_md = Static("")
+            self._markdown_segments.append(new_md)
+            self._markdown = new_md
+            self.mount(status, new_md)
         # Newly visible status line: let the chat keep following the stream.
         self.post_message(self.ContentRevealed())
 
@@ -613,6 +636,9 @@ class AssistantMessage(Vertical):
     def _schedule_finalized_render(self) -> None:
         remaining_text = _clean_latex_shorthand("".join(self._clean_parts)).strip()
 
+        def _is_alive() -> bool:
+            return self.is_attached and not self._closing and not self._pruning
+
         async def _update_and_inject() -> None:
             # Wait for pending segment mounts to settle so the swap anchors
             # exist (replay and streaming call start/deltas/finish
@@ -622,23 +648,31 @@ class AssistantMessage(Vertical):
                     isinstance(segment, Static) and segment.parent is None for segment in self._markdown_segments
                 ):
                     break
-                if not self.is_attached:
+                if not _is_alive():
                     return  # bubble detached mid-finalize (e.g. flattened); nothing to swap
                 await asyncio.sleep(0.01)
 
-            # Swap streaming segment Statics for full Markdown widgets so the
-            # finished message keeps copy buttons and link handling. Streaming
-            # renders through cheap Rich renderables; the widget tree is built
-            # once here, at turn end.
+            if not _is_alive():
+                return
+
+            # Swap non-empty streaming segment Statics for full Markdown widgets
+            # and remove empty placeholder Statics so tool-heavy turns do not
+            # mount dozens of empty CustomMarkdown trees.
             swapped_current = False
-            for index, segment in enumerate(self._markdown_segments):
+            finalized_segments: list[Static | CustomMarkdown] = []
+            for segment in list(self._markdown_segments):
+                if not _is_alive():
+                    return
                 if not isinstance(segment, Static):
+                    finalized_segments.append(segment)
                     continue
                 if segment.parent is None:
-                    if segment is self._markdown and remaining_text and self.is_attached:
+                    if segment is self._markdown and remaining_text and _is_alive():
                         markdown_widget = CustomMarkdown(remaining_text)
                         await self.mount(markdown_widget)
-                        self._markdown_segments[index] = markdown_widget
+                        if not _is_alive() or not markdown_widget.is_attached:
+                            return
+                        finalized_segments.append(markdown_widget)
                         self._markdown = markdown_widget
                         swapped_current = True
                     continue
@@ -653,22 +687,39 @@ class AssistantMessage(Vertical):
                         source = content
                     else:
                         source = ""
+
+                if not source.strip():
+                    await segment.remove()
+                    continue
+
                 markdown_widget = CustomMarkdown(source)
                 await self.mount(markdown_widget, before=segment)
-                self._markdown_segments[index] = markdown_widget
+                if not _is_alive() or not markdown_widget.is_attached:
+                    return
+                finalized_segments.append(markdown_widget)
                 if segment is self._markdown:
                     self._markdown = markdown_widget
                 await segment.remove()
+                if not _is_alive() or not markdown_widget.is_attached:
+                    return
                 if markdown_widget.source != source:
                     await markdown_widget.update(source)
-            if remaining_text and not swapped_current and isinstance(self._markdown, CustomMarkdown):
+
+            self._markdown_segments = finalized_segments
+            if finalized_segments and not isinstance(self._markdown, CustomMarkdown):
+                self._markdown = finalized_segments[-1]
+            if remaining_text and not swapped_current and isinstance(self._markdown, CustomMarkdown) and _is_alive():
                 await self._markdown.update(remaining_text)
+            if not _is_alive():
+                return
             # Inject copy buttons into every markdown segment
             for markdown_widget in self._markdown_segments:
+                if not _is_alive():
+                    return
                 for child_widget in list(markdown_widget.walk_children()):
                     if isinstance(child_widget, MarkdownFence) and child_widget.code:
                         parent_widget = child_widget.parent
-                        if parent_widget is not None:
+                        if parent_widget is not None and parent_widget.is_attached:
                             sibling_widgets = list(parent_widget.children)
                             if child_widget in sibling_widgets:
                                 fence_index = sibling_widgets.index(child_widget)
@@ -677,7 +728,8 @@ class AssistantMessage(Vertical):
                             with suppress(Exception):
                                 await parent_widget.mount(CopyCodeButton(child_widget.code), before=child_widget)
             # Final render can grow the bubble after any follow check ran.
-            self.post_message(self.ContentRevealed())
+            if _is_alive():
+                self.post_message(self.ContentRevealed())
 
         self.run_worker(_update_and_inject(), group="md_finalize", exclusive=True)
 

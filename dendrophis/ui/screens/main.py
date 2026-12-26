@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import time
 from collections import deque
@@ -85,6 +86,8 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
         self._stream_worker: Any = None
         # Running token estimate per streaming tool call index (progress display)
         self._tool_call_stream_tokens: dict[int, int] = {}
+        self._tool_call_last_ui_update: dict[int, float] = {}
+        self._tool_call_last_ui_tokens: dict[int, int] = {}
         # Wall-clock generation state for tool calls still streaming args
         self._tool_call_started_at: dict[int, float] = {}
         self._tool_call_generating_timers: dict[int, Any] = {}
@@ -279,42 +282,55 @@ class MainScreen(MainScreenEventHandler, MainScreenCommands, MainScreenAutocompl
                 selected_path = selection_result
                 as_fork = False
 
-            # Save current session to avoid data loss
-            if self._session.context.messages:
-                saved_path = self._session.save_session()
-                if saved_path:
-                    self._debug_widget.write(f"[NOTIFY] Session autosaved to: {saved_path}")
+            async def _switch_session() -> None:
+                # Save current session off the UI loop to avoid data loss without stalling frames.
+                if self._session.context.messages:
+                    save_async = getattr(self._session, "save_session_async", None)
+                    if inspect.iscoroutinefunction(save_async):
+                        saved_path = await save_async()
+                    else:
+                        saved_path = self._session.save_session()
+                    if saved_path:
+                        self._debug_widget.write(f"[NOTIFY] Session autosaved to: {saved_path}")
 
-            loaded_info = self._session.load_session(selected_path, fork=as_fork)
-            if loaded_info:
-                self.app._update_title()
-                message_count = loaded_info.get("message_count", 0)
-                # Resume replaced the context — re-inject the scout directive.
-                self._session.load_project_primer()
-                self._session.inject_primer_files()
-                # load_session emitted ContextUpdatedEvent before this re-injection
-                # bumped token_count; emit again so panels show the final count.
-                # full_chat_restored stays False: load_session already replayed the
-                # chat, and this emit only needs to refresh the token panels.
-                self._event_bus.publish(
-                    ContextUpdatedEvent(
-                        token_count=self._session.context.token_count,
-                        token_pct=self._session.context.token_pct,
-                        turn_count=self._session.context.get_turn_count(),
-                        full_chat_restored=False,
-                    )
-                )
-                if as_fork:
-                    self.notify(
-                        f"Forked session [{self._session.session_id[:8]}] with {message_count} messages",
-                        severity="information",
-                    )
+                load_async = getattr(self._session, "load_session_async", None)
+                if inspect.iscoroutinefunction(load_async):
+                    loaded_info = await load_async(selected_path, fork=as_fork)
                 else:
-                    self.notify(f"Resumed session with {message_count} messages", severity="information")
-                self._debug_widget.write(f"[NOTIFY] Session loaded (fork={as_fork}): {selected_path}")
-            else:
-                self.notify("Failed to load session", severity="error")
-                self._debug_widget.write(f"[NOTIFY ERROR] Failed to load session: {selected_path}")
+                    loaded_info = self._session.load_session(selected_path, fork=as_fork)
+                if not self.is_mounted:
+                    return
+                if loaded_info:
+                    self.app._update_title()
+                    message_count = loaded_info.get("message_count", 0)
+                    # Resume replaced the context — re-inject the scout directive.
+                    self._session.load_project_primer()
+                    self._session.inject_primer_files()
+                    # load_session emitted ContextUpdatedEvent before this re-injection
+                    # bumped token_count; emit again so panels show the final count.
+                    # full_chat_restored stays False: load_session already replayed the
+                    # chat, and this emit only needs to refresh the token panels.
+                    self._event_bus.publish(
+                        ContextUpdatedEvent(
+                            token_count=self._session.context.token_count,
+                            token_pct=self._session.context.token_pct,
+                            turn_count=self._session.context.get_turn_count(),
+                            full_chat_restored=False,
+                        )
+                    )
+                    if as_fork:
+                        self.notify(
+                            f"Forked session [{self._session.session_id[:8]}] with {message_count} messages",
+                            severity="information",
+                        )
+                    else:
+                        self.notify(f"Resumed session with {message_count} messages", severity="information")
+                    self._debug_widget.write(f"[NOTIFY] Session loaded (fork={as_fork}): {selected_path}")
+                else:
+                    self.notify("Failed to load session", severity="error")
+                    self._debug_widget.write(f"[NOTIFY ERROR] Failed to load session: {selected_path}")
+
+            self.run_worker(_switch_session(), group="session-io", exclusive=True, exit_on_error=False)
 
         self.app.push_screen(SessionPickerScreen(self._session), handle_session_selected)
 

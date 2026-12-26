@@ -196,6 +196,10 @@ class ContextManager:
         # first when the cap is exceeded.
         self._read_file_hashes: dict[str, str] = {}
         self._raw_read_hashes: dict[str, None] = {}
+        # Watermark for compactor.prune() so repeated calls above the threshold
+        # skip already-pruned prefix messages instead of re-scanning the history.
+        self._last_pruned_index: int = 0
+        self._last_pruned_anchor: dict[str, Any] | None = None
         self._init_system()
 
     def _init_system(self) -> None:
@@ -297,6 +301,7 @@ class ContextManager:
         if self._turn_count > 0:
             self._turn_to_index.pop(self._turn_count, None)
             self._turn_count -= 1
+        self.reset_prune_watermark()
         self.recalculate_tokens()
         return True
 
@@ -317,6 +322,7 @@ class ContextManager:
         for turn_number in range(self._turn_count, 0, -1):
             self._turn_to_index[turn_number] += 1
         self._file_tracker.shift_message_indexes(removed_count=0, inserted_count=1)
+        self.reset_prune_watermark()
 
     def remove_messages_with_prefix(self, prefix: str) -> int:
         """Remove every message whose string content starts with `prefix`.
@@ -371,6 +377,7 @@ class ContextManager:
                 continue
             removals_before = sum(1 for removed_index in removed_indices if removed_index < file_block.message_index)
             file_block.message_index -= removals_before
+        self.reset_prune_watermark()
 
     def append_assistant(
         self,
@@ -554,10 +561,16 @@ class ContextManager:
                 self._invalidate_read_hashes_for(normalized_path)
         self._raw_read_hashes.clear()
 
+    def reset_prune_watermark(self) -> None:
+        """Reset the compactor.prune() scan watermark after structural context edits."""
+        self._last_pruned_index = 0
+        self._last_pruned_anchor = None
+
     def clear_read_hashes(self) -> None:
         """Clear the read dedup set and reset message-index caches after compaction or reload."""
         self._read_file_hashes.clear()
         self._raw_read_hashes.clear()
+        self.reset_prune_watermark()
         self._file_tracker = FileBlockTracker(_stable_threshold=self._config.caching.tier2_file_blocks_stable_turns)
         turn_index_map: dict[int, int] = {0: 0}
         turn_counter = 0
@@ -718,4 +731,5 @@ class ContextManager:
         self._file_tracker = FileBlockTracker(_stable_threshold=self._config.caching.tier2_file_blocks_stable_turns)
         self._read_file_hashes = {}
         self._raw_read_hashes = {}
+        self.reset_prune_watermark()
         self._init_system()

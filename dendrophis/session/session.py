@@ -494,6 +494,20 @@ class Session:
             self._session_file = saved_path
         return saved_path
 
+    async def save_session_async(self, fork_name: str | None = None, *, target_path: Path | None = None) -> Path | None:
+        """Async variant of save_session that offloads JSON/LZMA/disk I/O off the event loop."""
+        if fork_name is not None:
+            self.fork_name = fork_name
+        saved_path = await self._persister.save_async(
+            self.session_id,
+            target_path or self._session_file,
+            fork_name=self.fork_name,
+            parent_session_id=self.parent_session_id,
+        )
+        if saved_path is not None:
+            self._session_file = saved_path
+        return saved_path
+
     def _reset_ephemeral_session_state(
         self,
         *,
@@ -541,6 +555,23 @@ class Session:
         self.save_session()
         return self.session_id
 
+    async def fork_async(self, name: str | None = None) -> str:
+        """Async variant of fork() that offloads both session archive writes off the event loop."""
+        await self.save_session_async()
+
+        previous_session_id = self.session_id
+        self.session_id = uuid.uuid4().hex
+        self.parent_session_id = previous_session_id
+        self.fork_name = name
+        self._session_file = None
+        self._reset_ephemeral_session_state(reset_understanding=False, reset_skills=False)
+
+        if supports_prompt_cache_key_by_id(self.config.llm.model):
+            self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
+
+        await self.save_session_async()
+        return self.session_id
+
     def go_to_origin(self) -> dict[str, Any] | None:
         """Save the current session and load its parent (origin) in place.
 
@@ -557,28 +588,18 @@ class Session:
         self.save_session()
         return self.load_session(str(origin_file))
 
-    def load_session(self, path: str, fork: bool = False) -> dict[str, Any] | None:
-        """Load a session from a JSON file.
-
-        Args:
-            path: Path to the session JSON file.
-            fork: If True, assign a new session ID and do not link to original file.
-
-        Returns:
-            Dict with info about loaded session, or None if loading failed.
-        """
-        loaded_summary, session_id, session_file = self._persister.load(path, as_fork=fork)
+    def _finalize_loaded_session(
+        self,
+        loaded_summary: dict[str, Any] | None,
+        session_id: str,
+        session_file: Path | None,
+    ) -> dict[str, Any] | None:
         if loaded_summary:
             self.session_id = session_id
             self._reset_ephemeral_session_state(reset_understanding=True, reset_skills=True)
             self._session_file = session_file
             self.fork_name = loaded_summary.get("fork_name")
             self.parent_session_id = loaded_summary.get("parent_session_id")
-            # Apply the saved model explicitly (do not rely on the persister's
-            # side-effect mutation of the shared config) and notify UI via
-            # ModelSwitchedEvent, mirroring switch_model: without the event,
-            # panels that cache model state from it keep showing the
-            # pre-load model while chat already runs the restored one.
             if loaded_summary.get("model"):
                 saved_model = loaded_summary["model"]
                 previous_temperature = self.config.llm.temperature
@@ -602,7 +623,6 @@ class Session:
                     self._emit(ReasoningEffortChangedEvent(reasoning_effort=self.config.llm.reasoning_effort))
                 if self._chat:
                     self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
-            # Emit events for UI to refresh
             self._emit(
                 ContextUpdatedEvent(
                     token_count=self.context.token_count,
@@ -622,6 +642,24 @@ class Session:
                 )
             )
         return loaded_summary
+
+    def load_session(self, path: str, fork: bool = False) -> dict[str, Any] | None:
+        """Load a session from a JSON file.
+
+        Args:
+            path: Path to the session JSON file.
+            fork: If True, assign a new session ID and do not link to original file.
+
+        Returns:
+            Dict with info about loaded session, or None if loading failed.
+        """
+        loaded_summary, session_id, session_file = self._persister.load(path, as_fork=fork)
+        return self._finalize_loaded_session(loaded_summary, session_id, session_file)
+
+    async def load_session_async(self, path: str, fork: bool = False) -> dict[str, Any] | None:
+        """Async variant of load_session that offloads LZMA/JSON/tiktoken work off the event loop."""
+        loaded_summary, session_id, session_file = await self._persister.load_async(path, as_fork=fork)
+        return self._finalize_loaded_session(loaded_summary, session_id, session_file)
 
     # =========================================================================
     # Context Compaction (Delegated to Compactor)

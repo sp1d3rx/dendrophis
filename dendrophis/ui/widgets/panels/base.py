@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, ABCMeta, abstractmethod
 from typing import ClassVar
 
+from textual.visual import visualize
 from textual.widgets import Static
 
 
@@ -89,18 +90,31 @@ class TextPanel(Panel):
     def update_value(self, *args, **kwargs) -> None:
         """Force a full update of the content from render_value().
 
-        Skips the Textual refresh when the rendered string is unchanged —
-        stats-driven panels otherwise re-render on every event even when
-        the displayed value is identical, which is costly on slow hosts.
+        Skips the Textual refresh when the rendered string is unchanged, and
+        uses ``layout=False`` when the panel's rendered height at the current
+        width did not change so periodic color/counter updates (such as
+        StatusPanel's 0.5s blink) repaint in place without a full-screen reflow.
         """
         try:
             content = self.render_value()
         except Exception:
             content = "—"
-        if content == getattr(self, "_last_rendered_content", None):
+        previous_content = getattr(self, "_last_rendered_content", None)
+        if content == previous_content:
             return
         self._last_rendered_content = content
-        self.update(content)
+
+        needs_layout = True
+        if previous_content is not None and self.is_mounted:
+            content_width = self.content_region.size.width
+            if content_width > 0:
+                try:
+                    previous_height = self.visual.get_height(self.styles, content_width)
+                    candidate_visual = visualize(self, content, markup=self._render_markup)
+                    needs_layout = candidate_visual.get_height(self.styles, content_width) != previous_height
+                except Exception:
+                    needs_layout = True
+        self.update(content, layout=needs_layout)
 
     @abstractmethod
     def render_value(self) -> str:

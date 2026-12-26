@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from textual.app import ComposeResult
+from rich.text import Text
 from textual.widgets import Static
 
 
 class ErrorMessage(Static):
-    """Chat bubble displaying a stream or tool error."""
+    """Chat bubble displaying a stream or tool error as a single leaf widget."""
 
     DEFAULT_CSS = """
     ErrorMessage {
@@ -15,16 +15,11 @@ class ErrorMessage(Static):
         margin: 1 0 0 0;
         padding: 0 1;
     }
-    ErrorMessage .label { text-style: bold; }
     """
 
     def __init__(self, text: str) -> None:
-        super().__init__()
+        super().__init__(Text.assemble(("⚠ Error\n", "bold"), (text,)), markup=False)
         self._text = text
-
-    def compose(self) -> ComposeResult:
-        yield Static("⚠ Error", classes="label")
-        yield Static(self._text, markup=False)
 
 
 class SystemMessage(Static):

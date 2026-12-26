@@ -566,6 +566,8 @@ def _prune_tool_stub(message_dict: dict[str, Any], raw_content: str) -> tuple[st
         return f"[TOOL:{tool_name}] (empty result — pruned)", None
     if stripped.startswith("[TOOL:"):
         return raw_content, None  # already a pruning stub — idempotent
+    if stripped.startswith(('{"status": "unchanged_since_last_read"', '{"status": "missing_tool_result"')):
+        return raw_content, None  # already tiny read-dedup or missing-result stub
 
     def _fallback() -> tuple[str, str | None]:
         first_line = stripped.splitlines()[0][:200] if stripped else ""
@@ -630,12 +632,22 @@ def prune(context: ContextManager) -> dict[str, Any]:
     messages = context.messages
     start = _pinned_start(messages)
     boundary = max(start, len(messages) - PRUNE_RECENT_MESSAGES)
+    scan_start = start
+    previous_watermark = getattr(context, "_last_pruned_index", 0)
+    previous_anchor = getattr(context, "_last_pruned_anchor", None)
+    if (
+        start < previous_watermark <= boundary
+        and previous_anchor is not None
+        and messages[previous_watermark - 1] is previous_anchor
+    ):
+        scan_start = previous_watermark
+
     reasoning_stripped = 0
     tool_results_stubbed = 0
     tokens_reclaimed = 0
     pruned_read_paths: list[str] = []
 
-    for message in messages[start:boundary]:
+    for message in messages[scan_start:boundary]:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -658,6 +670,13 @@ def prune(context: ContextManager) -> dict[str, Any]:
                 tool_results_stubbed += 1
                 if read_path:
                     pruned_read_paths.append(read_path)
+
+    if boundary > start:
+        context._last_pruned_index = boundary
+        context._last_pruned_anchor = messages[boundary - 1] if isinstance(messages[boundary - 1], dict) else None
+    else:
+        context._last_pruned_index = 0
+        context._last_pruned_anchor = None
 
     if pruned_read_paths or tool_results_stubbed:
         context.invalidate_pruned_reads(pruned_read_paths)

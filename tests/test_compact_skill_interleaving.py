@@ -162,9 +162,21 @@ async def _drive_repro(pilot, session: FakeSession) -> None:
     assert not session.compact_cancelled, "compaction worker was cancelled by skill click"
     assert session.compact_finished, "compaction never completed after skill click"
 
+    from dendrophis.ui.widgets.chat.tool_result_widgets import ToolResultMessage
+
+    result_widgets = list(chat_view.query(ToolResultMessage))
+    rendered_headers = [str(widget.render()) for widget in result_widgets]
+    assert any("50,000 → 10,000" in header for header in rendered_headers), (
+        f"compaction result header not rendered after skill click: {rendered_headers}"
+    )
+    assert any(widget._full_output_content == "fake summary" for widget in result_widgets)
+    for result_widget in result_widgets:
+        if result_widget._tool_name == "compact_context":
+            result_widget.on_click()
+    await pilot.pause()
     rendered_texts = [str(widget.render()) for widget in chat_view.query(Static)]
     assert any("fake summary" in text for text in rendered_texts), (
-        f"compaction result not rendered after skill click: {rendered_texts}"
+        f"expanded compaction result not rendered after click: {rendered_texts}"
     )
 
 
