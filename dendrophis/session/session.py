@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import logging
 import threading
 import uuid
@@ -28,6 +29,7 @@ from dendrophis.events import (
     EventBus,
     McpSyncCompletedEvent,
     MemoryAssociationEvent,
+    ModelsUpdatedEvent,
     ModelSwitchedEvent,
     PrimerLoadedEvent,
     ReasoningEffortChangedEvent,
@@ -49,6 +51,14 @@ from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.skills.manager import SkillManager
 
 logger = logging.getLogger(__name__)
+
+
+class SessionLifecycleState(enum.Enum):
+    """Explicit runtime lifecycle state for Session."""
+
+    ACTIVE = "active"
+    RELOADING = "reloading"
+    CLOSED = "closed"
 
 
 class Session:
@@ -93,14 +103,18 @@ class Session:
             self._config_mtime = config_loader.path.stat().st_mtime_ns
         self._config_watcher_active = False
         self._config_watcher_interval = 0.0
+        self._lifecycle_state: SessionLifecycleState = SessionLifecycleState.ACTIVE
         # LLM clients retired by reload_config(); released in aclose().
         self._retired_llm_clients: list[LLMClient] = []
         # Background MCP config sync started by reload_config(); observed by
         # _on_mcp_sync_done and drained in aclose().
         self._mcp_sync_task: asyncio.Task | None = None
+        # Background model-list refresh started on provider change; drained in aclose().
+        self._models_fetch_task: asyncio.Task | None = None
         # Serializes manual (/compact) and automatic (turn-loop) compaction so
         # two summarization passes never interleave over the same messages.
         self._compaction_lock = asyncio.Lock()
+        self.models_are_fallback: bool = False
         self.stats = stats or SessionStats()
         self._memory_store = memory_store
         self._skill_manager = skill_manager
@@ -174,6 +188,7 @@ class Session:
                 session_id=self.session_id,
                 stream_lock=self._stream_lock,
                 cancel_flag=self._cancel_flag,
+                compaction_lock=self._compaction_lock,
             )
 
         # If subagent bootstrapper not provided, initialize fallback
@@ -226,7 +241,7 @@ class Session:
     def cancel_streaming(self) -> None:
         """Cancel the current streaming operation."""
         if self._chat:
-            self._chat.cancel_flag.set()
+            self._chat.request_cancel()
         else:
             self._cancel_flag.set()
 
@@ -273,6 +288,23 @@ class Session:
         if self._chat:
             self._chat.models = self.models
             self._chat.models_by_id = self.models_by_id
+
+        self._emit(
+            ModelsUpdatedEvent(
+                models=tuple(
+                    {
+                        "id": model_info.id,
+                        "context_window": model_info.context_window,
+                        "cost_per_1m": model_info.cost_per_1m,
+                        "supports_tools": model_info.supports_tools,
+                        "is_text_generation": model_info.is_text_generation,
+                    }
+                    for model_info in self.models
+                ),
+                active_model=self.config.llm.model,
+                favorites=tuple(self.config.llm.favorite_models),
+            )
+        )
 
         active = self.models_by_id.get(self.config.llm.model)
         previous_context_limit = self.config.llm.context_limit
@@ -429,20 +461,21 @@ class Session:
             return {"success": False, "error": "Subagent bootstrapper not initialized"}
         return await self._subagent_bootstrapper.invoke(agent, payload, context)
 
-    async def send_message(self, text: str) -> None:
+    async def send_message(self, text: str, images: tuple[str, ...] | list[str] = ()) -> None:
         """Send a user message and stream the response via events."""
         if self._chat:
-            await self._chat.send_message(text)
+            await self._chat.send_message(text, images=images)
 
     # =========================================================================
     # Session I/O (Delegated to SessionPersister)
     # =========================================================================
 
-    def save_session(self, fork_name: str | None = None) -> Path | None:
+    def save_session(self, fork_name: str | None = None, *, target_path: Path | None = None) -> Path | None:
         """Save the current session to a JSON file.
 
         Args:
             fork_name: Optional custom fork name to associate with this session save.
+            target_path: Optional destination path; only stored as ``_session_file`` if the save succeeds.
 
         Returns:
             The path to the saved file, or None if there are no messages to save.
@@ -451,7 +484,7 @@ class Session:
             self.fork_name = fork_name
         saved_path = self._persister.save(
             self.session_id,
-            self._session_file,
+            target_path or self._session_file,
             fork_name=self.fork_name,
             parent_session_id=self.parent_session_id,
         )
@@ -460,6 +493,26 @@ class Session:
         if saved_path is not None:
             self._session_file = saved_path
         return saved_path
+
+    def _reset_ephemeral_session_state(
+        self,
+        *,
+        reset_understanding: bool = True,
+        reset_skills: bool = True,
+    ) -> None:
+        """Reset per-session transient state consistently across reset, load, and fork."""
+        if reset_understanding:
+            self._understanding_detector.reset()
+        if reset_skills and self._skill_manager is not None:
+            self._skill_manager.clear_active()
+        if self._primer_manager is not None:
+            self._primer_manager.reset_capture_flag()
+        self._cancel_flag.clear()
+        if self._chat is not None:
+            self._chat.session_id = self.session_id
+            self._chat.surfaced_memories.clear()
+            self._chat._verdict_cursor = 0
+            self._chat.cancel_flag.clear()
 
     def fork(self, name: str | None = None) -> str:
         """Fork the current session context into a new session branch.
@@ -479,8 +532,7 @@ class Session:
         self.parent_session_id = previous_session_id
         self.fork_name = name
         self._session_file = None
-        if self._chat:
-            self._chat.session_id = self.session_id
+        self._reset_ephemeral_session_state(reset_understanding=False, reset_skills=False)
 
         if supports_prompt_cache_key_by_id(self.config.llm.model):
             self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
@@ -518,15 +570,7 @@ class Session:
         loaded_summary, session_id, session_file = self._persister.load(path, as_fork=fork)
         if loaded_summary:
             self.session_id = session_id
-            self._understanding_detector.reset()
-            if self._skill_manager is not None:
-                self._skill_manager.clear_active()
-            if self._primer_manager is not None:
-                self._primer_manager.reset_capture_flag()
-            if self._chat:
-                self._chat.session_id = session_id
-                self._chat.surfaced_memories.clear()
-                self._chat._verdict_cursor = 0
+            self._reset_ephemeral_session_state(reset_understanding=True, reset_skills=True)
             self._session_file = session_file
             self.fork_name = loaded_summary.get("fork_name")
             self.parent_session_id = loaded_summary.get("parent_session_id")
@@ -592,11 +636,12 @@ class Session:
         """
         if self._chat:
             return await self._chat.compact()
-        return await compact(
-            self.context,
-            self.llm,
-            enable_caching=self.config.caching.enabled and supports_caching_by_id(self.config.llm.model),
-        )
+        async with self._compaction_lock:
+            return await compact(
+                self.context,
+                self.llm,
+                enable_caching=self.config.caching.enabled and supports_caching_by_id(self.config.llm.model),
+            )
 
     # =========================================================================
     # Project Primer (Delegated to PrimerManager)
@@ -689,23 +734,27 @@ class Session:
 
     # =========================================================================
     # Configuration & Cleanup
+    def sync_config_mtime(self) -> None:
+        """Record the current config file mtime after an intentional in-app write."""
+        self._config_mtime = self._current_config_mtime()
+
+    def set_llm_sampling_param(self, param_name: str, value: Any) -> None:
+        """Persist and apply a live sampling parameter change across session and LLM client."""
+        setattr(self.config.llm, param_name, value)
+        self.llm._config = self.config.llm
+        if "llm" in self.config_loader._raw:
+            self.config_loader.set_llm_value(param_name, value)
+            self.sync_config_mtime()
+
     def reset(self) -> None:
         """Synchronously reset context, stats, understanding, and active skills."""
         self.context.reset()
         self.stats.reset()
-        self._understanding_detector.reset()
         self.session_id = uuid.uuid4().hex
         self._session_file = None
         self.fork_name = None
         self.parent_session_id = None
-        if self._chat is not None:
-            self._chat.session_id = self.session_id
-            self._chat.surfaced_memories.clear()
-            self._chat._verdict_cursor = 0
-        if self._skill_manager is not None:
-            self._skill_manager.clear_active()
-        if self._primer_manager is not None:
-            self._primer_manager.reset_capture_flag()
+        self._reset_ephemeral_session_state(reset_understanding=True, reset_skills=True)
         self.context.update_system_prompt_caching(
             self.config.caching.enabled and supports_caching_by_id(self.config.llm.model)
         )
@@ -721,6 +770,8 @@ class Session:
         ``external`` marks reloads triggered by the config-file watcher so
         listeners can distinguish hand edits from settings-UI saves.
         """
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return
         self.config_loader.reload()
         self._apply_loaded_config(external=external)
 
@@ -731,7 +782,7 @@ class Session:
         same path as reload_config() — no restart required. Idempotent; the
         watcher is stopped in aclose().
         """
-        if self._config_watcher_active:
+        if self._lifecycle_state == SessionLifecycleState.CLOSED or self._config_watcher_active:
             return
         self._config_watcher_active = True
         self._config_mtime = self._current_config_mtime()
@@ -743,7 +794,7 @@ class Session:
         Returns True when a reload was applied. Inert when the watcher was
         never started.
         """
-        if not self._config_watcher_active:
+        if self._lifecycle_state == SessionLifecycleState.CLOSED or not self._config_watcher_active:
             return False
         return self.check_config_changes()
 
@@ -762,8 +813,14 @@ class Session:
         """Apply the on-disk config when the file changed since last check.
 
         Returns True if a reload was applied. Tolerates transient read
-        failures (e.g. the file being rewritten) without raising.
+        failures (e.g. the file being rewritten) without raising. Defers reload
+        while a turn is actively streaming so live client/system prompt swaps
+        never collide with an in-flight completion loop.
         """
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return False
+        if self.is_streaming():
+            return False
         current_mtime = self._current_config_mtime()
         if current_mtime is None:
             return False
@@ -788,6 +845,8 @@ class Session:
 
     def switch_config(self, config_path: str | Path) -> None:
         """Point the session at a different config file and reinitialise from it."""
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return
         result = ConfigLoader.load(str(config_path))
         self.config_loader = result.loader
         if self._event_handler is not None:
@@ -796,104 +855,132 @@ class Session:
 
     def apply_loaded_config(self, external: bool = False) -> None:
         """Public entry point to propagate the loader's current config across the session."""
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return
         self._apply_loaded_config(external=external)
 
     def _apply_loaded_config(self, external: bool = False) -> None:
         """Propagate the loader's current config to clients, context, and handlers."""
-        previous_base_url = self.config.llm.base_url
-        previous_api_key = self.config.llm.api_key
-        previous_model = self.config.llm.model
-        previous_context_limit = self.config.llm.context_limit
-
-        self.config = self.config_loader.config
-        if self.config.llm.prompt_cache_key is None and supports_prompt_cache_key_by_id(self.config.llm.model):
-            self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
-
-        # Build the replacement first: if construction fails, the current
-        # client stays active and nothing is retired.
-        new_llm = LLMClient(self.config.llm)
-        # The previous client may still be referenced by the chat
-        # orchestrator and subagent handlers, so it is retired here and
-        # deterministically released in aclose().
-        self._retired_llm_clients.append(self.llm)
-        self.llm = new_llm
-        self.context._config = self.config
-        self.context._system_prompt = self.config.system_prompt
-        if (
-            self.context.messages
-            and self.context.messages[0].get("role") == "system"
-            and self.context.messages[0].get("content") != self.config.system_prompt
-        ):
-            self.context.messages[0]["content"] = self.config.system_prompt
-            self.context.recalculate_tokens()
-        self._understanding_detector.min_turns_before_established = (
-            self.config.caching.tier2_project_understanding_min_turns
-        )
-        if self._chat:
-            self._chat.llm = new_llm
-            self._chat.config = self.config
-            self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
-        if self._tool_executor_session is not None:
-            self._tool_executor_session._config = self.config
-        if self._persister is not None:
-            self._persister._config = self.config
-        if self._event_handler:
-            self._event_handler._llm = new_llm
-        if self._subagent_bootstrapper:
-            self._subagent_bootstrapper.update_runtime(new_llm, self.config)
-        if self._primer_manager is not None:
-            # Keep the primer's scout executor pointing at the live executor
-            self._primer_manager._subagent_executor = (
-                self._subagent_bootstrapper.executor if self._subagent_bootstrapper else None
-            )
-            # Refresh the exclusion snapshot so pattern edits (e.g. from the
-            # primer screen or a hand-edited config) apply without a restart.
-            self._primer_manager._exclude_patterns = tuple(self.config.caching.primer_exclude_patterns)
-
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return
+        self._lifecycle_state = SessionLifecycleState.RELOADING
         try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
+            previous_base_url = self.config.llm.base_url
+            previous_api_key = self.config.llm.api_key
+            previous_model = self.config.llm.model
+            previous_context_limit = self.config.llm.context_limit
 
-        provider_changed = self.config.llm.base_url != previous_base_url or self.config.llm.api_key != previous_api_key
-        if provider_changed:
-            self.models = []
-            self.models_by_id = {}
-            self.models_are_fallback = False
+            self.config = self.config_loader.config
+            if self.config.llm.prompt_cache_key is None and supports_prompt_cache_key_by_id(self.config.llm.model):
+                self.config.llm.prompt_cache_key = f"dendrophis-{self.session_id[:16]}"
+
+            # Build the replacement first: if construction fails, the current
+            # client stays active and nothing is retired.
+            new_llm = LLMClient(self.config.llm)
+            # The previous client may still be referenced by the chat
+            # orchestrator and subagent handlers, so it is retired here and
+            # deterministically released in aclose().
+            self._retired_llm_clients.append(self.llm)
+            self.llm = new_llm
+            self.context._config = self.config
+            self.context._system_prompt = self.config.system_prompt
+            if (
+                self.context.messages
+                and self.context.messages[0].get("role") == "system"
+                and self.context.messages[0].get("content") != self.config.system_prompt
+            ):
+                self.context.messages[0]["content"] = self.config.system_prompt
+                if self.context.transcript and self.context.transcript[0].get("role") == "system":
+                    self.context.transcript[0]["content"] = self.config.system_prompt
+                self.context.recalculate_tokens()
+            self._understanding_detector.min_turns_before_established = (
+                self.config.caching.tier2_project_understanding_min_turns
+            )
             if self._chat:
-                self._chat.models = []
-                self._chat.models_by_id = {}
-            if running_loop is not None and self.config.llm.api_key:
-                running_loop.create_task(self.fetch_models())
-
-        if getattr(self, "mcp_manager", None):
-            if hasattr(self.mcp_manager, "config"):
-                self.mcp_manager.config = self.config
-            if running_loop is not None:
-                prior_sync = self._mcp_sync_task
-                if prior_sync is not None and not prior_sync.done():
-                    prior_sync.cancel()
-                sync_task = running_loop.create_task(self.mcp_manager.sync_servers())
-                self._mcp_sync_task = sync_task
-                sync_task.add_done_callback(self._on_mcp_sync_done)
-
-        self._config_mtime = self._current_config_mtime()
-        self._emit(ConfigReloadedEvent(external=external))
-        if self.config.llm.model != previous_model or self.config.llm.context_limit != previous_context_limit:
-            self._emit(
-                ModelSwitchedEvent(
-                    model_id=self.config.llm.model,
-                    context_window=self.config.llm.context_limit,
+                self._chat.llm = new_llm
+                self._chat.config = self.config
+                self.context.update_system_prompt_caching(self._chat.is_caching_enabled())
+            if self._tool_executor_session is not None:
+                self._tool_executor_session._config = self.config
+            if self._persister is not None:
+                self._persister._config = self.config
+            if self._event_handler:
+                self._event_handler._llm = new_llm
+            if self._subagent_bootstrapper:
+                self._subagent_bootstrapper.update_runtime(new_llm, self.config)
+            if self._primer_manager is not None:
+                # Keep the primer's scout executor pointing at the live executor
+                self._primer_manager._subagent_executor = (
+                    self._subagent_bootstrapper.executor if self._subagent_bootstrapper else None
                 )
+                # Refresh the exclusion snapshot so pattern edits (e.g. from the
+                # primer screen or a hand-edited config) apply without a restart.
+                self._primer_manager._exclude_patterns = tuple(self.config.caching.primer_exclude_patterns)
+
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+
+            provider_changed = (
+                self.config.llm.base_url != previous_base_url or self.config.llm.api_key != previous_api_key
             )
-            self._emit(
-                ContextUpdatedEvent(
-                    token_count=self.context.token_count,
-                    token_pct=self.context.token_pct,
-                    turn_count=self.context.get_turn_count(),
-                    full_chat_restored=False,
+            if provider_changed:
+                self.models = []
+                self.models_by_id = {}
+                self.models_are_fallback = False
+                if self._chat:
+                    self._chat.models = []
+                    self._chat.models_by_id = {}
+                if running_loop is not None and self.config.llm.api_key:
+                    prior_fetch = self._models_fetch_task
+                    if prior_fetch is not None and not prior_fetch.done():
+                        prior_fetch.cancel()
+                    fetch_task = running_loop.create_task(self.fetch_models())
+                    self._models_fetch_task = fetch_task
+                    fetch_task.add_done_callback(self._on_models_fetch_done)
+
+            if getattr(self, "mcp_manager", None):
+                if hasattr(self.mcp_manager, "config"):
+                    self.mcp_manager.config = self.config
+                if running_loop is not None:
+                    prior_sync = self._mcp_sync_task
+                    if prior_sync is not None and not prior_sync.done():
+                        prior_sync.cancel()
+                    sync_task = running_loop.create_task(self.mcp_manager.sync_servers())
+                    self._mcp_sync_task = sync_task
+                    sync_task.add_done_callback(self._on_mcp_sync_done)
+
+            self._config_mtime = self._current_config_mtime()
+            self._emit(ConfigReloadedEvent(external=external))
+            if self.config.llm.model != previous_model or self.config.llm.context_limit != previous_context_limit:
+                self._emit(
+                    ModelSwitchedEvent(
+                        model_id=self.config.llm.model,
+                        context_window=self.config.llm.context_limit,
+                    )
                 )
-            )
+                self._emit(
+                    ContextUpdatedEvent(
+                        token_count=self.context.token_count,
+                        token_pct=self.context.token_pct,
+                        turn_count=self.context.get_turn_count(),
+                        full_chat_restored=False,
+                    )
+                )
+        finally:
+            if self._lifecycle_state == SessionLifecycleState.RELOADING:
+                self._lifecycle_state = SessionLifecycleState.ACTIVE
+
+    def _on_models_fetch_done(self, task: asyncio.Task) -> None:
+        """Observe exceptions from background model fetches triggered by reload."""
+        if self._models_fetch_task is task:
+            self._models_fetch_task = None
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is not None:
+            logger.warning("Background model fetch failed: %s", exception)
 
     def _on_mcp_sync_done(self, task: asyncio.Task) -> None:
         """Done callback: observe the outcome of the background MCP sync task.
@@ -913,9 +1000,19 @@ class Session:
             self._emit(McpSyncCompletedEvent(success=False, error=str(exception)))
 
     async def aclose(self) -> None:
-        """Close the LLM client and release resources."""
+        """Close the LLM client and release resources (idempotent)."""
+        if self._lifecycle_state == SessionLifecycleState.CLOSED:
+            return
+        self._lifecycle_state = SessionLifecycleState.CLOSED
         # Deactivate the live config watcher so it cannot reload mid-shutdown.
         self._config_watcher_active = False
+        # Cancel any background model fetch started by reload_config().
+        fetch_task = self._models_fetch_task
+        self._models_fetch_task = None
+        if fetch_task is not None and not fetch_task.done():
+            fetch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await fetch_task
         # Drain any in-flight MCP config sync before closing the manager, so it
         # cannot spawn new connect tasks after cleanup has begun. Its outcome
         # was already observed by _on_mcp_sync_done; suppress here so a failed
@@ -931,13 +1028,15 @@ class Session:
         if self._primer_manager is not None:
             await self._primer_manager.cancel_scout_refresh()
             self._primer_manager.close()
-        # Cancel any in-flight post-turn memory verdict tasks before closing the LLM client.
-        if self._chat is not None and self._chat._memory_verdict_tasks:
-            pending_verdicts = list(self._chat._memory_verdict_tasks)
-            for verdict_task in pending_verdicts:
-                if not verdict_task.done():
-                    verdict_task.cancel()
-            await asyncio.gather(*pending_verdicts, return_exceptions=True)
+        # Transition orchestrator to CLOSED and cancel in-flight verdict tasks.
+        if self._chat is not None:
+            self._chat.close()
+            if self._chat._memory_verdict_tasks:
+                pending_verdicts = list(self._chat._memory_verdict_tasks)
+                for verdict_task in pending_verdicts:
+                    if not verdict_task.done():
+                        verdict_task.cancel()
+                await asyncio.gather(*pending_verdicts, return_exceptions=True)
         if getattr(self, "mcp_manager", None):
             await self.mcp_manager.aclose()
         for retired_client in self._retired_llm_clients:

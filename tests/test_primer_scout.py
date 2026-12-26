@@ -69,7 +69,7 @@ class FakeContext:
     def get_turn_count(self) -> int:
         return 3
 
-    def append_user(self, text: str) -> None:
+    def append_user(self, text: str, images=None) -> None:
         self.appended_user.append(text)
 
     def insert_system_after_prompt(self, text: str) -> None:
@@ -1393,3 +1393,24 @@ def test_save_project_primer_extra_files_rejects_traversal_and_normalizes(primer
     # beta.py, so the contract is membership, not an exact list.
     assert "alpha.py" in tracked_paths
     assert "outside_secret.py" not in tracked_paths
+
+
+def test_refresh_structure_evidence_keeps_mtime_zero_on_stale_summarized_file(primer_dir, project_root):
+    """_refresh_structure_evidence must keep mtime_ns == 0 on changed summarized files."""
+    from dendrophis.memory.project import _project_id, load_primer
+
+    project_id = _project_id(project_root)
+    alpha_path = project_root / "alpha.py"
+    alpha_path.write_text("def alpha():\n    return 1\n")
+    primer = ProjectPrimer(project_id=project_id, project_root=str(project_root), project_name="proj")
+    primer.add_file("alpha.py", "def alpha():\n    return 1\n", summary="Existing summary")
+    save_primer(primer)
+
+    alpha_path.write_text("def alpha():\n    return 2\n")
+    reloaded = load_primer(project_id)
+    assert reloaded is not None
+    manager_two, _context = make_manager(project_root)
+    refreshed = manager_two._refresh_structure_evidence(project_root, reloaded)
+    assert refreshed == 1
+    assert reloaded.key_files[0].mtime_ns == 0
+    assert reloaded.verify_files(project_root) == ["alpha.py"]

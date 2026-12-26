@@ -119,3 +119,43 @@ async def test_aclose_closes_retired_clients() -> None:
     assert client._retired_http == []
     # Releasing after close must not double-close.
     assert client._release_http(other) == []
+
+
+@pytest.mark.anyio
+async def test_double_retire_does_not_orphan_fresh_client() -> None:
+    """Calling _retire_http twice on the same old client must only retire it once."""
+    client = LLMClient(_config())
+    stub = _StubHttpClient()
+    client._http = stub
+
+    client._retire_http(stub)
+    fresh_client = client._http
+    assert fresh_client is not stub
+    client._retire_http(stub)
+
+    assert client._http is fresh_client
+    assert client._retired_http == [stub]
+    await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_stream_chat_does_not_retry_after_visible_delta() -> None:
+    """Once visible text deltas are emitted, an exception must fail instead of duplicating output."""
+    from dendrophis.events import TextDeltaEvent
+
+    client = LLMClient(_config())
+    calls = 0
+
+    async def failing_stream(_provider_context, _payload):
+        nonlocal calls
+        calls += 1
+        yield TextDeltaEvent(delta="already shown")
+        raise RuntimeError("mid-stream disconnect")
+
+    client._stream_raw = failing_stream  # type: ignore[method-assign]
+    events = [event async for event in client.stream_chat([{"role": "user", "content": "hi"}])]
+
+    assert calls == 1
+    assert any(isinstance(event, TextDeltaEvent) and event.delta == "already shown" for event in events)
+    assert any(isinstance(event, ErrorEvent) and "mid-response" in event.message for event in events)
+    await client.aclose()

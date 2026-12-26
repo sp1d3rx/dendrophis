@@ -8,7 +8,7 @@ from typing import Any
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.llm.client import LLMClient
 from dendrophis.memory.memory import MemoryStore
-from dendrophis.subagents import SubagentExecutor, get_registry, set_session_executor
+from dendrophis.subagents import SubagentExecutor, get_registry, get_session_executor, set_session_executor
 from dendrophis.subagents.handlers import (
     CodeReviewerHandler,
     CodeWriterHandler,
@@ -34,9 +34,15 @@ class SubagentBootstrapper:
         self._config = config
         self._executor = SubagentExecutor()
         self._handlers: list[Any] = []
+        self._registered_agent_handlers: dict[str, Any] = {}
+        self._initialized: bool = False
+        self._closed: bool = False
 
     def initialize(self) -> None:
         """Register subagent handlers and set global session executor."""
+        if self._initialized:
+            return
+        self._closed = False
         registry = get_registry()
 
         # Register researcher handler with memory store, LLM client, and config
@@ -93,32 +99,54 @@ class SubagentBootstrapper:
         # Keep handler instances for deterministic cleanup of
         # LLM clients they created themselves (e.g. dedicated models).
         self._handlers = [researcher, code_writer, test_runner, code_reviewer, planner, debugger, scout]
+        self._registered_agent_handlers = {
+            "researcher": researcher.execute,
+            "code-writer": code_writer.execute,
+            "test-runner": test_runner.execute,
+            "code-reviewer": code_reviewer.execute,
+            "planner": planner.execute,
+            "debugger": debugger.execute,
+            "scout": scout.execute,
+        }
 
         # Register executor globally for tools to access
         set_session_executor(self._executor)
+        self._initialized = True
 
     def update_runtime(self, llm_client: LLMClient, config: DendrophisConfig) -> None:
         """Refresh the shared LLM client and config across all registered subagent handlers."""
         self._llm_client = llm_client
         self._config = config
         for handler in self._handlers:
+            updater = getattr(handler, "update_runtime", None)
+            if updater is not None:
+                updater(llm_client, config)
+                continue
             if hasattr(handler, "_llm_client"):
                 handler._llm_client = llm_client
             if hasattr(handler, "_config"):
                 handler._config = config
-            if hasattr(handler, "_dedicated_llm_client"):
-                handler._dedicated_llm_client = None
 
     async def aclose(self) -> None:
         """Release LLM clients owned by handlers created in initialize().
 
         Injected (session-owned) clients are not touched here.
         """
+        self._closed = True
+        self._initialized = False
         for handler in self._handlers:
             closer = getattr(handler, "aclose", None)
             if closer is not None:
                 with contextlib.suppress(Exception):
                     await closer()
+        registry = get_registry()
+        for agent_name, registered_callable in self._registered_agent_handlers.items():
+            agent_def = registry.get(agent_name)
+            if agent_def is not None and agent_def.handler == registered_callable:
+                registry.unregister_handler(agent_name)
+        self._registered_agent_handlers.clear()
+        if get_session_executor() is self._executor:
+            set_session_executor(None)
 
     @property
     def executor(self) -> SubagentExecutor:
@@ -132,6 +160,12 @@ class SubagentBootstrapper:
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Invoke a subagent and return its result execution summary."""
+        if self._closed:
+            return {
+                "success": False,
+                "agent": agent,
+                "error": "Subagent runtime is closed",
+            }
         result = await self._executor.execute(
             agent=agent,
             payload=payload,

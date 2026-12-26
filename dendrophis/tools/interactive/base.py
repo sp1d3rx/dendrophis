@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import threading
 from typing import TYPE_CHECKING, Any
 
 from dendrophis.events import ToolConfirmationCancelledEvent
@@ -26,13 +28,24 @@ class InteractiveBaseTool(BaseTool):
     ) -> None:
         super().__init__()
         self._base_tool = base_tool
+        self._approval_lock = threading.Lock()
         self._pending_approvals: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._approval_results: dict[str, bool] = {}
         self._event_bus = event_bus
         self._preview_type = preview_type
         self.silent: bool = False
 
-        self._event_bus.subscribe(approval_event_type, self._handle_approval_event)
+        self._subscription: Any = self._event_bus.subscribe(approval_event_type, self._handle_approval_event)
+
+    def close(self) -> None:
+        """Unsubscribe from the event bus and drop any pending approval state."""
+        subscription, self._subscription = self._subscription, None
+        if subscription is not None:
+            with contextlib.suppress(Exception):
+                subscription.unsubscribe()
+        with self._approval_lock:
+            self._pending_approvals.clear()
+            self._approval_results.clear()
 
     @property
     def self_confirming(self) -> bool:
@@ -100,11 +113,12 @@ class InteractiveBaseTool(BaseTool):
 
     def _handle_approval_event(self, event: Any) -> None:
         """Callback for when an approval event is received from the event bus."""
-        pending = self._pending_approvals.get(event.request_id)
-        if pending is None:
-            return
-        target_loop, approval_event = pending
-        self._approval_results[event.request_id] = event.approved
+        with self._approval_lock:
+            pending = self._pending_approvals.get(event.request_id)
+            if pending is None or event.request_id in self._approval_results:
+                return
+            target_loop, approval_event = pending
+            self._approval_results[event.request_id] = event.approved
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -112,17 +126,20 @@ class InteractiveBaseTool(BaseTool):
         if running_loop is target_loop:
             approval_event.set()
         elif not target_loop.is_closed():
-            target_loop.call_soon_threadsafe(approval_event.set)
+            with contextlib.suppress(RuntimeError):
+                target_loop.call_soon_threadsafe(approval_event.set)
 
     async def _wait_for_approval(self, request_id: str, proposal_event: Any) -> bool:
         """Publish a proposal event and wait for human approval."""
         approval_event = asyncio.Event()
         running_loop = asyncio.get_running_loop()
-        self._pending_approvals[request_id] = (running_loop, approval_event)
+        with self._approval_lock:
+            self._pending_approvals[request_id] = (running_loop, approval_event)
         self._event_bus.publish(proposal_event)
         try:
             await asyncio.wait_for(approval_event.wait(), timeout=self.APPROVAL_TIMEOUT_SECONDS)
-            return self._approval_results.pop(request_id, False)
+            with self._approval_lock:
+                return self._approval_results.pop(request_id, False)
         except TimeoutError:
             self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="timeout"))
             raise
@@ -130,5 +147,6 @@ class InteractiveBaseTool(BaseTool):
             self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="cancelled"))
             raise
         finally:
-            self._pending_approvals.pop(request_id, None)
-            self._approval_results.pop(request_id, None)
+            with self._approval_lock:
+                self._pending_approvals.pop(request_id, None)
+                self._approval_results.pop(request_id, None)

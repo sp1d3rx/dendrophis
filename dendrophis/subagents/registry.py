@@ -81,6 +81,15 @@ class SubagentRegistry:
         """List all available agent names."""
         return list(self._agents.keys())
 
+    def list_registered_agents(self) -> list[str]:
+        """List agent names whose runtime handlers are currently registered."""
+        return [agent_name for agent_name, agent_def in self._agents.items() if agent_def.handler is not None]
+
+    def is_ready(self, name: str) -> bool:
+        """Return True when the named agent exists and has a wired handler."""
+        agent_def = self._agents.get(name)
+        return bool(agent_def is not None and agent_def.handler is not None)
+
     def get_file_modifiers(self) -> list[str]:
         """Get names of agents that modify files."""
         return [agent_def.name for agent_def in self._agents.values() if agent_def.modifies_files]
@@ -96,6 +105,19 @@ class SubagentRegistry:
             modifies_files=old.modifies_files,
             spec_path=old.spec_path,
             handler=handler,
+        )
+
+    def unregister_handler(self, name: str) -> None:
+        """Clear the registered runtime handler for an agent."""
+        old = self._agents.get(name)
+        if old is None:
+            return
+        self._agents[name] = AgentDefinition(
+            name=old.name,
+            description=old.description,
+            modifies_files=old.modifies_files,
+            spec_path=old.spec_path,
+            handler=None,
         )
 
 

@@ -331,3 +331,123 @@ async def test_aclose_unsubscribes_primer_auto_save(config_file: Path) -> None:
         assert save_calls == []
     finally:
         bus.shutdown(wait=False)
+
+
+async def test_session_and_chat_share_compaction_lock_and_aclose_is_idempotent(config_file: Path) -> None:
+    """Session and ChatOrchestrator share one compaction_lock, and aclose() blocks subsequent reloads."""
+    from dendrophis.session.factory import SessionFactory
+
+    load_result = ConfigLoader.load(str(config_file))
+    factory_session = SessionFactory.create_session(load_result.loader, no_interactive=True)
+    try:
+        assert factory_session._chat is not None
+        assert factory_session._compaction_lock is factory_session._chat.compaction_lock
+
+        direct_session = _make_session(config_file)
+        try:
+            assert direct_session._chat is not None
+            assert direct_session._compaction_lock is direct_session._chat.compaction_lock
+        finally:
+            await direct_session.aclose()
+            await direct_session.aclose()  # idempotent
+    finally:
+        await factory_session.aclose()
+        if factory_session.memory_store is not None:
+            factory_session.memory_store.close()
+
+    client_after_close = factory_session.llm
+    _write_config(config_file, "model-after-close")
+    factory_session.reload_config()
+    assert factory_session.llm is client_after_close
+
+
+async def test_check_config_changes_defers_while_streaming_and_syncs_transcript(config_file: Path) -> None:
+    """External config edits wait until streaming ends, and system prompt reload syncs transcript[0]."""
+    session = _make_session(config_file)
+    try:
+        session.context.messages = [{"role": "system", "content": "old prompt"}]
+        session.context.transcript = [{"role": "system", "content": "old prompt"}]
+
+        config_file.write_text(
+            "system_prompt: new prompt\nllm:\n  model: model-stream-test\n  api_key: test-key\n"
+            "  base_url: http://127.0.0.1:9/v1\n",
+            encoding="utf-8",
+        )
+        future_mtime = config_file.stat().st_mtime + 2
+        os.utime(config_file, (future_mtime, future_mtime))
+
+        assert session._chat is not None
+        session._chat._streaming = True
+        assert session.check_config_changes() is False
+        assert session.config.llm.model == "model-before"
+
+        session._chat._streaming = False
+        assert session.check_config_changes() is True
+        assert session.config.llm.model == "model-stream-test"
+        assert session.context.messages[0]["content"] == session.config.system_prompt
+        assert session.context.transcript[0]["content"] == session.config.system_prompt
+    finally:
+        await session.aclose()
+
+
+async def test_event_handler_rejects_reset_and_load_while_streaming_and_preserves_session_file(
+    tmp_path: Path,
+    config_file: Path,
+) -> None:
+    """Reset/load reject while streaming, and empty/failed save does not overwrite _session_file."""
+    from dendrophis.events import ErrorEvent, EventBus, SessionLoadRequest, SessionResetRequest, SessionSaveRequest
+    from dendrophis.session.events import SessionEventHandler
+    from dendrophis.session.persister import SessionPersister
+
+    bus = EventBus()
+    bus.set_event_loop(asyncio.get_running_loop())
+    errors_seen: list[ErrorEvent] = []
+    bus.subscribe(ErrorEvent, lambda event: errors_seen.append(event))
+
+    load_result = ConfigLoader.load(str(config_file))
+    session = Session(config_loader=load_result.loader, event_bus=bus)
+    persister = SessionPersister(context=session.context, stats=session.stats, config=session.config)
+    persister.DEFAULT_SESSIONS_DIR = tmp_path
+    session._persister = persister
+    handler = SessionEventHandler(
+        session=session,
+        event_bus=bus,
+        config_loader=load_result.loader,
+        context=session.context,
+        llm=session.llm,
+        stats=session.stats,
+        understanding_detector=session._understanding_detector,
+        debug_logger=None,
+        stream_lock=session._stream_lock,
+        cancel_flag=session._cancel_flag,
+        pending_confirmations=session._pending_confirmations,
+        confirmation_results=session._confirmation_results,
+    )
+    session._event_handler = handler
+    try:
+        original_file = Path("/tmp/original-session.json.xz")
+        session._session_file = original_file
+        session.context.messages = []
+        bus.publish(SessionSaveRequest(path="/tmp/unsaved-target.json.xz"))
+        await asyncio.sleep(0.05)
+        assert session._session_file == original_file
+
+        assert session._chat is not None
+        session._chat._streaming = True
+        bus.publish(SessionResetRequest())
+        bus.publish(SessionLoadRequest(path="/tmp/missing.json.xz"))
+        await asyncio.sleep(0.05)
+        assert any("Cannot reset session while streaming" in event.message for event in errors_seen)
+        assert any("Cannot load session while streaming" in event.message for event in errors_seen)
+
+        # fork() clears stale surfaced_memories and _verdict_cursor
+        session._chat._streaming = False
+        session._persister.DEFAULT_SESSIONS_DIR = tmp_path
+        session._chat.surfaced_memories.append(("mem_1", "summary"))
+        session._chat._verdict_cursor = 1
+        session.fork(name="branch")
+        assert session._chat.surfaced_memories == []
+        assert session._chat._verdict_cursor == 0
+    finally:
+        await session.aclose()
+        bus.shutdown(wait=False)

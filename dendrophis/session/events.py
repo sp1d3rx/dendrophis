@@ -16,6 +16,7 @@ from dendrophis.events import (
     CompactRequest,
     ConfigChangeRequest,
     ContextUpdatedEvent,
+    ErrorEvent,
     EventBus,
     MemoryRecallRequestEvent,
     ModelSwitchRequest,
@@ -115,26 +116,21 @@ class SessionEventHandler:
     @listen
     def _on_temperature_change_request(self, event: TemperatureChangeRequest) -> None:
         """Handle temperature change request from UI."""
-        self._session.config.llm.temperature = event.temperature
-        self._llm._config = self._session.config.llm
-        if "llm" in self._config_loader._raw:
-            self._config_loader.set_llm_value("temperature", event.temperature)
-            self._session._config_mtime = self._session._current_config_mtime()
+        self._session.set_llm_sampling_param("temperature", event.temperature)
         self._emit(TemperatureChangedEvent(temperature=event.temperature))
 
     @listen
     def _on_reasoning_effort_change_request(self, event: ReasoningEffortChangeRequest) -> None:
         """Handle reasoning effort change request from UI."""
-        self._session.config.llm.reasoning_effort = event.reasoning_effort
-        self._llm._config = self._session.config.llm
-        if "llm" in self._config_loader._raw:
-            self._config_loader.set_llm_value("reasoning_effort", event.reasoning_effort)
-            self._session._config_mtime = self._session._current_config_mtime()
+        self._session.set_llm_sampling_param("reasoning_effort", event.reasoning_effort)
         self._emit(ReasoningEffortChangedEvent(reasoning_effort=event.reasoning_effort))
 
     @listen
     def _on_session_reset_request(self, event: SessionResetRequest) -> None:
         """Handle session reset request from UI."""
+        if self._session.is_streaming():
+            self._emit(ErrorEvent(message="Cannot reset session while streaming — cancel the turn first."))
+            return
         self._session.reset()
 
         self._emit(
@@ -159,19 +155,21 @@ class SessionEventHandler:
     @listen
     async def _on_send_message_request(self, event: SendMessageRequest) -> None:
         """Handle send message request from UI."""
-        await self._session.send_message(event.text)
+        await self._session.send_message(event.text, images=event.images)
 
     @listen
     def _on_session_save_request(self, event: SessionSaveRequest) -> None:
         """Handle session save request from UI."""
-        if event.path:
-            self._session._session_file = Path(event.path)
-        self._session.save_session()
+        target_path = Path(event.path) if event.path else None
+        self._session.save_session(target_path=target_path)
 
     @listen
     def _on_session_load_request(self, event: SessionLoadRequest) -> None:
         """Handle session load request from UI."""
-        self._session.load_session(event.path)
+        if self._session.is_streaming():
+            self._emit(ErrorEvent(message="Cannot load session while streaming — cancel the turn first."))
+            return
+        self._session.load_session(event.path, fork=event.fork)
 
     @listen
     async def _on_compact_request(self, event: CompactRequest) -> None:

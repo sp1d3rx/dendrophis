@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import enum
 import hashlib
 import json
 import logging
@@ -165,6 +166,15 @@ class _TurnAccumulator:
 # ---------------------------------------------------------------------------
 
 
+class _StreamPhase(enum.Enum):
+    """Explicit phase for one HTTP streaming attempt."""
+
+    CONNECTING = "connecting"
+    STREAMING = "streaming"
+    DONE = "done"
+    FAILED = "failed"
+
+
 class LLMClient:
     """Streaming OpenAI-compatible chat client."""
 
@@ -175,6 +185,7 @@ class LLMClient:
         self._http = http_client or self._new_http_client()
         self._http_inflight: dict[int, int] = {}
         self._retired_http: list[httpx.AsyncClient] = []
+        self._closed: bool = False
 
     def _new_http_client(self) -> httpx.AsyncClient:
         """Create a fresh httpx client with the standard Dendrophis timeouts."""
@@ -189,6 +200,8 @@ class LLMClient:
 
     def _acquire_http(self) -> httpx.AsyncClient:
         """Return the current http client and mark one in-flight use on it."""
+        if self._closed:
+            raise RuntimeError("LLMClient is closed")
         client = self._http
         self._http_inflight[id(client)] = self._http_inflight.get(id(client), 0) + 1
         return client
@@ -212,11 +225,16 @@ class LLMClient:
                 await client.aclose()
 
     def _retire_http(self, old: httpx.AsyncClient) -> None:
-        """Swap in a fresh client and retire ``old`` for deferred close."""
+        """Swap in a fresh client and retire ``old`` for deferred close (idempotent per client)."""
+        if self._closed or old is not self._http:
+            return
         self._http = self._new_http_client()
         self._retired_http.append(old)
 
     async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         await self._close_retired_http(self._retired_http)
         self._retired_http.clear()
         await self._http.aclose()
@@ -1014,7 +1032,7 @@ class LLMClient:
 
         max_retries = 5
         base_delay = 1.0
-        stream_started = False
+        stream_phase = _StreamPhase.CONNECTING
 
         for attempt in range(max_retries + 1):
             error_status_code: int | None = None
@@ -1100,7 +1118,7 @@ class LLMClient:
 
                         try:
                             async for sse in EventSource(http_response).aiter_sse():
-                                stream_started = True
+                                stream_phase = _StreamPhase.STREAMING
                                 if _LOG_PATH:
                                     _chat_log("SERVER → CLIENT", f"event={sse.event!r} data={sse.data!r}")
 
@@ -1120,18 +1138,28 @@ class LLMClient:
                                         if len(stream_buffer) > max_stop_len * 3:
                                             stream_buffer = stream_buffer[-(max_stop_len * 3) :]
                                         if any(stop_seq in stream_buffer for stop_seq in active_stop_sequences):
+                                            eof_events, in_progress, parsing_state = flush_stream_eof(
+                                                in_progress, parsing_state
+                                            )
+                                            for eof_event in eof_events:
+                                                if not isinstance(eof_event, DoneEvent):
+                                                    yield eof_event
+                                            stream_phase = _StreamPhase.DONE
                                             yield DoneEvent(finish_reason="stop")
                                             return
 
                                     yield event
-                            if not stream_started:
+                            if stream_phase != _StreamPhase.STREAMING:
+                                stream_phase = _StreamPhase.FAILED
                                 yield ErrorEvent(message="Server returned an empty response")
                                 return
                             eof_events, in_progress, parsing_state = flush_stream_eof(in_progress, parsing_state)
+                            stream_phase = _StreamPhase.DONE
                             for event in eof_events:
                                 yield event
                             return
                         except Exception as sse_error:
+                            stream_phase = _StreamPhase.FAILED
                             yield ErrorEvent(message=f"SSE streaming failed: {sse_error!s}")
                             return
                 finally:
@@ -1153,19 +1181,21 @@ class LLMClient:
                 yield ErrorEvent(message="Request write timed out — context may be too large for this server")
                 return
             except httpx.TimeoutException:
-                if attempt < max_retries and not stream_started:
+                if attempt < max_retries and stream_phase == _StreamPhase.CONNECTING:
                     delay = base_delay * (2**attempt) + random.uniform(0, 0.5)
                     yield RetryEvent(message="Request timed out", attempt=attempt + 1, delay=delay)
                     await asyncio.sleep(delay)
                     continue
+                stream_phase = _StreamPhase.FAILED
                 yield ErrorEvent(message="Request timed out")
                 return
             except httpx.RequestError as exc:
-                if attempt < max_retries and not stream_started:
+                if attempt < max_retries and stream_phase == _StreamPhase.CONNECTING:
                     delay = base_delay * (2**attempt) + random.uniform(0, 0.5)
                     yield RetryEvent(message=f"Connection error: {exc}", attempt=attempt + 1, delay=delay)
                     await asyncio.sleep(delay)
                     continue
+                stream_phase = _StreamPhase.FAILED
                 yield ErrorEvent(message=f"Connection error: {exc}")
                 return
             except Exception as unexpected_error:
@@ -1210,6 +1240,7 @@ class LLMClient:
                 return
 
             turn_accumulator = _TurnAccumulator()
+            emitted_visible_output = False
 
             try:
                 async for event in self._stream_raw(provider_context, payload):
@@ -1222,11 +1253,16 @@ class LLMClient:
                     if isinstance(event, ErrorEvent):
                         yield event
                         return
+                    if isinstance(event, (TextDeltaEvent, ReasoningDeltaEvent)) and event.delta:
+                        emitted_visible_output = True
                     if isinstance(event, UsageEvent) and visual_tokens_saved:
                         event = replace(event, visual_tokens_saved=visual_tokens_saved)
                     yield event
 
             except Exception as stream_error:
+                if emitted_visible_output:
+                    yield ErrorEvent(message=f"Chat streaming failed mid-response: {stream_error!s}")
+                    return
                 retry_count += 1
                 if retry_count <= max_retries:
                     delay = 1.0 * (2**retry_count) + random.uniform(0, 0.2)

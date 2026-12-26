@@ -50,7 +50,7 @@ class FakeContext:
         self.token_count = 1000
         self.messages: list[dict] = []
 
-    def append_user(self, text: str) -> None:
+    def append_user(self, text: str, images=None) -> None:
         self.messages.append({"role": "user", "content": text})
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import json
@@ -106,6 +107,7 @@ class CodeWriterHandler:
         self._llm_client = llm_client
         self._dedicated_llm_client: LLMClient | None = None
         self._owned_llm_clients: set[LLMClient] = set()
+        self._retired_close_tasks: set[asyncio.Task[None]] = set()
         self._tool_registry = tool_registry
         self._tool_executor = tool_executor
         self._config = config
@@ -147,16 +149,40 @@ class CodeWriterHandler:
         self._owned_llm_clients.add(self._llm_client)
         return self._llm_client
 
+    def update_runtime(self, llm_client: LLMClient, config: DendrophisConfig) -> None:
+        """Refresh shared runtime references and retire any dedicated client cleanly."""
+        self._llm_client = llm_client
+        self._config = config
+        old_dedicated = self._dedicated_llm_client
+        self._dedicated_llm_client = None
+        if old_dedicated is None:
+            return
+        self._owned_llm_clients.add(old_dedicated)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        close_task = running_loop.create_task(self._close_retired_client(old_dedicated))
+        self._retired_close_tasks.add(close_task)
+        close_task.add_done_callback(self._retired_close_tasks.discard)
+
+    async def _close_retired_client(self, retired_client: LLMClient) -> None:
+        self._owned_llm_clients.discard(retired_client)
+        with contextlib.suppress(Exception):
+            await retired_client.aclose()
+
     async def aclose(self) -> None:
         """Close LLM clients this handler created itself."""
-        for client in self._owned_llm_clients:
+        clients_to_close = list(self._owned_llm_clients)
+        self._owned_llm_clients.clear()
+        closed_set = set(clients_to_close)
+        if self._dedicated_llm_client in closed_set:
+            self._dedicated_llm_client = None
+        if self._llm_client in closed_set:
+            self._llm_client = None
+        for client in clients_to_close:
             with contextlib.suppress(Exception):
                 await client.aclose()
-        if self._dedicated_llm_client in self._owned_llm_clients:
-            self._dedicated_llm_client = None
-        if self._llm_client in self._owned_llm_clients:
-            self._llm_client = None
-        self._owned_llm_clients.clear()
 
     @property
     def tool_registry(self) -> ToolRegistry:
@@ -215,6 +241,8 @@ class CodeWriterHandler:
         max_iterations = 20
         iteration = 0
         final_summary: str = ""
+        consecutive_tool_errors = 0
+        max_consecutive_tool_errors = 5
 
         try:
             while iteration < max_iterations:
@@ -228,6 +256,13 @@ class CodeWriterHandler:
                     break
 
                 tool_results = await self._execute_tool_calls(turn.tool_calls, context_manager)
+
+                # Extract same-turn changes before handling clarify so edits made
+                # alongside a clarification request are never silently dropped.
+                for tool_result in tool_results:
+                    change_information = self._extract_change_info(tool_result)
+                    if change_information is not None:
+                        changes.append(change_information)
 
                 clarify_results = [tool_result for tool_result in tool_results if tool_result.name == "clarify"]
                 if clarify_results:
@@ -248,9 +283,24 @@ class CodeWriterHandler:
                     )
 
                 for tool_result in tool_results:
-                    change_information = self._extract_change_info(tool_result)
-                    if change_information is not None:
-                        changes.append(change_information)
+                    if self._is_tool_error(tool_result):
+                        consecutive_tool_errors += 1
+                    else:
+                        consecutive_tool_errors = 0
+
+                if consecutive_tool_errors >= max_consecutive_tool_errors:
+                    self._logger.warning(
+                        "[CODE-WRITER] Stopping after %d consecutive tool errors", consecutive_tool_errors
+                    )
+                    return SubagentResponse(
+                        agent="code-writer",
+                        task_id=request.task_id,
+                        status="failure",
+                        result={
+                            "changes": changes,
+                            "error": f"Stopped after {consecutive_tool_errors} consecutive tool errors.",
+                        },
+                    )
 
             if iteration >= max_iterations and not final_summary:
                 self._logger.warning("[CODE-WRITER] Hit max iterations (%d)", max_iterations)

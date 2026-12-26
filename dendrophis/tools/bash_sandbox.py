@@ -174,6 +174,28 @@ _RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_VALUE_FLAGS = {"-u", "--unset", "-C", "--chdir"}
 _XARGS_VALUE_FLAGS = {"-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-R", "-J"}
+_MAX_SIMULATION_DEPTH = 16
+
+
+class _QuoteState(StrEnum):
+    NORMAL = "normal"
+    SINGLE = "single"
+    DOUBLE = "double"
+
+
+def _step_quote_state(text: str, cursor: int, quote_state: _QuoteState) -> tuple[_QuoteState, int, bool]:
+    """Advance past a backslash escape or quote toggle, returning (state, next_cursor, consumed)."""
+    char = text[cursor]
+    if char == "\\" and quote_state is not _QuoteState.SINGLE and cursor + 1 < len(text):
+        return quote_state, cursor + 2, True
+    if char == "'" and quote_state is not _QuoteState.DOUBLE:
+        next_state = _QuoteState.NORMAL if quote_state is _QuoteState.SINGLE else _QuoteState.SINGLE
+        return next_state, cursor + 1, True
+    if char == '"' and quote_state is not _QuoteState.SINGLE:
+        next_state = _QuoteState.NORMAL if quote_state is _QuoteState.DOUBLE else _QuoteState.DOUBLE
+        return next_state, cursor + 1, True
+    return quote_state, cursor, False
+
 
 # Passthrough wrappers and the flags on each wrapper that consume the following argument.
 _DELEGATION_CMDS: dict[str, set[str]] = {
@@ -253,7 +275,11 @@ class BashSandbox:
 
     # -- Top-level -----------------------------------------------------------
 
-    def _simulate_str(self, command: str, result: SimResult) -> None:
+    def _simulate_str(self, command: str, result: SimResult, depth: int = 0) -> None:
+        if depth >= _MAX_SIMULATION_DEPTH:
+            result.flag(f"command nesting exceeded maximum depth ({_MAX_SIMULATION_DEPTH})")
+            return
+
         if _FORK_BOMB.search(command):
             result.add(ForkBombEffect(command=command))
             result.flag("fork bomb")
@@ -269,9 +295,13 @@ class BashSandbox:
         command = self._normalise_backticks(command)
 
         for segment in self._split_operators(command):
-            self._simulate_segment(segment, result)
+            self._simulate_segment(segment, result, depth=depth)
 
-    def _simulate_segment(self, segment: str, result: SimResult) -> None:
+    def _simulate_segment(self, segment: str, result: SimResult, depth: int = 0) -> None:
+        if depth >= _MAX_SIMULATION_DEPTH:
+            result.flag(f"command nesting exceeded maximum depth ({_MAX_SIMULATION_DEPTH})")
+            return
+
         segment = segment.strip()
         if not segment:
             return
@@ -288,13 +318,13 @@ class BashSandbox:
                             result.add(FileWriteEffect(command=segment, path=redirect_target, truncate=is_truncate))
                 inner_stripped = inner_body.strip()
                 if inner_stripped:
-                    self._simulate_str(inner_stripped, result)
+                    self._simulate_str(inner_stripped, result, depth=depth + 1)
                 return
 
         # Extract and recurse into all substitution forms before tokenising
         for inner_sub in self._extract_substitutions(segment):
             inner_result = SimResult()
-            self._simulate_str(inner_sub, inner_result)
+            self._simulate_str(inner_sub, inner_result, depth=depth + 1)
             shell_effect = ShellExecutionEffect(command=inner_sub, inner_effects=inner_result.effects)
             result.add(shell_effect)
             if inner_result.dangerous:
@@ -334,7 +364,7 @@ class BashSandbox:
         if cmd in _DELEGATION_CMDS:
             rest_tokens = self._unwrap_delegation(cmd, tokens[1:])
             if rest_tokens:
-                self._simulate_segment(shlex.join(rest_tokens), result)
+                self._simulate_segment(shlex.join(rest_tokens), result, depth=depth + 1)
             return
 
         # bash/sh/zsh -c "..." (including combined short flags like -lc, -ec, -xc)
@@ -344,7 +374,7 @@ class BashSandbox:
                 script_index = c_flag_index + 2
                 if script_index < len(tokens):
                     inner_result = SimResult()
-                    self._simulate_str(tokens[script_index], inner_result)
+                    self._simulate_str(tokens[script_index], inner_result, depth=depth + 1)
                     result.add(ShellExecutionEffect(command=segment, inner_effects=inner_result.effects))
                     if inner_result.dangerous:
                         result.flag(f"dangerous shell -c: {inner_result.reason}")
@@ -355,7 +385,7 @@ class BashSandbox:
         if cmd in ("eval", "exec"):
             inner_cmd = shlex.join(tokens[1:])
             inner_result = SimResult()
-            self._simulate_str(inner_cmd, inner_result)
+            self._simulate_str(inner_cmd, inner_result, depth=depth + 1)
             result.add(ShellExecutionEffect(command=segment, inner_effects=inner_result.effects))
             if inner_result.dangerous:
                 result.flag(f"dangerous {cmd}: {inner_result.reason}")
@@ -405,9 +435,9 @@ class BashSandbox:
                 combined_split = split_string_arg
                 if rest_tokens:
                     combined_split = f"{split_string_arg} {shlex.join(rest_tokens)}"
-                self._simulate_str(combined_split, result)
+                self._simulate_str(combined_split, result, depth=depth + 1)
             elif rest_tokens:
-                self._simulate_segment(shlex.join(rest_tokens), result)
+                self._simulate_segment(shlex.join(rest_tokens), result, depth=depth + 1)
             else:
                 # Bare `env` prints the whole environment.
                 result.add(EnvironmentEffect(command=segment, variables={"*": ""}))
@@ -425,7 +455,7 @@ class BashSandbox:
             result.add(EnvironmentEffect(command=segment, variables=export_vars))
             return
 
-        self._handle_leaf(cmd, tokens, segment, result)
+        self._handle_leaf(cmd, tokens, segment, result, depth=depth)
 
     @staticmethod
     def _unwrap_delegation(wrapper_cmd: str, args: list[str]) -> list[str]:
@@ -451,7 +481,7 @@ class BashSandbox:
 
     # -- Leaf handlers -------------------------------------------------------
 
-    def _handle_leaf(self, cmd: str, tokens: list[str], raw: str, result: SimResult) -> None:
+    def _handle_leaf(self, cmd: str, tokens: list[str], raw: str, result: SimResult, depth: int = 0) -> None:
         if cmd in ("rm", "rmdir", "unlink"):
             combined_flags = "".join(
                 token_item.lstrip("-") for token_item in tokens[1:] if token_item.startswith("-") and token_item != "--"
@@ -560,7 +590,7 @@ class BashSandbox:
                             exec_tokens.append(tokens[token_cursor])
                             token_cursor += 1
                         if exec_tokens:
-                            self._simulate_segment(shlex.join(exec_tokens), result)
+                            self._simulate_segment(shlex.join(exec_tokens), result, depth=depth + 1)
                     token_cursor += 1
                 if not has_mutating_or_exec:
                     targets = [token_item for token_item in tokens[1:] if not token_item.startswith("-")]
@@ -579,7 +609,7 @@ class BashSandbox:
         elif cmd == "xargs":
             rest_tokens = self._skip_value_flags(tokens[1:], _XARGS_VALUE_FLAGS)
             if rest_tokens:
-                self._simulate_segment(shlex.join(rest_tokens), result)
+                self._simulate_segment(shlex.join(rest_tokens), result, depth=depth + 1)
 
         elif cmd in ("chmod", "chown", "chgrp"):
             flag_tokens = [token_item for token_item in tokens[1:] if token_item.startswith("-")]
@@ -683,7 +713,7 @@ class BashSandbox:
         else:
             result.add(UnknownCommandEffect(command=raw))
 
-    def _handle_uv(self, cmd: str, args: list[str], raw: str, result: SimResult) -> None:
+    def _handle_uv(self, cmd: str, args: list[str], raw: str, result: SimResult, depth: int = 0) -> None:
         """Dispatch uv/uvx: `run`/`tool run`/uvx delegate to an inner command;
         only dependency-mutating subcommands are package operations."""
         rest = self._skip_value_flags(args, _UV_VALUE_FLAGS)
@@ -693,20 +723,20 @@ class BashSandbox:
 
         if cmd == "uvx":
             # uvx is shorthand for `uv tool run`: fetch a package entrypoint and execute it.
-            self._simulate_segment(shlex.join(rest), result)
+            self._simulate_segment(shlex.join(rest), result, depth=depth + 1)
             return
 
         subcommand = rest[0]
         if subcommand == "run":
             delegated = self._skip_value_flags(rest[1:], _UV_VALUE_FLAGS)
             if delegated:
-                self._simulate_segment(shlex.join(delegated), result)
+                self._simulate_segment(shlex.join(delegated), result, depth=depth + 1)
             return
         if subcommand == "tool" and len(rest) > 1:
             if rest[1] == "run":
                 delegated = self._skip_value_flags(rest[2:], _UV_VALUE_FLAGS)
                 if delegated:
-                    self._simulate_segment(shlex.join(delegated), result)
+                    self._simulate_segment(shlex.join(delegated), result, depth=depth + 1)
                 return
             if rest[1] in _UV_TOOL_MUTATING_VERBS:
                 packages = [token_item for token_item in rest[2:] if not token_item.startswith("-")]
@@ -714,7 +744,7 @@ class BashSandbox:
                 return
         if subcommand == "pip":
             # `uv pip` mirrors the pip CLI; delegate so pip verbs classify properly.
-            self._simulate_segment(shlex.join(["pip", *rest[1:]]), result)
+            self._simulate_segment(shlex.join(["pip", *rest[1:]]), result, depth=depth + 1)
             return
         if subcommand in _PACKAGE_MANAGERS["uv"]:
             packages = [token_item for token_item in rest[1:] if not token_item.startswith("-")]
@@ -799,27 +829,23 @@ class BashSandbox:
         """Extract balanced (...) or {...} group starting at index 0, respecting quotes."""
         if not text or text[0] != open_char:
             return None, 0
-        depth = 1
+        group_depth = 1
         cursor = 1
-        in_single = False
-        in_double = False
+        quote_state = _QuoteState.NORMAL
         text_len = len(text)
-        while cursor < text_len and depth > 0:
-            char = text[cursor]
-            if char == "\\" and not in_single and cursor + 1 < text_len:
-                cursor += 2
+        while cursor < text_len and group_depth > 0:
+            quote_state, next_cursor, consumed = _step_quote_state(text, cursor, quote_state)
+            if consumed:
+                cursor = next_cursor
                 continue
-            if char == "'" and not in_double:
-                in_single = not in_single
-            elif char == '"' and not in_single:
-                in_double = not in_double
-            elif not in_single and not in_double:
+            char = text[cursor]
+            if quote_state is _QuoteState.NORMAL:
                 if char == open_char:
-                    depth += 1
+                    group_depth += 1
                 elif char == close_char:
-                    depth -= 1
+                    group_depth -= 1
             cursor += 1
-        if depth == 0:
+        if group_depth == 0:
             return text[1 : cursor - 1], cursor
         return None, 0
 
@@ -860,43 +886,46 @@ class BashSandbox:
 
     @staticmethod
     def _extract_output_redirections(segment: str) -> list[tuple[str, bool]]:
-        """Return (target_path, truncate) pairs for unquoted >, >>, &>, 2> redirections."""
+        """Return (target_path, truncate) pairs for top-level unquoted >, >>, &>, 2> redirections."""
         redirections: list[tuple[str, bool]] = []
         cursor = 0
-        in_single = False
-        in_double = False
+        paren_depth = 0
+        quote_state = _QuoteState.NORMAL
         text_len = len(segment)
 
         while cursor < text_len:
+            quote_state, next_cursor, consumed = _step_quote_state(segment, cursor, quote_state)
+            if consumed:
+                cursor = next_cursor
+                continue
             char = segment[cursor]
-            if char == "\\" and not in_single and cursor + 1 < text_len:
-                cursor += 2
-                continue
-            if char == "'" and not in_double:
-                in_single = not in_single
-                cursor += 1
-                continue
-            if char == '"' and not in_single:
-                in_double = not in_double
-                cursor += 1
-                continue
-            if not in_single and not in_double and char == ">":
-                # Ignore process substitution >(...)
-                if cursor + 1 < text_len and segment[cursor + 1] == "(":
+            if quote_state is _QuoteState.NORMAL:
+                # Ignore process substitution >(...) while tracking paren nesting depth.
+                if char == ">" and cursor + 1 < text_len and segment[cursor + 1] == "(":
+                    paren_depth += 1
                     cursor += 2
                     continue
-                is_append = cursor + 1 < text_len and segment[cursor + 1] == ">"
-                target_start = cursor + (2 if is_append else 1)
-                while target_start < text_len and segment[target_start] in (" ", "\t"):
-                    target_start += 1
-                target_end = target_start
-                while target_end < text_len and segment[target_end] not in (" ", "\t", ";", "|", "&", "\n", ")"):
-                    target_end += 1
-                target_token = segment[target_start:target_end].strip("'\"")
-                if target_token:
-                    redirections.append((target_token, not is_append))
-                cursor = target_end
-                continue
+                if char == "(":
+                    paren_depth += 1
+                    cursor += 1
+                    continue
+                if char == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                    cursor += 1
+                    continue
+                if char == ">" and paren_depth == 0:
+                    is_append = cursor + 1 < text_len and segment[cursor + 1] == ">"
+                    target_start = cursor + (2 if is_append else 1)
+                    while target_start < text_len and segment[target_start] in (" ", "\t"):
+                        target_start += 1
+                    target_end = target_start
+                    while target_end < text_len and segment[target_end] not in (" ", "\t", ";", "|", "&", "\n", ")"):
+                        target_end += 1
+                    target_token = segment[target_start:target_end].strip("'\"")
+                    if target_token:
+                        redirections.append((target_token, not is_append))
+                    cursor = target_end
+                    continue
             cursor += 1
         return redirections
 
@@ -904,47 +933,66 @@ class BashSandbox:
         """Extract all $(...), <(...), >(...) substitution contents outside single quotes."""
         results: list[str] = []
         cursor = 0
-        in_single = False
-        in_double = False
+        quote_state = _QuoteState.NORMAL
         while cursor < len(text):
+            quote_state, next_cursor, consumed = _step_quote_state(text, cursor, quote_state)
+            if consumed:
+                cursor = next_cursor
+                continue
             char = text[cursor]
-            if char == "\\" and not in_single and cursor + 1 < len(text):
-                cursor += 2
-                continue
-            if char == "'" and not in_double:
-                in_single = not in_single
-                cursor += 1
-                continue
-            if char == '"' and not in_single:
-                in_double = not in_double
-                cursor += 1
-                continue
-            if not in_single and char in ("$", "<", ">") and cursor + 1 < len(text) and text[cursor + 1] == "(":
-                inner, consumed = self._extract_parens(text, cursor + 1)
+            if quote_state is not _QuoteState.SINGLE and char == "$" and text[cursor : cursor + 3] == "$((":
+                arith_outer, consumed_len = self._extract_parens(text, cursor + 1)
+                if arith_outer is not None and arith_outer.startswith("(") and arith_outer.endswith(")"):
+                    # Arithmetic expansion $(( ... )) is not a shell command; still inspect
+                    # any command substitutions nested inside it.
+                    results.extend(self._extract_substitutions(arith_outer[1:-1]))
+                    cursor += 1 + consumed_len
+                    continue
+            if (
+                quote_state is not _QuoteState.SINGLE
+                and char in ("$", "<", ">")
+                and cursor + 1 < len(text)
+                and text[cursor + 1] == "("
+            ):
+                inner, consumed_len = self._extract_parens(text, cursor + 1)
                 if inner is not None:
                     # Only emit top-level substitutions; _simulate_str recurses into each inner command once.
                     results.append(inner)
-                    cursor += consumed
+                    cursor += 1 + consumed_len
                     continue
             cursor += 1
         return results
 
     def _extract_parens(self, text: str, start: int) -> tuple[str | None, int]:
-        """Extract content of balanced parens starting at `start` (the opening paren index)."""
+        """Extract content of balanced parens starting at `start`, respecting quotes and nested `$(...)`."""
         if start >= len(text) or text[start] != "(":
             return None, 0
-        depth = 1
+        paren_depth = 1
         scan_index = start + 1
-        while scan_index < len(text) and depth > 0:
-            if text[scan_index] == "\\" and scan_index + 1 < len(text):
-                scan_index += 2
+        quote_state = _QuoteState.NORMAL
+        text_len = len(text)
+        while scan_index < text_len and paren_depth > 0:
+            if (
+                quote_state is _QuoteState.DOUBLE
+                and text[scan_index] == "$"
+                and scan_index + 1 < text_len
+                and text[scan_index + 1] == "("
+            ):
+                _nested_inner, nested_consumed = self._extract_parens(text, scan_index + 1)
+                if nested_consumed > 0:
+                    scan_index += 1 + nested_consumed
+                    continue
+            quote_state, next_index, consumed = _step_quote_state(text, scan_index, quote_state)
+            if consumed:
+                scan_index = next_index
                 continue
-            if text[scan_index] == "(":
-                depth += 1
-            elif text[scan_index] == ")":
-                depth -= 1
+            if quote_state is _QuoteState.NORMAL:
+                if text[scan_index] == "(":
+                    paren_depth += 1
+                elif text[scan_index] == ")":
+                    paren_depth -= 1
             scan_index += 1
-        if depth == 0:
+        if paren_depth == 0:
             return text[start + 1 : scan_index - 1], scan_index - start
         return None, 0
 
@@ -952,29 +1000,23 @@ class BashSandbox:
         """Replace unquoted/double-quoted `cmd` with $(cmd), leaving single-quoted literals untouched."""
         result: list[str] = []
         cursor = 0
-        in_single = False
-        in_double = False
+        quote_state = _QuoteState.NORMAL
         while cursor < len(command):
+            quote_state, next_cursor, consumed = _step_quote_state(command, cursor, quote_state)
+            if consumed:
+                result.append(command[cursor:next_cursor])
+                cursor = next_cursor
+                continue
             char = command[cursor]
-            if char == "\\" and not in_single and cursor + 1 < len(command):
-                result.append(command[cursor : cursor + 2])
-                cursor += 2
-                continue
-            if char == "'" and not in_double:
-                in_single = not in_single
-                result.append(char)
-                cursor += 1
-                continue
-            if char == '"' and not in_single:
-                in_double = not in_double
-                result.append(char)
-                cursor += 1
-                continue
-            if char == "`" and not in_single:
+            if char == "`" and quote_state is not _QuoteState.SINGLE:
                 end_index = cursor + 1
-                while end_index < len(command) and command[end_index] != "`":
-                    if command[end_index] == "\\" and end_index + 1 < len(command):
-                        end_index += 2
+                inner_quote = _QuoteState.NORMAL
+                while end_index < len(command):
+                    if inner_quote is _QuoteState.NORMAL and command[end_index] == "`":
+                        break
+                    inner_quote, next_end_index, inner_consumed = _step_quote_state(command, end_index, inner_quote)
+                    if inner_consumed:
+                        end_index = next_end_index
                         continue
                     end_index += 1
                 if end_index < len(command):
@@ -989,36 +1031,42 @@ class BashSandbox:
     # -- Operator splitting --------------------------------------------------
 
     def _split_operators(self, command: str) -> list[str]:
-        """Split on ;, &&, ||, |, &, newlines — respecting quotes, escapes, and paren depth."""
+        """Split on ;, &&, ||, |, &, newlines — respecting quotes, escapes, and matched delimiters."""
         segments: list[str] = []
         current: list[str] = []
         cursor = 0
-        depth = 0
-        in_single = False
-        in_double = False
+        delimiter_stack: list[str] = []
+        quote_state = _QuoteState.NORMAL
 
         while cursor < len(command):
-            char = command[cursor]
-
-            if char == "\\" and not in_single and cursor + 1 < len(command):
-                current.append(command[cursor : cursor + 2])
-                cursor += 2
+            quote_state, next_cursor, consumed = _step_quote_state(command, cursor, quote_state)
+            if consumed:
+                current.append(command[cursor:next_cursor])
+                cursor = next_cursor
                 continue
-            if char == "'" and not in_double:
-                in_single = not in_single
+
+            char = command[cursor]
+            if quote_state is not _QuoteState.NORMAL:
                 current.append(char)
-            elif char == '"' and not in_single:
-                in_double = not in_double
+            elif char == "(":
+                delimiter_stack.append(")")
                 current.append(char)
-            elif in_single or in_double:
-                current.append(char)
-            elif char in ("(", "{"):
-                depth += 1
+            elif char == "{":
+                prev_char = command[cursor - 1] if cursor > 0 else ""
+                next_char = command[cursor + 1] if cursor + 1 < len(command) else ""
+                before_stripped = "".join(current).strip()
+                is_param_expansion = prev_char == "$"
+                is_brace_group = (not before_stripped or before_stripped.endswith("(")) and (
+                    next_char == "" or next_char in (" ", "\t", "\n", ";")
+                )
+                if is_param_expansion or is_brace_group:
+                    delimiter_stack.append("}")
                 current.append(char)
             elif char in (")", "}"):
-                depth = max(0, depth - 1)
+                if delimiter_stack and delimiter_stack[-1] == char:
+                    delimiter_stack.pop()
                 current.append(char)
-            elif depth == 0:
+            elif not delimiter_stack:
                 ahead = command[cursor : cursor + 2]
                 prev_char = command[cursor - 1] if cursor > 0 else ""
                 if char in ("\n", ";"):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import logging
 import os
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events.protocol import IEventBus
 from dendrophis.events.types import McpSyncCompletedEvent
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.mini_mcp import MiniMCPClient, connect_server
+from dendrophis.tools.mini_mcp import MCPError, MiniMCPClient, connect_server
 from dendrophis.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,15 @@ class MCPTool(BaseTool):
         return await self._manager.execute_tool(self._server_name, self._name, kwargs)
 
 
+class _ServerState(enum.Enum):
+    """Explicit lifecycle state for one configured MCP server."""
+
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    READY = "ready"
+    FAILED = "failed"
+
+
 class MCPManager:
     """Manages connections to multiple MCP servers and registers their tools."""
 
@@ -97,6 +107,7 @@ class MCPManager:
         # tests; session UI consumers get the event via SessionFactory.
         self._event_bus = event_bus
         self._sessions: dict[str, MiniMCPClient] = {}
+        self._server_states: dict[str, _ServerState] = {}
         self._connecting_servers: set[str] = set()
         self._connect_tasks: dict[str, asyncio.Task[None]] = {}
         self._tasks: list[asyncio.Task[None]] = []
@@ -116,12 +127,12 @@ class MCPManager:
             logger.info("[MCP] %s", message)
 
     def is_server_connected(self, server_name: str) -> bool:
-        """Return whether a named server currently has a live client session.
+        """Return whether a named server has finished connecting and listing tools.
 
         Public accessor so UI consumers (e.g. McpStatusPanel) do not reach
-        into the private ``_sessions`` mapping.
+        into private mappings or see half-initialized sessions mid-handshake.
         """
-        return server_name in self._sessions
+        return server_name in self._sessions and server_name not in self._connecting_servers
 
     def _publish_sync_completed(self, success: bool, error: str | None = None) -> None:
         """Publish McpSyncCompletedEvent describing the post-sync state."""
@@ -170,9 +181,14 @@ class MCPManager:
         # self-cancels once every connect settles (or when it is cancelled),
         # so it never keeps the process alive.
         if self._tasks and self._event_bus is not None:
-            self._spawn_sync_reporter(list(self._tasks))
+            self._spawn_sync_reporter(list(self._tasks), batch_server_names=set(self._connect_tasks.keys()))
 
-    def _spawn_sync_reporter(self, connect_tasks: list[asyncio.Task]) -> None:
+    def _spawn_sync_reporter(
+        self,
+        connect_tasks: list[asyncio.Task],
+        *,
+        batch_server_names: set[str] | None = None,
+    ) -> None:
         """Publish McpSyncCompletedEvent once the given connect tasks settle."""
         if self._sync_reporter_task is not None and not self._sync_reporter_task.done():
             self._sync_reporter_task.cancel()
@@ -183,8 +199,17 @@ class MCPManager:
             except asyncio.CancelledError:
                 # Shutdown/cancel: nothing left to report.
                 return
-            if self._connect_errors:
-                first_name, first_error = next(iter(self._connect_errors.items()))
+            scoped_errors = (
+                {
+                    server_name: error_text
+                    for server_name, error_text in self._connect_errors.items()
+                    if server_name in batch_server_names
+                }
+                if batch_server_names is not None
+                else self._connect_errors
+            )
+            if scoped_errors:
+                first_name, first_error = next(iter(scoped_errors.items()))
                 self._publish_sync_completed(success=False, error=f"{first_name}: {first_error}")
             else:
                 self._publish_sync_completed(success=True)
@@ -198,6 +223,7 @@ class MCPManager:
 
     async def _connect_server(self, name: str, cfg: Any) -> None:
         self._connecting_servers.add(name)
+        self._server_states[name] = _ServerState.CONNECTING
         self._launch_configs[name] = self._launch_config_tuple(cfg)
         try:
             if cfg.url:
@@ -220,13 +246,17 @@ class MCPManager:
             except Exception as error:
                 self.log(f"Failed to connect to MCP server '{name}': {error}")
                 self._connect_errors[name] = str(error)
+                self._server_states[name] = _ServerState.FAILED
                 self._launch_configs.pop(name, None)
                 return
 
             previous_client = self._sessions.get(name)
             if previous_client is not None and previous_client is not client:
                 with contextlib.suppress(BaseException):
-                    await previous_client._connection.close()
+                    if isinstance(previous_client, MiniMCPClient):
+                        await previous_client.close()
+                    else:
+                        await previous_client._connection.close()
 
             self._sessions[name] = client
             self._launch_configs[name] = self._launch_config_tuple(cfg)
@@ -237,6 +267,7 @@ class MCPManager:
                 self.log(f"Failed to list tools from MCP server '{name}': {error}")
                 self._connect_errors[name] = str(error)
                 await self._cleanup_server(name)
+                self._server_states[name] = _ServerState.FAILED
                 return
 
             self.log(f"Discovered tools from '{name}': {[tool['name'] for tool in tools]}")
@@ -248,8 +279,13 @@ class MCPManager:
                     server_name=name,
                     manager=self,
                 )
+                existing_tool = self.tool_registry.get(tool.name) or self.tool_registry._disabled_tools.get(tool.name)
+                if existing_tool is not None and not isinstance(existing_tool, MCPTool):
+                    self.log(f"Skipping MCP tool '{tool.name}' from '{name}': collides with built-in tool")
+                    continue
                 self.tool_registry.add(tool)
                 self.log(f"Registered MCP tool '{mcp_tool['name']}' from '{name}'")
+            self._server_states[name] = _ServerState.READY
         finally:
             self._connecting_servers.discard(name)
             current_task = asyncio.current_task()
@@ -275,6 +311,11 @@ class MCPManager:
                 f"MCP tool '{tool_name}' on server '{server_name}' "
                 f"did not respond within {self._EXECUTE_TIMEOUT_SECONDS:.0f}s."
             ) from None
+        except MCPError as mcp_error:
+            error_lower = str(mcp_error).lower()
+            if "closed" in error_lower or "not running" in error_lower:
+                await self._cleanup_server(server_name)
+            raise RuntimeError(f"MCP tool '{tool_name}' on server '{server_name}' failed: {mcp_error}") from mcp_error
         except Exception as error:
             raise RuntimeError(f"MCP tool '{tool_name}' on server '{server_name}' failed: {error}") from error
 
@@ -282,9 +323,13 @@ class MCPManager:
 
     async def _cleanup_server(self, name: str) -> None:
         client = self._sessions.pop(name, None)
+        self._server_states[name] = _ServerState.DISCONNECTED
         if client is not None:
             try:
-                await client._connection.close()
+                if isinstance(client, MiniMCPClient):
+                    await client.close()
+                else:
+                    await client._connection.close()
             except BaseException as error:
                 self.log(f"Error closing connection for '{name}': {error}")
 
@@ -343,17 +388,24 @@ class MCPManager:
                 self._connect_errors.pop(error_server_name, None)
 
         new_tasks: list[asyncio.Task[None]] = []
+        new_server_names: set[str] = set()
         for name, cfg in self.config.mcp_servers.items():
-            if cfg.enabled and name not in self._sessions and name not in self._connecting_servers:
+            if (
+                cfg.enabled
+                and name not in self._sessions
+                and name not in self._connecting_servers
+                and name not in self._connect_tasks
+            ):
                 self._connect_errors.pop(name, None)
                 task = asyncio.create_task(self._connect_server(name, cfg))
                 self._connect_tasks[name] = task
                 self._tasks.append(task)
                 new_tasks.append(task)
+                new_server_names.add(name)
 
         if self._event_bus is not None:
             if new_tasks:
-                self._spawn_sync_reporter(new_tasks)
+                self._spawn_sync_reporter(new_tasks, batch_server_names=new_server_names)
             else:
                 if self._sync_reporter_task is not None and not self._sync_reporter_task.done():
                     self._sync_reporter_task.cancel()
@@ -382,4 +434,8 @@ class MCPManager:
         active_server_names = list(self._sessions.keys())
         if active_server_names:
             await asyncio.gather(*(self._cleanup_server(name) for name in active_server_names), return_exceptions=True)
+        self._connect_errors.clear()
+        self._connecting_servers.clear()
+        self._launch_configs.clear()
+        self._server_states.clear()
         self.log("All MCP servers closed.")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import json
 import logging
 import re
@@ -172,6 +173,27 @@ def _is_truncated_tool_call_error(message: str) -> bool:
     return any(marker in lowered for marker in _TRUNCATED_TOOL_CALL_MARKERS)
 
 
+class TurnState(enum.Enum):
+    """Explicit lifecycle state for ChatOrchestrator turn execution."""
+
+    IDLE = "idle"
+    STREAMING = "streaming"
+    CANCELLING = "cancelling"
+    CLOSED = "closed"
+
+
+@dataclass
+class _CompletionLoopState:
+    """Explicit state container for one _run_completion_loop execution."""
+
+    iteration: int = 0
+    consecutive_failures: int = 0
+    auto_compaction_failures: int = 0
+    continuation_nudges: int = 0
+    truncation_recoveries: int = 0
+    nudge_pending: bool = False
+
+
 @dataclass
 class ChatOrchestrator:
     """Orchestrates the chat session execution turn and LLM completion loops."""
@@ -196,7 +218,7 @@ class ChatOrchestrator:
     # Serializes turn-loop auto compaction against manual /compact so two
     # summarization passes never interleave over the same messages.
     compaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    _streaming: bool = False
+    _turn_state: TurnState = TurnState.IDLE
     # Monotonic timestamp of the last mid-turn StatsUpdatedEvent, so the
     # per-8-token TPS sampling can be time-throttled on very fast models
     # (400+ tok/s would otherwise emit ~50-60 stats events per second and
@@ -282,9 +304,34 @@ class ChatOrchestrator:
         self._record_surface(association)
         self.surfaced_memories.append((association.memory_id, summary))
 
+    @property
+    def _streaming(self) -> bool:
+        return self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING)
+
+    @_streaming.setter
+    def _streaming(self, value: bool) -> None:
+        with self.stream_lock:
+            if self._turn_state == TurnState.CLOSED:
+                return
+            self._turn_state = TurnState.STREAMING if value else TurnState.IDLE
+
     def is_streaming(self) -> bool:
         """Check if currently streaming."""
-        return self._streaming
+        with self.stream_lock:
+            return self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING)
+
+    def request_cancel(self) -> None:
+        """Request cooperative cancellation only when a turn is actively streaming."""
+        with self.stream_lock:
+            if self._turn_state == TurnState.STREAMING:
+                self._turn_state = TurnState.CANCELLING
+                self.cancel_flag.set()
+
+    def close(self) -> None:
+        """Transition orchestrator into terminal CLOSED state and signal cancellation."""
+        with self.stream_lock:
+            self._turn_state = TurnState.CLOSED
+            self.cancel_flag.set()
 
     def is_caching_enabled(self) -> bool:
         """Return True if caching is enabled in config and supported by active model."""
@@ -373,9 +420,9 @@ class ChatOrchestrator:
 
     async def _emit_stats_periodically(self) -> None:
         """Periodically emit stats events while streaming."""
-        while self._streaming:
+        while self.is_streaming():
             await asyncio.sleep(1.0)
-            if self._streaming:
+            if self.is_streaming():
                 self._emit(
                     StatsUpdatedEvent(
                         prompt_tokens=self.stats.prompt_tokens,
@@ -589,14 +636,39 @@ class ChatOrchestrator:
         quoted_skill_name = normalized_content[len("[System: Skill '") :].split("'", 1)[0]
         return quoted_skill_name in active_skill_names
 
-    async def send_message(self, text: str) -> None:
+    def _rollback_pending_nudge(self, loop_state: _CompletionLoopState) -> None:
+        """Pop the synthetic continuation nudge user message if one is still pending."""
+        if not loop_state.nudge_pending:
+            return
+        loop_state.nudge_pending = False
+        pop_user = getattr(self.context, "pop_last_user", None)
+        if callable(pop_user):
+            pop_user()
+        elif self.context.messages and self.context.messages[-1].get("role") == "user":
+            self.context.messages.pop()
+
+    async def send_message(self, text: str, images: tuple[str, ...] | list[str] = ()) -> None:
         """Send a user message and orchestrate response streaming and tool execution."""
-        if not text or not isinstance(text, str):
+        if not isinstance(text, str) or (not text and not images):
             self._emit(ErrorEvent(message="Message text must be a non-empty string"))
             return
 
+        # Gate both slash commands and normal turns under stream_lock so /skill
+        # or /stop can never mutate context/active_skills mid-stream.
+        is_slash_command = text.startswith("/")
+        with self.stream_lock:
+            if self._turn_state == TurnState.CLOSED:
+                self._emit(ErrorEvent(message="Session is closed"))
+                return
+            if self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING):
+                self._emit(ErrorEvent(message="Already streaming a response"))
+                return
+            if not is_slash_command:
+                self._turn_state = TurnState.STREAMING
+                self.cancel_flag.clear()
+
         # Handle slash commands for skills
-        if text.startswith("/"):
+        if is_slash_command:
             command_parts = text[1:].split()
             if not command_parts:
                 return
@@ -625,18 +697,12 @@ class ChatOrchestrator:
             self._emit(ErrorEvent(message=f"Unknown command: /{command_name}"))
             return
 
-        with self.stream_lock:
-            if self._streaming:
-                self._emit(ErrorEvent(message="Already streaming a response"))
-                return
-            self._streaming = True
-            self.cancel_flag.clear()
-
         try:
             try:
-                self.context.append_user(text)
+                self.context.append_user(text, images=images or None)
             except Exception as context_error:
                 self._emit(ErrorEvent(message=f"Failed to add message to context: {context_error!s}"))
+                self._emit(WaitingForInputEvent())
                 return
 
             try:
@@ -727,18 +793,17 @@ class ChatOrchestrator:
             # memories surfaced during an aborted turn are never graded against a later turn.
             self._verdict_cursor = len(self.surfaced_memories)
             with self.stream_lock:
-                self._streaming = False
+                if self._turn_state != TurnState.CLOSED:
+                    self.cancel_flag.clear()
+                    self._turn_state = TurnState.IDLE
 
     async def _run_completion_loop(self) -> None:
         """Orchestrate the turn loop: stream -> record -> execute tools -> repeat."""
         max_consecutive_failures = self.config.tools.max_consecutive_failures
-        consecutive_failures = 0
-        auto_compaction_failures = 0
-        continuation_nudges = 0
+        max_loop_iterations = max(1, int(getattr(self.config.tools, "max_loop_iterations", 100)))
         max_continuation_nudges = 2
-        truncation_recoveries = 0
         max_truncation_recoveries = 2
-        nudge_pending = False
+        loop_state = _CompletionLoopState()
         user_messages = [
             message["content"]
             for message in self.context.get_messages_for_api()
@@ -747,6 +812,12 @@ class ChatOrchestrator:
         if user_messages:
             self._emit(MessageSentEvent(message_text=user_messages[-1]))
         while not self.cancel_flag.is_set():
+            loop_state.iteration += 1
+            if loop_state.iteration > max_loop_iterations:
+                self._log(f"ERROR: Exceeded max loop iterations ({max_loop_iterations})")
+                self._emit(ErrorEvent(message=f"Exceeded maximum tool-loop iterations ({max_loop_iterations})"))
+                return
+
             # Refresh tool schemas per iteration so mid-turn MCP connects/reloads take effect.
             tools_schema = (
                 self.tool_registry.all_schema() if self.tool_registry and self.current_model_supports_tools() else None
@@ -765,15 +836,16 @@ class ChatOrchestrator:
                         )
                     )
 
-            # Auto-compaction: re-check at the top of every iteration, after the
-            # previous round of tool results was appended. The turn-level check
-            # alone misses long agentic turns where context grows past the
-            # threshold mid-loop. A breaker stops retrying within the same turn
-            # if compaction keeps failing (e.g. summary LLM error).
-            if self.context.needs_compaction() and auto_compaction_failures < 3:
+            # Auto-compaction: skip while a continuation nudge is pending so we
+            # never compact between the pre-nudge assistant turn and merge_last_turns().
+            if (
+                not loop_state.nudge_pending
+                and self.context.needs_compaction()
+                and loop_state.auto_compaction_failures < 3
+            ):
                 try:
                     await self.compact()
-                    auto_compaction_failures = 0
+                    loop_state.auto_compaction_failures = 0
                     self._emit(
                         ContextUpdatedEvent(
                             token_count=self.context.token_count,
@@ -782,10 +854,10 @@ class ChatOrchestrator:
                         )
                     )
                 except Exception as compaction_error:
-                    auto_compaction_failures += 1
+                    loop_state.auto_compaction_failures += 1
                     self._emit(ErrorEvent(message=f"Context compaction failed: {compaction_error!s}"))
 
-            self._log(f"_run_completion_loop consecutive_failures={consecutive_failures}")
+            self._log(f"_run_completion_loop consecutive_failures={loop_state.consecutive_failures}")
             turn: TurnResult | None = None
             truncated_tool_call_error: str | None = None
             partial_text: str = ""
@@ -797,6 +869,8 @@ class ChatOrchestrator:
                 enable_cache_control=self.is_caching_enabled() and self.config.caching.tier1_tool_definitions,
             ):
                 if self.cancel_flag.is_set():
+                    self._rollback_pending_nudge(loop_state)
+                    self.stats.record_segment()
                     if partial_text or partial_reasoning:
                         self._log(
                             f"Cancelling with partial response: "
@@ -852,13 +926,7 @@ class ChatOrchestrator:
                         )
                     )
                 elif isinstance(event, (AuthFailedEvent, ErrorEvent)):
-                    if nudge_pending:
-                        nudge_pending = False
-                        pop_user = getattr(self.context, "pop_last_user", None)
-                        if callable(pop_user):
-                            pop_user()
-                        elif self.context.messages and self.context.messages[-1].get("role") == "user":
-                            self.context.messages.pop()
+                    self._rollback_pending_nudge(loop_state)
                     self._emit(event)
                     if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
                         truncated_tool_call_error = event.message
@@ -872,17 +940,23 @@ class ChatOrchestrator:
             self.stats.record_segment()
 
             if turn is None:
-                if truncated_tool_call_error is not None and truncation_recoveries < max_truncation_recoveries:
+                if (
+                    truncated_tool_call_error is not None
+                    and loop_state.truncation_recoveries < max_truncation_recoveries
+                ):
                     # The server discarded a tool call that was cut off mid-envelope;
                     # nudge the model to retry instead of ending the turn dead.
-                    truncation_recoveries += 1
-                    self._log(f"Truncated tool call recovery #{truncation_recoveries}: {truncated_tool_call_error}")
+                    loop_state.truncation_recoveries += 1
+                    self._log(
+                        f"Truncated tool call recovery #{loop_state.truncation_recoveries}: {truncated_tool_call_error}"
+                    )
                     self.context.append_user(
                         "Your last tool call was cut off mid-stream and discarded by the server. "
                         "Retry it now; if it is a large edit, split it into smaller edits."
                     )
                     continue
                 return
+            loop_state.truncation_recoveries = 0
             self._log(f"Turn complete: finish_reason={turn.finish_reason}, tool_calls={len(turn.tool_calls)}")
             assistant_text = turn.text
             if turn.tool_calls:
@@ -893,9 +967,9 @@ class ChatOrchestrator:
             # If the previous turn was a nudge, collapse it now that we have the
             # post-nudge assistant turn (removes the nudge user message and merges
             # the two assistant turns into one).
-            if nudge_pending:
+            if loop_state.nudge_pending:
                 self.context.merge_last_turns()
-                nudge_pending = False
+                loop_state.nudge_pending = False
             is_tool_finish = bool(turn.tool_calls) and turn.finish_reason in ("tool_calls", "stop")
             if not is_tool_finish:
                 # Stall recovery: model stopped with text but no tool call, and the text
@@ -905,14 +979,14 @@ class ChatOrchestrator:
                     self.config.llm.continuation_nudge
                     and turn.finish_reason == "stop"
                     and not turn.tool_calls
-                    and continuation_nudges < max_continuation_nudges
+                    and loop_state.continuation_nudges < max_continuation_nudges
                     and self._signals_unfinished_intent(turn.text)
                 ):
-                    continuation_nudges += 1
-                    nudge_pending = True
+                    loop_state.continuation_nudges += 1
+                    loop_state.nudge_pending = True
                     self._log(
-                        f"Continuation nudge #{continuation_nudges}: model narrated intent without a tool call. "
-                        f"Tail: {turn.text[-120:]!r}"
+                        f"Continuation nudge #{loop_state.continuation_nudges}: "
+                        f"model narrated intent without a tool call. Tail: {turn.text[-120:]!r}"
                     )
                     self.context.append_user(
                         "You described an action but did not call a tool. "
@@ -920,7 +994,7 @@ class ChatOrchestrator:
                     )
                     continue
                 # Normal finish — reset the back-to-back nudge chain.
-                continuation_nudges = 0
+                loop_state.continuation_nudges = 0
                 self._log(f"Exiting: finish_reason={turn.finish_reason}, has_tools={bool(turn.tool_calls)}")
                 if turn.finish_reason == "length":
                     detail = " before producing any output" if not turn.text and not turn.tool_calls else ""
@@ -934,7 +1008,7 @@ class ChatOrchestrator:
                     )
                 return
             # Tool-call turn — a normal turn, so reset the back-to-back nudge chain.
-            continuation_nudges = 0
+            loop_state.continuation_nudges = 0
             self._log(f"Executing {len(turn.tool_calls)} tool calls")
             _tool_log("=== TOOL EXECUTION START ===", self.session_id)
             _tool_log(f"Session: {self.session_id}", self.session_id)
@@ -969,10 +1043,12 @@ class ChatOrchestrator:
             # Backfill any tool calls omitted by early cancellation so assistant.tool_calls
             # never remain orphaned in context.
             returned_call_ids = {result_item.tool_call_id for result_item in results}
+            cancelled_call_ids: set[str] = set()
             if len(returned_call_ids) < len(turn.tool_calls):
                 results = list(results)
                 for tool_call in turn.tool_calls:
                     if tool_call.id not in returned_call_ids:
+                        cancelled_call_ids.add(tool_call.id)
                         results.append(
                             ToolResult(
                                 tool_call_id=tool_call.id,
@@ -981,6 +1057,8 @@ class ChatOrchestrator:
                                 success=False,
                             )
                         )
+
+            was_cancelled = self.cancel_flag.is_set() or bool(cancelled_call_ids)
 
             def _did_result_fail(result_item: Any) -> bool:
                 # Duck-typed on purpose: test doubles may return SimpleNamespace results
@@ -991,12 +1069,13 @@ class ChatOrchestrator:
                 return is_tool_error(result_item.content)
 
             exceeded_failure_limit = False
-            if any(_did_result_fail(result_item) for result_item in results):
-                consecutive_failures += 1
-                if consecutive_failures > max_consecutive_failures:
-                    exceeded_failure_limit = True
-            else:
-                consecutive_failures = 0
+            if not was_cancelled:
+                if any(_did_result_fail(result_item) for result_item in results):
+                    loop_state.consecutive_failures += 1
+                    if loop_state.consecutive_failures > max_consecutive_failures:
+                        exceeded_failure_limit = True
+                else:
+                    loop_state.consecutive_failures = 0
 
             for result_item in results:
                 self._log(f"Tool result: {result_item.name}")
@@ -1021,6 +1100,9 @@ class ChatOrchestrator:
                         description = arguments_dict.get("description", "")
 
                 _tool_log("Emitting ToolResultEvent", self.session_id)
+                reported_failures = (
+                    0 if was_cancelled or not _did_result_fail(result_item) else loop_state.consecutive_failures
+                )
                 self._emit(
                     ToolResultEvent(
                         tool_call_id=result_item.tool_call_id,
@@ -1028,10 +1110,14 @@ class ChatOrchestrator:
                         content=result_item.content,
                         description=description,
                         arguments=arguments,
-                        consecutive_failures=consecutive_failures if _did_result_fail(result_item) else 0,
+                        consecutive_failures=reported_failures,
                     )
                 )
                 _tool_log("ToolResultEvent emitted", self.session_id)
+
+            if was_cancelled:
+                self._log("Tool execution cancelled; exiting loop cleanly")
+                return
 
             if exceeded_failure_limit:
                 self._log(f"ERROR: Exceeded max consecutive failures ({max_consecutive_failures})")

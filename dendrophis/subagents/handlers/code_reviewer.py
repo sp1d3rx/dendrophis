@@ -80,6 +80,7 @@ class CodeReviewerHandler:
         self._cached_llm: LLMClient | None = None
         self._dedicated_llm_client: LLMClient | None = None
         self._owned_llm_clients: set[LLMClient] = set()
+        self._retired_close_tasks: set[asyncio.Task[None]] = set()
         self._config = config
         self._logger = logger
 
@@ -113,16 +114,40 @@ class CodeReviewerHandler:
         self._owned_llm_clients.add(self._cached_llm)
         return self._cached_llm
 
+    def update_runtime(self, llm_client: LLMClient, config: DendrophisConfig) -> None:
+        """Refresh shared runtime references and retire any dedicated client cleanly."""
+        self._llm_client = llm_client
+        self._config = config
+        old_dedicated = self._dedicated_llm_client
+        self._dedicated_llm_client = None
+        if old_dedicated is None:
+            return
+        self._owned_llm_clients.add(old_dedicated)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        close_task = running_loop.create_task(self._close_retired_client(old_dedicated))
+        self._retired_close_tasks.add(close_task)
+        close_task.add_done_callback(self._retired_close_tasks.discard)
+
+    async def _close_retired_client(self, retired_client: LLMClient) -> None:
+        self._owned_llm_clients.discard(retired_client)
+        with contextlib.suppress(Exception):
+            await retired_client.aclose()
+
     async def aclose(self) -> None:
         """Close LLM clients this handler created itself."""
-        for client in self._owned_llm_clients:
+        clients_to_close = list(self._owned_llm_clients)
+        self._owned_llm_clients.clear()
+        closed_set = set(clients_to_close)
+        if self._dedicated_llm_client in closed_set:
+            self._dedicated_llm_client = None
+        if self._cached_llm in closed_set:
+            self._cached_llm = None
+        for client in clients_to_close:
             with contextlib.suppress(Exception):
                 await client.aclose()
-        if self._dedicated_llm_client in self._owned_llm_clients:
-            self._dedicated_llm_client = None
-        if self._cached_llm in self._owned_llm_clients:
-            self._cached_llm = None
-        self._owned_llm_clients.clear()
 
     def _get_llm_config(self) -> LLMConfig:
         """Get LLM config for code-reviewer, honouring the code_reviewer_model override."""

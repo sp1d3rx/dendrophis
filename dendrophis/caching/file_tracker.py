@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass, field
 from typing import Any
 
 from dendrophis.utils import _hash_content
+
+
+class FileBlockState(enum.Enum):
+    """Explicit lifecycle state for a tracked FileBlock."""
+
+    TRACKED = "tracked"
+    CACHED = "cached"
+    INVALIDATED = "invalidated"
+    EVICTED = "evicted"
 
 
 @dataclass
@@ -18,6 +28,7 @@ class FileBlock:
     turns_stable: int = 0
     cached: bool = False
     message_index: int = -1
+    state: FileBlockState = FileBlockState.TRACKED
 
     def is_stable_for(self, current_turn: int, threshold: int = 3) -> bool:
         """Check if file has been stable long enough to cache."""
@@ -47,13 +58,24 @@ class FileBlockTracker:
         if path in self._files:
             existing_block = self._files[path]
             if existing_block.content_hash == content_hash:
-                existing_block.turns_stable += 1
+                if existing_block.state in (FileBlockState.INVALIDATED, FileBlockState.EVICTED):
+                    existing_block.turn_added = turn
+                    existing_block.turns_stable = 0
+                    existing_block.cached = False
+                    existing_block.state = FileBlockState.TRACKED
+                elif existing_block.message_index != message_index:
+                    # Moving the block to a new message invalidates the prior breakpoint.
+                    existing_block.cached = False
+                    existing_block.state = FileBlockState.TRACKED
+                else:
+                    existing_block.turns_stable += 1
                 existing_block.message_index = message_index
             else:
                 existing_block.content_hash = content_hash
                 existing_block.turn_added = turn
                 existing_block.turns_stable = 0
                 existing_block.cached = False
+                existing_block.state = FileBlockState.TRACKED
                 existing_block.message_index = message_index
         else:
             self._files[path] = FileBlock(
@@ -61,20 +83,34 @@ class FileBlockTracker:
                 content_hash=content_hash,
                 turn_added=turn,
                 message_index=message_index,
+                state=FileBlockState.TRACKED,
             )
 
     def mark_cacheable(self, path: str) -> None:
-        """Mark a file block as cacheable."""
-        if path in self._files:
-            self._files[path].cached = True
+        """Mark a tracked, non-evicted, non-invalidated file block as cacheable."""
+        file_block = self._files.get(path)
+        if file_block is None:
+            return
+        if file_block.message_index < 0 or file_block.state in (
+            FileBlockState.INVALIDATED,
+            FileBlockState.EVICTED,
+        ):
+            return
+        file_block.cached = True
+        file_block.state = FileBlockState.CACHED
 
     def get_cacheable_files(self, current_turn: int) -> list[str]:
-        """Return list of files ready to cache (stable for N+ turns)."""
+        """Return list of tracked, non-evicted files ready to cache (stable for N+ turns)."""
         if current_turn > self._last_seen_turn:
             self._last_seen_turn = current_turn
         cacheable = []
         for path, block in self._files.items():
-            if not block.cached and block.is_stable_for(current_turn, self._stable_threshold):
+            if (
+                not block.cached
+                and block.message_index >= 0
+                and block.state == FileBlockState.TRACKED
+                and block.is_stable_for(current_turn, self._stable_threshold)
+            ):
                 cacheable.append(path)
         return cacheable
 
@@ -85,6 +121,8 @@ class FileBlockTracker:
             file_block = self._files[path]
             file_block.cached = False
             file_block.turns_stable = 0
+            file_block.message_index = -1
+            file_block.state = FileBlockState.INVALIDATED
             file_block.turn_added = max(file_block.turn_added, reset_turn)
 
     def invalidate_all(self, current_turn: int | None = None) -> None:
@@ -93,6 +131,8 @@ class FileBlockTracker:
         for block in self._files.values():
             block.cached = False
             block.turns_stable = 0
+            block.message_index = -1
+            block.state = FileBlockState.INVALIDATED
             block.turn_added = max(block.turn_added, reset_turn)
 
     def check_file_changed(self, path: str, current_content: str) -> bool:
@@ -125,6 +165,7 @@ class FileBlockTracker:
                 if rebased_index < 0:
                     file_block.message_index = -1
                     file_block.cached = False
+                    file_block.state = FileBlockState.EVICTED
                 else:
                     file_block.message_index = rebased_index
 

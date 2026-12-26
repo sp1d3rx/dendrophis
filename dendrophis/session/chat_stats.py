@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from dendrophis.context.tokenizer import count_tokens
 
@@ -34,6 +35,13 @@ class TokenArrival:
     tps_sampled: bool
 
 
+class _TimerPhase(StrEnum):
+    UNSTARTED = "unstarted"
+    AWAITING_FIRST_TOKEN = "awaiting_first_token"
+    SEGMENT_OPEN = "segment_open"
+    BETWEEN_SEGMENTS = "between_segments"
+
+
 @dataclass
 class StreamTimer:
     """Transient per-turn streaming timing; reset each turn via start_turn().
@@ -42,6 +50,7 @@ class StreamTimer:
     generation speed should not be diluted by provider latency before the first token.
     """
 
+    _phase: _TimerPhase = field(default=_TimerPhase.UNSTARTED, repr=False)
     _stream_start: float = field(default=0.0, repr=False)
     _first_token_at: float = field(default=0.0, repr=False)
     _segment_first_token_at: float = field(default=0.0, repr=False)
@@ -54,9 +63,11 @@ class StreamTimer:
         """Reset per-turn timing counters at the start of a new message."""
         self.reset()
         self._stream_start = time.monotonic()
+        self._phase = _TimerPhase.AWAITING_FIRST_TOKEN
 
     def reset(self) -> None:
         """Zero all timing state."""
+        self._phase = _TimerPhase.UNSTARTED
         self._stream_start = 0.0
         self._first_token_at = 0.0
         self._segment_first_token_at = 0.0
@@ -69,12 +80,16 @@ class StreamTimer:
         """Record the arrival of one completion token's worth of text."""
         now = time.monotonic()
         time_to_first_token: float | None = None
-        if self._first_token_at == 0.0:
+        if self._phase is _TimerPhase.UNSTARTED:
+            self._stream_start = now
+        if self._phase in (_TimerPhase.UNSTARTED, _TimerPhase.AWAITING_FIRST_TOKEN):
             self._first_token_at = now
             self._segment_first_token_at = now
-            time_to_first_token = now - self._stream_start
-        elif self._segment_first_token_at == 0.0:
+            self._phase = _TimerPhase.SEGMENT_OPEN
+            time_to_first_token = max(0.0, now - self._stream_start)
+        elif self._phase is _TimerPhase.BETWEEN_SEGMENTS:
             self._segment_first_token_at = now
+            self._phase = _TimerPhase.SEGMENT_OPEN
 
         self._segment_completion_tokens += delta_tokens
         previous_turn_completion = self._turn_completion
@@ -94,9 +109,10 @@ class StreamTimer:
         tokens with no matching wall-clock time. Usage numbers are tracked
         separately for billing in SessionStats.update().
         """
-        if self._segment_first_token_at > 0.0:
-            self._total_streaming_duration += time.monotonic() - self._segment_first_token_at
+        if self._phase is _TimerPhase.SEGMENT_OPEN and self._segment_first_token_at > 0.0:
+            self._total_streaming_duration += max(0.0, time.monotonic() - self._segment_first_token_at)
             self._segment_first_token_at = 0.0
+            self._phase = _TimerPhase.BETWEEN_SEGMENTS
 
         self._total_streaming_tokens += self._segment_completion_tokens
         self._segment_completion_tokens = 0
@@ -111,8 +127,8 @@ class StreamTimer:
     def active_duration(self) -> float:
         """Streaming seconds so far: closed segments plus the open segment, from first token."""
         current_segment_duration = 0.0
-        if self._segment_first_token_at > 0.0:
-            current_segment_duration = time.monotonic() - self._segment_first_token_at
+        if self._phase is _TimerPhase.SEGMENT_OPEN and self._segment_first_token_at > 0.0:
+            current_segment_duration = max(0.0, time.monotonic() - self._segment_first_token_at)
         return self._total_streaming_duration + current_segment_duration
 
     @property
@@ -148,6 +164,8 @@ class SessionStats:
 
     def start_turn(self) -> None:
         """Reset per-turn timing counters at the start of a new message."""
+        self.tokens_per_sec = 0.0
+        self.time_to_first_token = 0.0
         self.timer.start_turn()
 
     def record_token(self, text_delta: str) -> bool:
@@ -175,6 +193,7 @@ class SessionStats:
 
     def finish_turn(self) -> None:
         """Finalise TPS for the completed turn."""
+        self.timer.close_segment()
         if self.timer.turn_completion_tokens > 0 and self.timer.active_duration > 0.0:
             self.tokens_per_sec = self.timer.current_tps
 

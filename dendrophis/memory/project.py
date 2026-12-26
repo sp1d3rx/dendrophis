@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import fnmatch
 import hashlib
 import json
 import logging
+import os
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -117,11 +120,15 @@ class ProjectPrimer:
     understanding: str = ""
 
     _stale_files: set[str] = field(default_factory=set, repr=False)
+    _pending_hashes: dict[str, str] = field(default_factory=dict, repr=False)
+    _pending_stats: dict[str, tuple[int, int]] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         primer_data = asdict(self)
         primer_data["key_files"] = [asdict(entry) for entry in self.key_files]
         primer_data.pop("_stale_files", None)
+        primer_data.pop("_pending_hashes", None)
+        primer_data.pop("_pending_stats", None)
         return primer_data
 
     @classmethod
@@ -129,6 +136,8 @@ class ProjectPrimer:
         payload = dict(data)
         file_entries = [FileEntry(**entry) for entry in payload.pop("key_files", [])]
         payload.pop("_stale_files", None)
+        payload.pop("_pending_hashes", None)
+        payload.pop("_pending_stats", None)
         # Tolerate keys from older primer schemas (e.g. the removed
         # "patterns"/"tech_stack" fields) so existing JSONs still load.
         known_fields = {field.name for field in fields(cls)}
@@ -142,7 +151,10 @@ class ProjectPrimer:
         """Re-hash tracked files whose mtime/size changed and return stale paths.
 
         Files that no longer exist on disk are untracked entirely instead of
-        being marked stale.
+        being marked stale. Changed files keep their last verified
+        ``content_hash`` until ``mark_fresh()`` / ``mark_all_fresh()`` advances
+        it, so repeated ``verify_files()`` calls or reloads never lose
+        staleness before a summary is refreshed.
         """
         changed: list[str] = []
         deleted_paths: set[str] = set()
@@ -172,15 +184,32 @@ class ProjectPrimer:
                 if current_hash != entry.content_hash:
                     changed.append(entry.path)
                     self._stale_files.add(entry.path)
-                    entry.content_hash = current_hash
+                    self._pending_hashes[entry.path] = current_hash
+                    self._pending_stats[entry.path] = (stat_info.st_mtime_ns, stat_info.st_size)
                     entry.mtime_ns = 0
                 else:
                     entry.mtime_ns = stat_info.st_mtime_ns
                     entry.size_bytes = stat_info.st_size
+                    self._stale_files.discard(entry.path)
+                    self._pending_hashes.pop(entry.path, None)
+                    self._pending_stats.pop(entry.path, None)
         if deleted_paths:
             self.key_files = [file_entry for file_entry in self.key_files if file_entry.path not in deleted_paths]
             self._stale_files.difference_update(deleted_paths)
+            for deleted_path in deleted_paths:
+                self._pending_hashes.pop(deleted_path, None)
+                self._pending_stats.pop(deleted_path, None)
         return changed
+
+    def observed_hash(self, path: str) -> str | None:
+        """Return the latest disk hash observed for ``path``, pending or verified."""
+        pending_hash = self._pending_hashes.get(path)
+        if pending_hash is not None:
+            return pending_hash
+        for entry in self.key_files:
+            if entry.path == path:
+                return entry.content_hash
+        return None
 
     def has_stale_files(self) -> bool:
         return len(self._stale_files) > 0
@@ -189,11 +218,26 @@ class ProjectPrimer:
         return sorted(self._stale_files)
 
     def mark_fresh(self, path: str) -> None:
-        """Mark a file as re-read and up-to-date."""
+        """Mark a file as refreshed and advance its verified hash and stat metadata."""
         self._stale_files.discard(path)
+        pending_hash = self._pending_hashes.pop(path, None)
+        pending_stat = self._pending_stats.pop(path, None)
+        if pending_hash is None and pending_stat is None:
+            return
+        for entry in self.key_files:
+            if entry.path == path:
+                if pending_hash is not None:
+                    entry.content_hash = pending_hash
+                if pending_stat is not None:
+                    entry.mtime_ns, entry.size_bytes = pending_stat
+                break
 
     def mark_all_fresh(self) -> None:
+        for stale_path in list(self._stale_files | self._pending_hashes.keys()):
+            self.mark_fresh(stale_path)
         self._stale_files.clear()
+        self._pending_hashes.clear()
+        self._pending_stats.clear()
 
     def add_file(
         self,
@@ -216,6 +260,9 @@ class ProjectPrimer:
             mtime_ns=mtime_ns,
             structure=structure,
         )
+        self._stale_files.discard(path)
+        self._pending_hashes.pop(path, None)
+        self._pending_stats.pop(path, None)
         for existing_index, existing_entry in enumerate(self.key_files):
             if existing_entry.path == path:
                 # Preserve the scout summary when content is unchanged so the
@@ -232,6 +279,8 @@ class ProjectPrimer:
     def remove_file(self, path: str) -> None:
         self.key_files = [file_entry for file_entry in self.key_files if file_entry.path != path]
         self._stale_files.discard(path)
+        self._pending_hashes.pop(path, None)
+        self._pending_stats.pop(path, None)
 
 
 _EXTENSION_MAP = {
@@ -287,11 +336,20 @@ def _primer_path(project_id: str) -> Path:
 
 
 def save_primer(primer: ProjectPrimer) -> Path:
-    """Persist a primer to disk. Returns the path written."""
+    """Persist a primer atomically to disk. Returns the path written."""
     _PRIMER_DIR.mkdir(parents=True, exist_ok=True)
     path = _primer_path(primer.project_id)
     primer_data = primer.to_dict()
-    path.write_text(json.dumps(primer_data, indent=2, ensure_ascii=False))
+    serialized = json.dumps(primer_data, indent=2, ensure_ascii=False)
+    fd_num, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=_PRIMER_DIR)
+    try:
+        with os.fdopen(fd_num, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(serialized)
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
     return path
 
 

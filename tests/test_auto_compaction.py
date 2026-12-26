@@ -58,7 +58,7 @@ class _FakeContext:
         self.token_count = 100
         self._turn_count = 0
 
-    def append_user(self, text: str) -> None:
+    def append_user(self, text: str, images=None) -> None:
         self.messages.append({"role": "user", "content": text})
         self.token_count += 10
         self._turn_count += 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import enum
 import json
 import logging
 import os
@@ -392,23 +393,29 @@ def _structure_eligible(path: str) -> bool:
     return path.endswith((".py", ".rs"))
 
 
-def _strip_rust_comments(raw_line: str, in_block_comment: bool) -> tuple[str, bool]:
-    """Strip line/block comments from one Rust source line.
+def _strip_rust_comments(raw_line: str, block_comment_depth: int | bool) -> tuple[str, int]:
+    """Strip line and nested block comments from one Rust source line.
 
     Skips over string and raw-string literals so comment markers inside them
     are not mistaken for comments. Returns (code_without_comments,
-    still_in_block_comment) — block comments may span lines.
+    remaining_block_comment_depth).
     """
     code_chars: list[str] = []
+    depth = int(block_comment_depth)
     index = 0
     line_length = len(raw_line)
     while index < line_length:
-        if in_block_comment:
-            comment_end = raw_line.find("*/", index)
-            if comment_end == -1:
-                return "", True
-            index = comment_end + 2
-            in_block_comment = False
+        if depth > 0:
+            open_pos = raw_line.find("/*", index)
+            close_pos = raw_line.find("*/", index)
+            if open_pos == -1 and close_pos == -1:
+                return "".join(code_chars), depth
+            if open_pos != -1 and (close_pos == -1 or open_pos < close_pos):
+                depth += 1
+                index = open_pos + 2
+            else:
+                depth -= 1
+                index = close_pos + 2
             continue
         char = raw_line[index]
         if char == "/" and index + 1 < line_length:
@@ -416,7 +423,7 @@ def _strip_rust_comments(raw_line: str, in_block_comment: bool) -> tuple[str, bo
             if next_char == "/":
                 break
             if next_char == "*":
-                in_block_comment = True
+                depth = 1
                 index += 2
                 continue
         if char == '"':
@@ -452,7 +459,7 @@ def _strip_rust_comments(raw_line: str, in_block_comment: bool) -> tuple[str, bo
                 continue
         code_chars.append(char)
         index += 1
-    return "".join(code_chars), in_block_comment
+    return "".join(code_chars), depth
 
 
 def _rust_fn_label(signature_text: str) -> str:
@@ -536,7 +543,7 @@ def _rust_structure_evidence(source_text: str) -> str:
     structure_lines: list[str] = []
     module_doc_lines: list[str] = []
     pending_doc: str | None = None
-    in_block_comment = False
+    block_comment_depth = 0
     current_depth = 0
     block_stack: list[dict[str, Any]] = []
     pending_item: dict[str, Any] | None = None
@@ -544,7 +551,7 @@ def _rust_structure_evidence(source_text: str) -> str:
     for line_number, raw_line in enumerate(source_text.splitlines(), start=1):
         # Doc comments must be inspected on the raw line: the comment stripper
         # below would otherwise eat /// and //! like any other line comment.
-        if not in_block_comment:
+        if block_comment_depth == 0:
             raw_stripped = raw_line.strip()
             if raw_stripped.startswith("///"):
                 pending_doc = raw_stripped[3:].strip()
@@ -552,7 +559,7 @@ def _rust_structure_evidence(source_text: str) -> str:
             if raw_stripped.startswith("//!"):
                 module_doc_lines.append(raw_stripped[3:].strip())
                 continue
-        code, in_block_comment = _strip_rust_comments(raw_line, in_block_comment)
+        code, block_comment_depth = _strip_rust_comments(raw_line, block_comment_depth)
         stripped = code.strip()
         if not stripped:
             continue
@@ -603,6 +610,8 @@ def _rust_structure_evidence(source_text: str) -> str:
                                 )
                                 pending_doc = None
                                 # Fall through: struct-variant bodies contain braces.
+                # Unconsumed doc comments do not attach to later unrelated items.
+                pending_doc = None
                 # Shared brace tracking for macro bodies and plain code lines.
                 current_depth += stripped.count("{") - stripped.count("}")
                 while block_stack and block_stack[-1]["depth"] > current_depth:
@@ -649,15 +658,17 @@ def _rust_structure_evidence(source_text: str) -> str:
             structure_lines.append(f"{pending_item['indent']}{label}: L{start_line}{doc_suffix}")
             pending_doc = None
             pending_item = None
+            depth_before = current_depth
             current_depth += opens - closes
-            block_stack.append(
-                {
-                    "kind": kind,
-                    "start_line": start_line,
-                    "line_index": line_index,
-                    "depth": current_depth,
-                }
-            )
+            if current_depth > depth_before:
+                block_stack.append(
+                    {
+                        "kind": kind,
+                        "start_line": start_line,
+                        "line_index": line_index,
+                        "depth": current_depth,
+                    }
+                )
 
     if module_doc_lines:
         structure_lines.insert(0, f"module docstring: {module_doc_lines[0]}")
@@ -730,6 +741,14 @@ def _git_tracked_files(root: Path) -> list[str]:
     return tracked_files
 
 
+class _PrimerCaptureState(enum.Enum):
+    """Explicit auto-capture lifecycle state for PrimerManager."""
+
+    ARMED = "armed"
+    CAPTURED = "captured"
+    CLOSED = "closed"
+
+
 class PrimerManager:
     """Manages project primer creation, loading, and scout-directive injection.
 
@@ -775,23 +794,33 @@ class PrimerManager:
         self._event_bus = event_bus
         self._saver = saver
         self._tool_registry = tool_registry
-        self._primer_captured = False
+        self._capture_state: _PrimerCaptureState = _PrimerCaptureState.ARMED
         self._auto_save_subscription: Any | None = None
         if event_bus is not None:
             self._auto_save_subscription = event_bus.subscribe(
                 ToolExecutionFinishedEvent, self._on_tool_execution_finished
             )
 
+    @property
+    def _primer_captured(self) -> bool:
+        return self._capture_state == _PrimerCaptureState.CAPTURED
+
+    @_primer_captured.setter
+    def _primer_captured(self, value: bool) -> None:
+        if self._capture_state == _PrimerCaptureState.CLOSED:
+            return
+        self._capture_state = _PrimerCaptureState.CAPTURED if value else _PrimerCaptureState.ARMED
+
     def _on_tool_execution_finished(self, event: ToolExecutionFinishedEvent) -> None:
         """Auto-save the primer on the first successful file mutation.
 
-        Called on the bus thread for every finished tool execution. Cheap
-        no-op once the primer has been captured or for non-mutating tools.
-        Never raises: a failed save must not break tool execution.
+        Called on the bus thread for every finished tool execution. Latches
+        ``CAPTURED`` up front so a failing saver is swallowed and never retried
+        on every subsequent tool call (see ``test_primer_auto_save.py``).
         """
-        if self._primer_captured or not event.mutates_files or not event.success:
+        if self._capture_state != _PrimerCaptureState.ARMED or not event.mutates_files or not event.success:
             return
-        self._primer_captured = True
+        self._capture_state = _PrimerCaptureState.CAPTURED
         tool_instance = self._tool_registry.get(event.tool_name) if self._tool_registry else None
         candidate_paths = (
             mutation_paths_from_tool_call(tool_instance, event.arguments) if tool_instance is not None else None
@@ -804,10 +833,12 @@ class PrimerManager:
 
     def reset_capture_flag(self) -> None:
         """Allow automatic primer capture again for a newly cleared or loaded session."""
-        self._primer_captured = False
+        if self._capture_state != _PrimerCaptureState.CLOSED:
+            self._capture_state = _PrimerCaptureState.ARMED
 
     def close(self) -> None:
-        """Unsubscribe from the event bus. Safe to call multiple times."""
+        """Transition to CLOSED and unsubscribe from the event bus. Safe to call multiple times."""
+        self._capture_state = _PrimerCaptureState.CLOSED
         if self._auto_save_subscription is not None:
             self._auto_save_subscription.unsubscribe()
             self._auto_save_subscription = None
@@ -1006,29 +1037,37 @@ class PrimerManager:
 
     # ── Scout refresh (background summaries) ────────────────────────────────
 
+    async def _run_superseded_scout_refresh(self, prior_task: asyncio.Task | None, project_id: str) -> dict[str, Any]:
+        """Wait for any cancelled previous refresh to unwind before running the replacement."""
+        if prior_task is not None and not prior_task.done():
+            prior_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prior_task
+        return await self.refresh_primer_summaries(project_id)
+
     def _schedule_scout_refresh(self, project_id: str) -> None:
         """Fire-and-forget a background scout refresh if a running loop exists.
 
-        No-op when called outside an event loop (e.g. sync tests) or when no
-        subagent executor is wired.
+        Serializes superseding refreshes by awaiting cancellation of the prior
+        task so two refreshes never race on the same primer file.
         """
-        if self._subagent_executor is None:
+        if self._capture_state == _PrimerCaptureState.CLOSED or self._subagent_executor is None:
             return
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             self._log("Scout refresh skipped: no running event loop")
             return
-        # Cancel a previous in-flight refresh before starting a new one.
-        if self._scout_refresh_task is not None and not self._scout_refresh_task.done():
-            self._scout_refresh_task.cancel()
-        task = running_loop.create_task(self.refresh_primer_summaries(project_id))
+        prior_task = self._scout_refresh_task
+        task = running_loop.create_task(self._run_superseded_scout_refresh(prior_task, project_id))
         self._scout_refresh_task = task
         task.add_done_callback(self._on_scout_refresh_done)
 
     def _on_scout_refresh_done(self, task: asyncio.Task) -> None:
         """Observe the scout refresh outcome so failures are logged, not swallowed."""
-        if task.cancelled():
+        if self._scout_refresh_task is task:
+            self._scout_refresh_task = None
+        if task.cancelled() or self._capture_state == _PrimerCaptureState.CLOSED:
             return
         exception = task.exception()
         if exception is not None:
@@ -1117,23 +1156,20 @@ class PrimerManager:
                 return result
 
             # Re-hash against disk to find files that changed since last save.
-            # verify_files mutates content_hash in place across all tracked files,
-            # so snapshot both old and new hashes, then restore old hashes for all
-            # stale entries up front. Each entry's hash only advances once its
-            # chunk actually produces a new summary — so saving after chunk 1
-            # never marks chunk 2's not-yet-scouted or failed files as fresh.
-            old_hashes_by_path = {file_entry.path: file_entry.content_hash for file_entry in primer.key_files}
+            # verify_files keeps each changed entry's last verified content_hash
+            # intact until mark_fresh() advances it after a new summary lands,
+            # so saving after chunk 1 never marks chunk 2's failed files fresh.
             changed_paths = set(primer.verify_files(root))
-            new_hashes_by_path = {file_entry.path: file_entry.content_hash for file_entry in primer.key_files}
+            new_hashes_by_path = {
+                file_entry.path: primer.observed_hash(file_entry.path) or file_entry.content_hash
+                for file_entry in primer.key_files
+            }
 
             stale_entries: list[FileEntry] = [
                 file_entry
                 for file_entry in primer.key_files
                 if not file_entry.summary or file_entry.path in changed_paths
             ]
-            for file_entry in stale_entries:
-                if file_entry.path in old_hashes_by_path:
-                    file_entry.content_hash = old_hashes_by_path[file_entry.path]
 
             result["skipped"] = len(primer.key_files) - len(stale_entries)
             if not stale_entries:
@@ -1254,7 +1290,7 @@ class PrimerManager:
             if primer is None:
                 return None
 
-            changed_paths = primer.verify_files(root)  # updates content hashes for changed files
+            changed_paths = primer.verify_files(root)  # detects stale files without advancing hashes
 
             # Self-healing scout refresh: the background refresh is only
             # scheduled on save, so a session that exits before the refresh
@@ -1466,16 +1502,22 @@ class PrimerManager:
                 continue
             source_text = full_path.read_text(encoding="utf-8", errors="replace")
             file_entry.structure = _structure_evidence_for_file(file_entry.path, source_text)
-            if stat_info is not None:
-                file_entry.mtime_ns = stat_info.st_mtime_ns
-                file_entry.size_bytes = stat_info.st_size
             if hash_is_stale:
-                # Only advance content_hash when no summary exists yet. If a
-                # summary is present, leave content_hash stale so the next
-                # scout refresh detects the file change and regenerates it.
+                # Only advance content_hash/mtime_ns when no summary exists yet.
+                # If a summary is present, keep both content_hash stale and
+                # mtime_ns == 0 so subsequent fast-paths still detect the change
+                # and trigger scout re-summarization.
                 if not file_entry.summary:
                     file_entry.content_hash = current_hash
+                    if stat_info is not None:
+                        file_entry.mtime_ns = stat_info.st_mtime_ns
+                        file_entry.size_bytes = stat_info.st_size
+                else:
+                    file_entry.mtime_ns = 0
                 hash_changed = True
+            elif stat_info is not None:
+                file_entry.mtime_ns = stat_info.st_mtime_ns
+                file_entry.size_bytes = stat_info.st_size
             refreshed += 1
         if refreshed and hash_changed:
             try:
@@ -1523,7 +1565,7 @@ class PrimerManager:
                 structure=_structure_evidence_for_file(relative_target, text),
                 mtime_ns=stat_info.st_mtime_ns,
             )
-            primer.mark_all_fresh()
+            primer.mark_fresh(relative_target)
             _save_primer_within_budget(primer)
             self._log(f"Tracked file: {relative_target}")
             return True

@@ -432,12 +432,15 @@ def _flush_parsing_buffers(
         events.extend(_emit_tool_call_events(buffered_payload))
         parsing_state["mode"] = "text"
 
-    if parsing_state["pending"]:
-        if parsing_state["mode"] == "thinking":
+    if parsing_state.get("pending"):
+        if parsing_state.get("mode") == "thinking":
             events.append(ReasoningDeltaEvent(delta=parsing_state["pending"]))
         else:
             events.append(TextDeltaEvent(delta=parsing_state["pending"]))
         parsing_state["pending"] = ""
+
+    if parsing_state.get("mode") == "thinking":
+        parsing_state["mode"] = "text"
 
     if updated_calls:
         for call_index, tool_call in updated_calls.items():
@@ -448,7 +451,6 @@ def _flush_parsing_buffers(
         "inline_code",
         "expected_close",
         "reasoning_open_ticks",
-        "reasoning_seen",
         "reasoning_parts",
         "reasoning_len",
         "buffer_parts",
@@ -474,6 +476,8 @@ def flush_stream_eof(
         or parsing_state.get("buffer_parts")
         or parsing_state.get("pending")
         or parsing_state.get("split_thought_tail")
+        or parsing_state.get("mode") == "tool_calling"
+        or parsing_state.get("recovering_split_thought")
     ):
         return [], in_progress_calls, parsing_state
 
@@ -544,8 +548,10 @@ def parse_sse_event(
         return error_events, in_progress_calls, parsing_state
 
     events: list[StreamEvent] = []
+    chunk_type = chunk.get("type", "")
+    is_responses_api_event = isinstance(chunk_type, str) and chunk_type.startswith("response.")
     events, updated_calls, parsing_state = _parse_responses_api_chunk(chunk, in_progress_calls, events, parsing_state)
-    if events:
+    if is_responses_api_event:
         return events, updated_calls, parsing_state
 
     raw_choices = chunk.get("choices")
@@ -579,9 +585,15 @@ def parse_sse_event(
 
         text_delta = _extract_delta_text(delta)
         if text_delta:
-            prior_reasoning_parts: list[str] | None = parsing_state.pop("reasoning_parts", None)
-            prior_reasoning_len: int = parsing_state.pop("reasoning_len", 0)
-            open_reasoning_ticks = parsing_state.pop("reasoning_open_ticks", 0)
+            is_visible_chunk = bool(text_delta.strip())
+            if is_visible_chunk:
+                prior_reasoning_parts: list[str] | None = parsing_state.pop("reasoning_parts", None)
+                prior_reasoning_len: int = parsing_state.pop("reasoning_len", 0)
+                open_reasoning_ticks = parsing_state.pop("reasoning_open_ticks", 0)
+            else:
+                prior_reasoning_parts = None
+                prior_reasoning_len = 0
+                open_reasoning_ticks = 0
 
             # Guard 1: oMLX dumps accumulated reasoning_content verbatim into content if EOS hits before </think>
             if prior_reasoning_parts and prior_reasoning_len >= 20:
@@ -598,7 +610,7 @@ def parse_sse_event(
                 text_delta = _consume_recovered_split_thought(text_delta, parsing_state, events)
 
             if text_delta:
-                if prior_reasoning_parts:
+                if is_visible_chunk and prior_reasoning_parts:
                     parsing_state["had_visible_text"] = True
                 remaining_content = parsing_state.get("pending", "") + text_delta
                 parsing_state["pending"] = ""
@@ -606,6 +618,17 @@ def parse_sse_event(
 
         tool_call_deltas = delta.get("tool_calls")
         if tool_call_deltas:
+            if parsing_state.get("pending"):
+                pending_text = parsing_state["pending"]
+                parsing_state["pending"] = ""
+                if parsing_state.get("mode") == "thinking":
+                    events.append(ReasoningDeltaEvent(delta=pending_text))
+                else:
+                    events.append(TextDeltaEvent(delta=pending_text))
+            parsing_state.pop("inline_code", None)
+            if parsing_state.get("mode") == "thinking":
+                parsing_state["mode"] = "text"
+                parsing_state.pop("expected_close", None)
             if updated_calls is in_progress_calls:
                 updated_calls = dict(in_progress_calls)
             for tool_call_item in tool_call_deltas:

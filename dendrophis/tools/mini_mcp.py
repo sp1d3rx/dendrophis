@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import json
 import logging
 import os
@@ -51,6 +52,23 @@ def _rpc_notification(method: str, params: dict[str, Any] | None = None) -> dict
 # Allow large JSON-RPC responses (tool outputs, large schemas) over stdio
 # instead of asyncio's 64 KiB StreamReader default, which crashes readline().
 _STDIO_STREAM_LIMIT = 16 * 1024 * 1024
+_MAX_TOOL_LIST_PAGES = 100
+
+
+class _TransportState(enum.Enum):
+    """Explicit lifecycle state for StdioConnection and HTTPConnection."""
+
+    CREATED = "created"
+    RUNNING = "running"
+    CLOSED = "closed"
+
+
+class _ClientState(enum.Enum):
+    """Explicit lifecycle state for MiniMCPClient."""
+
+    UNINITIALIZED = "uninitialized"
+    INITIALIZED = "initialized"
+    CLOSED = "closed"
 
 
 class StdioConnection:
@@ -64,8 +82,12 @@ class StdioConnection:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._reader_task: asyncio.Task | None = None
+        self._write_lock = asyncio.Lock()
+        self._state = _TransportState.CREATED
 
     async def start(self) -> None:
+        if self._state == _TransportState.RUNNING and self._process is not None:
+            return
         env = os.environ.copy()
         if self._env:
             env.update(self._env)
@@ -78,6 +100,7 @@ class StdioConnection:
             env=env,
             limit=_STDIO_STREAM_LIMIT,
         )
+        self._state = _TransportState.RUNNING
         self._reader_task = asyncio.create_task(self._read_loop())
 
     async def _read_loop(self) -> None:
@@ -86,7 +109,7 @@ class StdioConnection:
         assert process.stdout is not None, "subprocess stdout pipe missing"
         try:
             while True:
-                line = await self._process.stdout.readline()
+                line = await process.stdout.readline()
                 if not line:
                     break
                 line = line.strip()
@@ -99,6 +122,9 @@ class StdioConnection:
                     continue
                 self._dispatch(message)
         finally:
+            self._state = _TransportState.CLOSED
+            if self._process is process:
+                self._process = None
             # Server died or closed stdout: fail everything still in flight.
             for future in self._pending.values():
                 if not future.done():
@@ -119,8 +145,19 @@ class StdioConnection:
             else:
                 future.set_result(message.get("result"))
 
+    async def _write_json_line(self, payload: str) -> None:
+        async with self._write_lock:
+            process = self._process
+            if self._state != _TransportState.RUNNING or process is None or process.stdin is None:
+                raise MCPError("MCP server process is not running.")
+            try:
+                process.stdin.write(payload.encode())
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, AttributeError, OSError) as write_error:
+                raise MCPError("MCP server process is not running.") from write_error
+
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        if self._process is None or self._process.stdin is None:
+        if self._state != _TransportState.RUNNING or self._process is None or self._process.stdin is None:
             raise MCPError("MCP server process is not running.")
         self._next_id += 1
         request_id = self._next_id
@@ -128,34 +165,35 @@ class StdioConnection:
         self._pending[request_id] = future
         try:
             payload = json.dumps(_rpc_request(request_id, method, params)) + "\n"
-            self._process.stdin.write(payload.encode())
-            await self._process.stdin.drain()
+            await self._write_json_line(payload)
             return await future
         finally:
             self._pending.pop(request_id, None)
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        if self._process is None or self._process.stdin is None:
-            raise MCPError("MCP server process is not running.")
         payload = json.dumps(_rpc_notification(method, params)) + "\n"
-        self._process.stdin.write(payload.encode())
-        await self._process.stdin.drain()
+        await self._write_json_line(payload)
 
     async def close(self) -> None:
-        if self._process is None:
-            return
+        self._state = _TransportState.CLOSED
         process, self._process = self._process, None
-        with contextlib.suppress(ProcessLookupError):
-            process.terminate()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
-        except TimeoutError:
+        reader_task, self._reader_task = self._reader_task, None
+        if process is not None:
             with contextlib.suppress(ProcessLookupError):
-                process.kill()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5.0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+        if reader_task is not None:
+            reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+                await reader_task
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(MCPError("MCP server closed the connection."))
+        self._pending.clear()
 
 
 class HTTPConnection:
@@ -167,18 +205,23 @@ class HTTPConnection:
         self._session: Any = None
         self._next_id = 0
         self._mcp_session_id: str | None = None
+        self._state = _TransportState.CREATED
 
     # The Streamable HTTP transport requires this Accept header on every POST;
     # servers reject requests that omit either media type (HTTP 406).
     _ACCEPT_HEADER: ClassVar[dict[str, str]] = {"Accept": "application/json, text/event-stream"}
 
     async def start(self) -> None:
+        if self._state == _TransportState.RUNNING and self._session is not None:
+            return
         import httpx
 
         self._session = httpx.AsyncClient(verify=self._verify_ssl, timeout=60.0)
+        self._state = _TransportState.RUNNING
 
     async def _post(self, payload: dict[str, Any]) -> Any:
-        assert self._session is not None
+        if self._session is None:
+            raise MCPError("HTTP MCP connection is not started.")
         headers = dict(self._ACCEPT_HEADER)
         if self._mcp_session_id:
             headers["Mcp-Session-Id"] = self._mcp_session_id
@@ -194,6 +237,16 @@ class HTTPConnection:
             return None  # Notification ack or accepted-for-processing.
         return json.loads(response.text)
 
+    @staticmethod
+    def _parse_sse_data_lines(data_lines: list[str]) -> dict[str, Any] | None:
+        raw_payload = "\n".join(data_lines)
+        try:
+            message = json.loads(raw_payload)
+        except json.JSONDecodeError:
+            logger.debug("[MCP] skipping non-JSON SSE event payload")
+            return None
+        return message if isinstance(message, dict) else None
+
     async def _read_sse_response(self, response: Any) -> Any:
         # The response object is already fully buffered; parse its SSE body.
         result: Any = None
@@ -202,13 +255,13 @@ class HTTPConnection:
             if raw_line.startswith("data:"):
                 data_lines.append(raw_line[5:].strip())
             elif raw_line == "" and data_lines:
-                message = json.loads("\n".join(data_lines))
+                message = self._parse_sse_data_lines(data_lines)
                 data_lines = []
-                if "result" in message or "error" in message:
+                if message is not None and ("result" in message or "error" in message):
                     result = message
         if data_lines:
-            message = json.loads("\n".join(data_lines))
-            if "result" in message or "error" in message:
+            message = self._parse_sse_data_lines(data_lines)
+            if message is not None and ("result" in message or "error" in message):
                 result = message
         return result
 
@@ -227,6 +280,8 @@ class HTTPConnection:
         await self._post(_rpc_notification(method, params))
 
     async def close(self) -> None:
+        self._state = _TransportState.CLOSED
+        self._mcp_session_id = None
         if self._session is not None:
             await self._session.aclose()
             self._session = None
@@ -241,10 +296,20 @@ class MiniMCPClient:
 
     def __init__(self, connection: Any) -> None:
         self._connection = connection
-        self._initialized = False
+        self._state = _ClientState.UNINITIALIZED
+
+    @property
+    def _initialized(self) -> bool:
+        return self._state == _ClientState.INITIALIZED
+
+    @_initialized.setter
+    def _initialized(self, value: bool) -> None:
+        self._state = _ClientState.INITIALIZED if value else _ClientState.UNINITIALIZED
 
     async def connect(self) -> dict[str, Any]:
         """Run the initialize handshake and return the server's info."""
+        if self._state == _ClientState.CLOSED:
+            raise MCPError("MCP client is closed.")
         await self._connection.start()
         result = await self._connection.request(
             "initialize",
@@ -260,26 +325,37 @@ class MiniMCPClient:
         if negotiated not in SUPPORTED_PROTOCOL_VERSIONS:
             raise MCPError(f"Server negotiated unsupported protocol version {negotiated!r}.")
         await self._connection.notify("notifications/initialized")
-        self._initialized = True
+        self._state = _ClientState.INITIALIZED
         return result.get("serverInfo") or {}
+
+    async def close(self) -> None:
+        """Mark the client CLOSED and close its underlying transport."""
+        self._state = _ClientState.CLOSED
+        await self._connection.close()
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """Return the server's tool declarations as plain dicts."""
-        if not self._initialized:
+        if self._state != _ClientState.INITIALIZED:
             raise MCPError("Client is not initialized; call connect() first.")
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
-        while True:
+        seen_cursors: set[str] = set()
+        for _page_index in range(_MAX_TOOL_LIST_PAGES):
             params: dict[str, Any] = {} if cursor is None else {"cursor": cursor}
             result = await self._connection.request("tools/list", params)
             tools.extend(result.get("tools") or [])
-            cursor = result.get("nextCursor")
-            if not cursor:
+            next_cursor = result.get("nextCursor")
+            if not next_cursor:
                 return tools
+            if next_cursor in seen_cursors:
+                raise MCPError("MCP tools/list pagination cycle detected.")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise MCPError("MCP tools/list pagination page limit exceeded.")
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
         """Call a tool and return its content blocks as plain dicts."""
-        if not self._initialized:
+        if self._state != _ClientState.INITIALIZED:
             raise MCPError("Client is not initialized; call connect() first.")
         result = await self._connection.request("tools/call", {"name": name, "arguments": arguments})
         if not isinstance(result, dict):

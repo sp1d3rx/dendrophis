@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 from dendrophis.events import (
     SubagentTaskFinishedEvent,
@@ -17,6 +19,15 @@ from .messages import SubagentRequest, SubagentResponse
 from .registry import get_registry
 
 _MAX_TRACKED_TASK_STATUSES = 200
+
+
+class SubagentTaskStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETE = "complete"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
 
 
 @dataclass
@@ -36,18 +47,20 @@ class SubagentExecutor:
         self.registry = get_registry()
         self._event_bus = event_bus or get_event_bus()
         self._active_tasks: dict[str, SubagentRequest] = {}
-        self._task_status: dict[str, Literal["pending", "running", "complete", "failed"]] = {}
+        self._task_status: dict[str, str] = {}
 
     def _emit(self, event: Any) -> None:
         """Safely emit an event to the event bus if available."""
         if self._event_bus:
             self._event_bus.publish(event)
 
-    def _record_status(self, task_id: str, status: Literal["pending", "running", "complete", "failed"]) -> None:
-        self._task_status[task_id] = status
-        if len(self._task_status) > _MAX_TRACKED_TASK_STATUSES:
-            oldest_key = next(iter(self._task_status))
-            self._task_status.pop(oldest_key, None)
+    def _record_status(self, task_id: str, status: SubagentTaskStatus | str) -> None:
+        self._task_status[task_id] = str(status)
+        while len(self._task_status) > _MAX_TRACKED_TASK_STATUSES:
+            evict_key = next((key for key in self._task_status if key not in self._active_tasks), None)
+            if evict_key is None:
+                break
+            self._task_status.pop(evict_key, None)
 
     async def execute(
         self,
@@ -72,18 +85,17 @@ class SubagentExecutor:
             context=context or {},
         )
         self._active_tasks[task_id] = request
-        self._record_status(task_id, "pending")
-
-        self._emit(
-            SubagentTaskStartedEvent(
-                task_id=task_id,
-                agent_name=agent,
-                payload=payload,
-            )
-        )
+        self._record_status(task_id, SubagentTaskStatus.PENDING)
 
         try:
-            self._record_status(task_id, "running")
+            self._emit(
+                SubagentTaskStartedEvent(
+                    task_id=task_id,
+                    agent_name=agent,
+                    payload=payload,
+                )
+            )
+            self._record_status(task_id, SubagentTaskStatus.RUNNING)
             if definition.handler:
                 response = await definition.handler(request)
             else:
@@ -94,8 +106,16 @@ class SubagentExecutor:
                     result={"error": f"No handler registered for {agent}"},
                 )
 
-            is_successful = response.status in ("success", "needs_clarification")
-            self._record_status(task_id, "complete" if is_successful else "failed")
+            if response.status == "needs_clarification":
+                recorded_status = SubagentTaskStatus.NEEDS_CLARIFICATION
+                is_successful = True
+            elif response.status == "success":
+                recorded_status = SubagentTaskStatus.COMPLETE
+                is_successful = True
+            else:
+                recorded_status = SubagentTaskStatus.FAILED
+                is_successful = False
+            self._record_status(task_id, recorded_status)
 
             self._emit(
                 SubagentTaskFinishedEvent(
@@ -109,29 +129,31 @@ class SubagentExecutor:
             return ExecutionResult(success=is_successful, response=response)
 
         except asyncio.CancelledError:
-            self._record_status(task_id, "failed")
-            self._emit(
-                SubagentTaskFinishedEvent(
-                    task_id=task_id,
-                    agent_name=agent,
-                    success=False,
-                    result=None,
-                    error_message="Cancelled",
+            self._record_status(task_id, SubagentTaskStatus.FAILED)
+            with contextlib.suppress(Exception):
+                self._emit(
+                    SubagentTaskFinishedEvent(
+                        task_id=task_id,
+                        agent_name=agent,
+                        success=False,
+                        result=None,
+                        error_message="Cancelled",
+                    )
                 )
-            )
             raise
         except Exception as subagent_execution_error:
             error_message = str(subagent_execution_error)
-            self._record_status(task_id, "failed")
-            self._emit(
-                SubagentTaskFinishedEvent(
-                    task_id=task_id,
-                    agent_name=agent,
-                    success=False,
-                    result=None,
-                    error_message=error_message,
+            self._record_status(task_id, SubagentTaskStatus.FAILED)
+            with contextlib.suppress(Exception):
+                self._emit(
+                    SubagentTaskFinishedEvent(
+                        task_id=task_id,
+                        agent_name=agent,
+                        success=False,
+                        result=None,
+                        error_message=error_message,
+                    )
                 )
-            )
             return ExecutionResult(
                 success=False,
                 error=error_message,
@@ -139,6 +161,6 @@ class SubagentExecutor:
         finally:
             self._active_tasks.pop(task_id, None)
 
-    def get_status(self, task_id: str) -> Literal["pending", "running", "complete", "failed", "unknown"]:
+    def get_status(self, task_id: str) -> str:
         """Get status of a task."""
-        return self._task_status.get(task_id, "unknown")
+        return self._task_status.get(task_id, SubagentTaskStatus.UNKNOWN)

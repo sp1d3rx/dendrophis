@@ -66,12 +66,13 @@ class TestRunnerHandler:
 
     async def aclose(self) -> None:
         """Close LLM clients this handler created itself."""
-        for client in self._owned_llm_clients:
+        clients_to_close = list(self._owned_llm_clients)
+        self._owned_llm_clients.clear()
+        if self._llm_client in clients_to_close:
+            self._llm_client = None
+        for client in clients_to_close:
             with contextlib.suppress(Exception):
                 await client.aclose()
-        if self._llm_client in self._owned_llm_clients:
-            self._llm_client = None
-        self._owned_llm_clients.clear()
 
     @staticmethod
     def _resolve_target(payload: dict[str, Any], context: dict[str, Any]) -> str:

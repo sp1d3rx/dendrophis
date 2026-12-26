@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -67,9 +68,15 @@ class AskMultipleChoiceTool(BaseTool):
         running_loop = asyncio.get_running_loop()
         future: asyncio.Future[str | None] = running_loop.create_future()
 
+        def _resolve_future(selected_option: str | None) -> None:
+            if not future.done():
+                future.set_result(selected_option)
+
         def _on_response(event: MultipleChoiceResponseEvent) -> None:
-            if event.request_id == request_id and not future.done():
-                running_loop.call_soon_threadsafe(future.set_result, event.selected_option)
+            if event.request_id != request_id or running_loop.is_closed():
+                return
+            with contextlib.suppress(RuntimeError):
+                running_loop.call_soon_threadsafe(_resolve_future, event.selected_option)
 
         self._event_bus.subscribe(MultipleChoiceResponseEvent, _on_response)
 
@@ -86,7 +93,7 @@ class AskMultipleChoiceTool(BaseTool):
                 selected = await asyncio.wait_for(future, timeout=self.USER_RESPONSE_TIMEOUT_SECONDS)
             except TimeoutError:
                 self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="timeout"))
-                raise
+                return {"error": "Timed out waiting for user response"}
             except asyncio.CancelledError:
                 self._event_bus.publish(ToolConfirmationCancelledEvent(request_id=request_id, reason="cancelled"))
                 raise

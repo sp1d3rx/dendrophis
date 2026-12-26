@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import lzma
@@ -35,49 +36,51 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MODEL",
         help="Model to use (overrides config)",
     )
-    parser.add_argument(
+    session_group = parser.add_mutually_exclusive_group()
+    session_group.add_argument(
         "-s",
         "--session",
         metavar="ID_OR_PATH",
         help="Session ID (short or full), fork name, or path to session file",
     )
-    parser.add_argument(
+    session_group.add_argument(
         "-f",
         "--fork",
         metavar="ID_OR_NAME",
         help="Fork context from a saved session or fork name into a new session branch",
     )
-    parser.add_argument(
+    oneshot_group = parser.add_mutually_exclusive_group()
+    oneshot_group.add_argument(
         "-l",
         "--list-sessions",
         action="store_true",
         help="List available saved sessions and exit",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "-F",
         "--list-forks",
         action="store_true",
         help="List available saved forks and exit",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "-C",
         "--calibrate",
         metavar="MODEL",
         help="Calibrate a model: detect capabilities and test parameter support",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "-M",
         "--list-models",
         action="store_true",
         help="List available models from the configured provider",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "-I",
         "--model-info",
         metavar="MODEL",
         help="Show detailed capability info for a model (requires prior calibration)",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "-K",
         "--model-config",
         metavar="MODEL",
@@ -123,6 +126,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use full-screen Textual TUI interface (overrides ui.mode: ansi in config)",
     )
+    ui_mode_group.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without a terminal frontend: web UI only, tool approvals prompted in the terminal",
+    )
     parser.add_argument(
         "-w",
         "--web",
@@ -142,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    parser.add_argument(
+    oneshot_group.add_argument(
         "--doctor",
         action="store_true",
         help="Run setup health checks (config, LLM, embeddings, memory DB) and exit",
@@ -528,6 +536,13 @@ def _setup_exception_log() -> None:
     log_path = Path.home() / ".config" / "dendrophis" / "exceptions.log"
     try:
         ensure_secure_dir(log_path.parent)
+        resolved_target = str(log_path.resolve())
+        for existing_handler in logging.root.handlers:
+            if (
+                isinstance(existing_handler, logging.FileHandler)
+                and getattr(existing_handler, "baseFilename", None) == resolved_target
+            ):
+                return
         handler = logging.FileHandler(log_path)
         handler.setLevel(logging.WARNING)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s\n%(message)s\n"))
@@ -542,6 +557,9 @@ def main() -> None:
     _setup_exception_log()
     parser = build_parser()
     args = parser.parse_args()
+
+    if (args.force or args.apply) and not args.calibrate:
+        parser.error("--force and --apply require --calibrate")
 
     if args.config:
         os.environ["DENDROPHIS_CONFIG"] = str(args.config)
@@ -606,6 +624,20 @@ def main() -> None:
         session_path = _resolve_session(args.fork)
         as_fork = True
 
+    if args.headless:
+        from dendrophis.headless import run_headless
+
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(
+                run_headless(
+                    loader,
+                    session_path=session_path,
+                    as_fork=as_fork,
+                    web_port=args.web_port,
+                )
+            )
+        sys.exit(0)
+
     use_ansi = args.ansi or (loader.config.ui.mode == "ansi" and not args.tui)
     if use_ansi:
         from dendrophis.ui.ansi import AnsiApp
@@ -629,12 +661,15 @@ def main() -> None:
             enable_web=args.web,
             web_port=args.web_port,
         )
-    app.run()
-
-    session = getattr(app, "_session", None)
-    if session is not None:
-        saved = session.save_session()
-        if saved:
-            print(f"Session: {session.session_id[:8]}")
+    try:
+        app.run()
+    finally:
+        session = getattr(app, "_session", None)
+        if session is not None:
+            saved = None
+            with contextlib.suppress(Exception):
+                saved = session.save_session()
+            if saved:
+                print(f"Session: {session.session_id[:8]}")
 
     sys.exit(0)

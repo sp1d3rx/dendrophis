@@ -88,12 +88,26 @@ class MemoryStore:
         self._init_db()
         ensure_secure_file(self._db_path)
 
+    def _close_embedder(self, embedder: BaseEmbedder | None) -> None:
+        if embedder is None:
+            return
+        embedder_closer = getattr(embedder, "close", None)
+        if callable(embedder_closer):
+            with contextlib.suppress(Exception):
+                embedder_closer()
+
     def close(self) -> None:
-        """Close all thread-local SQLite connections opened by this store."""
+        """Close all thread-local SQLite connections opened by this store.
+
+        Bumps ``_conn_generation`` so any other thread holding a cached
+        connection opens a fresh one on next use (preserving reopen contract
+        expected by concurrent callers).
+        """
         with self._conn_lock:
             self._conn_generation += 1
             connections = list(self._open_connections)
             self._open_connections.clear()
+            embedder_to_close = self._embedder
         for connection in connections:
             with contextlib.suppress(Exception):
                 connection.close()
@@ -101,14 +115,23 @@ class MemoryStore:
             delattr(self._local, "conn")
         if hasattr(self._local, "conn_generation"):
             delattr(self._local, "conn_generation")
-        embedder_closer = getattr(self._embedder, "close", None)
-        if callable(embedder_closer):
-            with contextlib.suppress(Exception):
-                embedder_closer()
+        self._close_embedder(embedder_to_close)
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
-            self.close()
+        conn_lock = getattr(self, "_conn_lock", None)
+        if conn_lock is None or not conn_lock.acquire(blocking=False):
+            return
+        try:
+            self._conn_generation += 1
+            connections = list(getattr(self, "_open_connections", ()))
+            self._open_connections.clear()
+            embedder_to_close = getattr(self, "_embedder", None)
+        finally:
+            conn_lock.release()
+        for connection in connections:
+            with contextlib.suppress(Exception):
+                connection.close()
+        self._close_embedder(embedder_to_close)
 
     @property
     def embedder(self) -> BaseEmbedder:
@@ -116,7 +139,10 @@ class MemoryStore:
 
     @embedder.setter
     def embedder(self, value: BaseEmbedder) -> None:
+        previous_embedder = self._embedder
         self._embedder = value
+        if previous_embedder is not value:
+            self._close_embedder(previous_embedder)
 
     @property
     def nlp(self) -> Language | None:
@@ -126,26 +152,27 @@ class MemoryStore:
 
     @nlp.setter
     def nlp(self, value: Language) -> None:
-        if value is not None:
-            self._embedder = SpacyEmbedder(value)
-        else:
-            self._embedder = NullEmbedder()
+        previous_embedder = self._embedder
+        new_embedder = SpacyEmbedder(value) if value is not None else NullEmbedder()
+        self._embedder = new_embedder
+        if previous_embedder is not new_embedder:
+            self._close_embedder(previous_embedder)
 
     def _get_thread_connection(self) -> sqlite3.Connection:
         """Return a persistent thread-local SQLite connection, creating it on first use."""
-        current_generation = self._conn_generation
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None and getattr(self._local, "conn_generation", None) == current_generation:
-            return conn
-        conn = sqlite3.connect(str(self._db_path), timeout=3.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=NORMAL")
         with self._conn_lock:
+            current_generation = self._conn_generation
+            conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+            if conn is not None and getattr(self._local, "conn_generation", None) == current_generation:
+                return conn
+            conn = sqlite3.connect(str(self._db_path), timeout=3.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
-            self._local.conn_generation = self._conn_generation
+            self._local.conn_generation = current_generation
             self._open_connections.add(conn)
-        return conn
+            return conn
 
     @contextmanager
     def _connect(self):
@@ -155,7 +182,8 @@ class MemoryStore:
             yield conn
             if conn.in_transaction:
                 conn.commit()
-                self._write_version += 1
+                with self._lock:
+                    self._write_version += 1
         except Exception:
             if conn.in_transaction:
                 conn.rollback()

@@ -317,3 +317,130 @@ async def test_sync_servers_skips_in_flight_connect_and_cleanup_purges_disabled_
     await manager._cleanup_server("slow-srv")
     assert manager.tool_registry.is_disabled("slow_tool") is False
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_is_server_connected_false_during_list_tools_and_dead_session_evicted() -> None:
+    """Half-initialized servers do not report connected; dead MCPError sessions are evicted."""
+    from dendrophis.tools.mini_mcp import MCPError
+
+    manager = _make_manager({"flaky-srv": {"command": "python", "args": []}})
+    listing_started = asyncio.Event()
+    release_listing = asyncio.Event()
+
+    mock_client = AsyncMock()
+    mock_client.close = AsyncMock()
+
+    async def _gated_list_tools():
+        listing_started.set()
+        await release_listing.wait()
+        return [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]
+
+    mock_client.list_tools = _gated_list_tools
+    mock_client.call_tool.side_effect = MCPError("MCP server closed the connection.")
+
+    async def _ok_connect(**_kwargs):
+        return mock_client
+
+    with patch("dendrophis.tools.mcp.connect_server", _ok_connect):
+        connect_task = asyncio.create_task(
+            manager._connect_server("flaky-srv", manager.config.mcp_servers["flaky-srv"])
+        )
+        await listing_started.wait()
+        assert manager.is_server_connected("flaky-srv") is False
+        release_listing.set()
+        await connect_task
+
+    assert manager.is_server_connected("flaky-srv") is True
+    with pytest.raises(RuntimeError, match="closed"):
+        await manager.execute_tool("flaky-srv", "ping", {})
+    assert manager.is_server_connected("flaky-srv") is False
+    assert "flaky-srv" not in manager._sessions
+    mock_client._connection.close.assert_awaited_once()
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mini_mcp_client_cycle_guard_close_and_sse_keepalive() -> None:
+    """MiniMCPClient detects cursor cycles, resets initialized on close, and HTTPConnection skips non-JSON SSE."""
+    from dendrophis.tools.mini_mcp import HTTPConnection, MCPError, MiniMCPClient
+
+    class _CyclicConnection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def start(self) -> None:
+            return None
+
+        async def notify(self, _method: str, _params=None) -> None:
+            return None
+
+        async def request(self, method: str, params=None):
+            if method == "initialize":
+                return {"protocolVersion": "2025-11-25", "serverInfo": {"name": "cyclic"}}
+            if method == "tools/list":
+                return {"tools": [], "nextCursor": "loop-forever"}
+            return {}
+
+        async def close(self) -> None:
+            self.closed = True
+
+    connection = _CyclicConnection()
+    client = MiniMCPClient(connection)
+    await client.connect()
+    with pytest.raises(MCPError, match="cycle"):
+        await client.list_tools()
+
+    await client.close()
+    assert connection.closed is True
+    assert client._initialized is False
+
+    # HTTPConnection skips non-JSON SSE keepalive comments and resets session ID on close.
+    class _FakeResponse:
+        def __init__(self, text: str, headers: dict[str, str]) -> None:
+            self.text = text
+            self.content = text.encode()
+            self.headers = headers
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeHttpSession:
+        async def post(self, _url: str, json: dict, headers: dict[str, str]):
+            return _FakeResponse(
+                'data: keepalive\n\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n',
+                {"content-type": "text/event-stream", "mcp-session-id": "sess-99"},
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    http_conn = HTTPConnection("http://127.0.0.1:9/mcp")
+    http_conn._session = _FakeHttpSession()
+    result = await http_conn.request("ping")
+    assert result == {"ok": True}
+    assert http_conn._mcp_session_id == "sess-99"
+    await http_conn.close()
+    assert http_conn._mcp_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_connection_eof_clears_process_and_start_is_idempotent() -> None:
+    """Unexpected subprocess exit transitions StdioConnection to CLOSED without hanging future requests."""
+    from dendrophis.tools.mini_mcp import MCPError, StdioConnection
+
+    connection = StdioConnection(sys.executable, ["-c", "import sys; sys.exit(0)"])
+    await connection.start()
+    try:
+        # Second start() is a no-op (does not replace or leak the running subprocess).
+        first_process = connection._process
+        await connection.start()
+        assert connection._process is first_process
+
+        # Wait for EOF read loop to finish.
+        await asyncio.sleep(0.15)
+        assert connection._process is None
+        with pytest.raises(MCPError, match="not running"):
+            await connection.request("ping")
+    finally:
+        await connection.close()

@@ -273,3 +273,43 @@ def test_remove_messages_with_prefix_invalidates_removed_file_block() -> None:
     assert removed_count == 1
     assert context.get_file_tracker().get_file_message_index("target.py") == -1
     assert "target.py" not in context.get_file_tracker().list_cached_files()
+
+
+def test_context_manager_pop_cache_control_append_turn_and_intervening_system_merge() -> None:
+    """pop_last_user ignores cache_control mismatch, append_file records post-increment turn,
+    update_file_caches/invalidate_file_cache tolerate None indexes, and merge_last_turns
+    handles intervening system messages."""
+    config = DendrophisConfig()
+    config.caching.enabled = True
+    config.caching.tier2_file_blocks = True
+    context = ContextManager(config)
+
+    # pop_last_user still pops transcript when messages[-1] carries cache_control
+    context.append_user("nudge candidate")
+    context.messages[-1]["cache_control"] = {"type": "ephemeral"}
+    assert context.pop_last_user() is True
+    assert not any("nudge candidate" in str(message.get("content", "")) for message in context.messages)
+    assert not any("nudge candidate" in str(message.get("content", "")) for message in context.transcript)
+
+    # append_file tracks the post-increment turn count
+    context.append_file("alpha.py", "value = 1\n")
+    alpha_block = context.get_file_tracker()._files["alpha.py"]
+    assert alpha_block.turn_added == context.get_turn_count()
+
+    # None message index must not raise TypeError
+    context.get_file_tracker().get_file_message_index = lambda _path: None  # type: ignore[method-assign]
+    context.update_file_caches()
+    context.invalidate_file_cache("missing.py")
+
+    # merge_last_turns collapses nudge even when a system message intervened
+    context.append_assistant("Let me inspect alpha.py.")
+    context.append_user("You described an action but did not call a tool.")
+    context.append_system("[Memory surfaced (ID: m1): note]")
+    context.append_assistant("Inspecting now.")
+    context.merge_last_turns()
+
+    roles = [message["role"] for message in context.messages]
+    assert roles[-2:] == ["assistant", "system"]
+    assert "Let me inspect alpha.py." in context.messages[-2]["content"]
+    assert "Inspecting now." in context.messages[-2]["content"]
+    assert context.messages[-1]["content"] == "[Memory surfaced (ID: m1): note]"

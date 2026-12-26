@@ -38,6 +38,10 @@ class TodoManager:
         # Subscribe to requests and turn completion
         self._events = self._event_bus.bind(self)
 
+    def close(self) -> None:
+        """Unsubscribe from EventBus listeners cleanly (idempotent)."""
+        self._events.unsubscribe_all()
+
     @listen
     def _handle_request(self, event: TodoRequestEvent) -> None:
         """Handle incoming todo requests."""
@@ -57,6 +61,8 @@ class TodoManager:
             elif event.action == "list":
                 # For 'list', we just ensure the UI has the latest state
                 self._emit_change(request_id=event.request_id)
+        except ValueError as value_error:
+            logger.warning("Invalid todo request (%s): %s", event.action, value_error)
         except Exception:
             logger.exception("Error handling todo request: %s", event.action)
 
@@ -118,7 +124,7 @@ class TodoManager:
                     id=item.id,
                     text=item.text,
                     done=not item.done,
-                    completed_turns=item.completed_turns,
+                    completed_turns=0,
                 )
                 self._emit_change(request_id=request_id)
                 return

@@ -33,12 +33,12 @@ class InteractivePatchTool(InteractiveBaseTool):
 
     async def execute(self, file_path: str, edits: list[dict[str, str]]) -> dict[str, Any]:
         try:
-            if self.silent:
-                return await self._base_tool.execute(file_path=file_path, edits=edits)
-
             error_message = is_blocked_path(file_path)
             if error_message:
                 return {"error": error_message}
+
+            if self.silent:
+                return await self._base_tool.execute(file_path=file_path, edits=edits)
 
             path = Path(file_path)
             if not (path.exists() and path.is_file()):

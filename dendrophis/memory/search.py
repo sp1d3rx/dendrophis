@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dendrophis.memory.memory import MemoryStore, _blob_to_vector, _escape_like_prefix
@@ -23,20 +25,65 @@ class MemorySearcher:
 
     def __init__(self, store: MemoryStore) -> None:
         self._store = store
-        self._vector_cache_version: tuple[int, int] = (-1, -1)
+        self._cache_lock = threading.Lock()
+        self._external_generation: int = 0
+        self._seen_conn_state: dict[int, tuple[int, int]] = {}
+        self._vector_cache_version: tuple[Any, ...] = ()
         self._vector_cache: dict[
             tuple[Any, ...],
             tuple[list[MemoryEntry], list[str], dict[int, tuple[list[int], Any]]],
         ] = {}
 
-    def _current_store_version(self) -> tuple[int, int]:
+    @staticmethod
+    def _file_stat_signature(path: Path | None) -> tuple[int, int, int, int]:
+        """Return (db_mtime_ns, db_size, wal_mtime_ns, wal_size) for cross-process change detection."""
+        if path is None:
+            return (0, 0, 0, 0)
+        try:
+            db_stat = path.stat()
+            db_mtime_ns = db_stat.st_mtime_ns
+            db_size = db_stat.st_size
+        except OSError:
+            db_mtime_ns = 0
+            db_size = 0
+        wal_path = Path(f"{path}-wal")
+        try:
+            wal_stat = wal_path.stat()
+            wal_mtime_ns = wal_stat.st_mtime_ns
+            wal_size = wal_stat.st_size
+        except OSError:
+            wal_mtime_ns = 0
+            wal_size = 0
+        return (db_mtime_ns, db_size, wal_mtime_ns, wal_size)
+
+    def _current_store_version(self) -> tuple[Any, ...]:
         write_version = getattr(self._store, "_write_version", 0)
+        db_path = getattr(self._store, "_db_path", None)
+        file_stat = self._file_stat_signature(db_path if isinstance(db_path, Path) else None)
+        conn_key: int | None = None
+        data_version: int | None = None
         try:
             with self._store._connect() as conn:
+                conn_key = id(conn)
                 data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
         except Exception:
-            data_version = 0
-        return (write_version, data_version)
+            conn_key = None
+            data_version = None
+
+        with self._cache_lock:
+            # PRAGMA data_version is per-connection in SQLite; track deltas per
+            # connection instead of putting the raw number in the shared cache key,
+            # which would thrash across threads using separate thread-local conns.
+            if conn_key is not None and data_version is not None:
+                previous_state = self._seen_conn_state.get(conn_key)
+                if previous_state is not None:
+                    prev_write_version, prev_data_version = previous_state
+                    if data_version != prev_data_version and write_version == prev_write_version:
+                        self._external_generation += 1
+                elif len(self._seen_conn_state) >= 64:
+                    self._seen_conn_state.clear()
+                self._seen_conn_state[conn_key] = (write_version, data_version)
+            return (write_version, self._external_generation, file_stat)
 
     def _get_cached_candidates(
         self,
@@ -48,15 +95,15 @@ class MemorySearcher:
         need_vectors: bool,
     ) -> tuple[list[MemoryEntry], list[str], dict[int, tuple[list[int], Any]]]:
         """Return (candidates, lower_contents, matrices_by_dim) cached per store version."""
-        current_version = self._current_store_version()
-        if current_version != self._vector_cache_version:
-            self._vector_cache.clear()
-            self._vector_cache_version = current_version
-
         filter_key = (project_id, source, tag, tuple(project_ids) if project_ids is not None else None, need_vectors)
-        cached_bundle = self._vector_cache.get(filter_key)
-        if cached_bundle is not None:
-            return cached_bundle
+        version_before = self._current_store_version()
+        with self._cache_lock:
+            if version_before != self._vector_cache_version:
+                self._vector_cache.clear()
+                self._vector_cache_version = version_before
+            cached_bundle = self._vector_cache.get(filter_key)
+            if cached_bundle is not None:
+                return cached_bundle
 
         candidates = self._store.list_memories(
             project_id=project_id,
@@ -98,9 +145,15 @@ class MemorySearcher:
                 matrices_by_dim[dim] = (grouped_indices[dim], unit_matrix)
 
         bundle = (candidates, lower_contents, matrices_by_dim)
-        if len(self._vector_cache) >= 16:
-            self._vector_cache.clear()
-        self._vector_cache[filter_key] = bundle
+        version_after = self._current_store_version()
+        with self._cache_lock:
+            if version_after != self._vector_cache_version:
+                self._vector_cache.clear()
+                self._vector_cache_version = version_after
+            if version_after == version_before:
+                if len(self._vector_cache) >= 16:
+                    self._vector_cache.clear()
+                self._vector_cache[filter_key] = bundle
         return bundle
 
     # ------------------------------------------------------------------

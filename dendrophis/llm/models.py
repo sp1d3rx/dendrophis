@@ -349,10 +349,20 @@ WELL_KNOWN_MODELS = [
 ]
 
 
-def make_user_message(content: str) -> dict[str, Any]:
-    """Build an OpenAI-format user message dict with timestamp."""
+def make_user_message(content: str, images: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
+    """Build an OpenAI-format user message dict with timestamp.
+
+    ``images`` carries data-URI attachments; when present the message uses
+    OpenAI multimodal content parts (a text block plus one image_url block
+    per attachment). Without images the classic string content is kept.
+    """
     timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M %Z").strip()
-    return {"role": "user", "content": f"[{timestamp_str}] {content}"}
+    text_content = f"[{timestamp_str}] {content}"
+    if not images:
+        return {"role": "user", "content": text_content}
+    content_parts: list[dict[str, Any]] = [{"type": "text", "text": text_content}]
+    content_parts.extend({"type": "image_url", "image_url": {"url": image_uri}} for image_uri in images)
+    return {"role": "user", "content": content_parts}
 
 
 def make_assistant_message(

@@ -84,12 +84,13 @@ class ResearcherHandler:
         Injected clients are owned by the caller and are not closed here.
         The owned client slot is reset so a later use recreates a fresh client.
         """
-        for client in self._owned_llm_clients:
+        clients_to_close = list(self._owned_llm_clients)
+        self._owned_llm_clients.clear()
+        if self._llm_client in clients_to_close:
+            self._llm_client = None
+        for client in clients_to_close:
             with contextlib.suppress(Exception):
                 await client.aclose()
-        if self._llm_client in self._owned_llm_clients:
-            self._llm_client = None
-        self._owned_llm_clients.clear()
 
     def _get_memory_tools(self):
         """Lazy init memory tools if store available."""

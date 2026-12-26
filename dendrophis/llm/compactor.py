@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from dendrophis.context.tokenizer import count_messages_tokens
@@ -14,6 +16,8 @@ from dendrophis.events import (
     TextDeltaEvent,
     get_event_bus,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from dendrophis.context.manager import ContextManager
@@ -403,8 +407,9 @@ def _find_safe_compaction_end(messages: list[dict[str, Any]], start: int, target
     return start
 
 
-async def _summarize(llm: LLMClient, history_text: str, event_bus: Any) -> str:
+async def _summarize(llm: LLMClient, history_text: str, event_bus: Any = None) -> str:
     """Run the summary LLM call and return the summary text, raising on failure."""
+    del event_bus  # compact() owns emitting the single terminal compaction event.
     summary_prompt = SUMMARY_PROMPT.format(history=history_text)
     summary_messages = [{"role": "user", "content": summary_prompt}]
 
@@ -413,14 +418,10 @@ async def _summarize(llm: LLMClient, history_text: str, event_bus: Any) -> str:
         if isinstance(event, TextDeltaEvent):
             summary_parts.append(event.delta)
         elif isinstance(event, ErrorEvent):
-            if event_bus:
-                event_bus.publish(CompactionFailedEvent(reason=f"LLM error: {event.message}"))
             raise RuntimeError(f"LLM error during compaction: {event.message}")
 
     summary = "".join(summary_parts).strip()
     if not summary:
-        if event_bus:
-            event_bus.publish(CompactionFailedEvent(reason="Compaction summary was empty"))
         raise RuntimeError(
             f"Compaction summary was empty — model returned no content ({len(history_text)} chars of history)"
         )
@@ -458,39 +459,72 @@ async def compact(context: ContextManager, llm: LLMClient, enable_caching: bool 
     summary = ""
     compacted_any = False
 
-    for _round in range(MAX_COMPACTION_ROUNDS):
-        messages = context.messages
-        start = _pinned_start(messages)
-        raw_end = _choose_tail_end(messages, start, context.context_limit, budget_pct, min_msgs)
-        end = _find_safe_compaction_end(messages, start, raw_end)
-        compactable = messages[start:end] if end > start else []
-        if not compactable:
-            break
+    try:
+        for _round in range(MAX_COMPACTION_ROUNDS):
+            messages = context.messages
+            start = _pinned_start(messages)
+            raw_end = _choose_tail_end(messages, start, context.context_limit, budget_pct, min_msgs)
+            end = _find_safe_compaction_end(messages, start, raw_end)
+            compactable = messages[start:end] if end > start else []
+            if not compactable:
+                break
 
-        _shrink_tail_messages(messages, end)
-        history_text = _messages_to_text(compactable, max_chars=history_cap)
-        summary = await _summarize(llm, history_text, event_bus)
+            history_text = _messages_to_text(compactable, max_chars=history_cap)
+            summary = await _summarize(llm, history_text, event_bus)
 
-        summary_message: dict[str, Any] = {
-            "role": "assistant",
-            "content": f"[Context summary — earlier conversation compacted]\n\n{summary}",
-        }
-        if enable_caching and context._config.caching.tier3_on_compaction:
-            summary_message["cache_control"] = {"type": "ephemeral"}
+            # Mutate the kept tail only after the fallible LLM summary succeeds.
+            _shrink_tail_messages(messages, end)
+            summary_message: dict[str, Any] = {
+                "role": "assistant",
+                "content": f"[Context summary — earlier conversation compacted]\n\n{summary}",
+            }
+            if enable_caching and context._config.caching.tier3_on_compaction:
+                summary_message["cache_control"] = {"type": "ephemeral"}
 
-        context.messages = [*messages[:start], summary_message, *messages[end:]]
-        context.recalculate_tokens()
-        context.clear_read_hashes()
-        total_compacted += len(compactable)
-        kept_recent = len(context.messages) - start - 1
-        compacted_any = True
+            context.messages = [*messages[:start], summary_message, *messages[end:]]
+            context.recalculate_tokens()
+            context.clear_read_hashes()
+            total_compacted += len(compactable)
+            kept_recent = len(context.messages) - start - 1
+            compacted_any = True
 
-        if not context.needs_compaction():
-            break
-        # Still over threshold: the tail itself is too big, so shrink it further
-        # on the next pass and merge the new summary with the prior one.
-        budget_pct /= 2
-        min_msgs = max(2, min_msgs - 2)
+            if not context.needs_compaction():
+                break
+            # Still over threshold: the tail itself is too big, so shrink it further
+            # on the next pass and merge the new summary with the prior one.
+            budget_pct /= 2
+            min_msgs = max(2, min_msgs - 2)
+    except asyncio.CancelledError:
+        if event_bus:
+            if compacted_any:
+                tokens_reclaimed = max(0, original_token_count - context.token_count)
+                event_bus.publish(
+                    CompactionCompletedEvent(
+                        previous_token_count=original_token_count,
+                        new_token_count=context.token_count,
+                        tokens_reclaimed=tokens_reclaimed,
+                        summary=summary,
+                    )
+                )
+            else:
+                event_bus.publish(CompactionFailedEvent(reason="Compaction cancelled"))
+        raise
+    except Exception as compaction_error:
+        if compacted_any:
+            logger.warning("Compaction follow-up round failed after earlier commit: %s", compaction_error)
+            if event_bus:
+                tokens_reclaimed = max(0, original_token_count - context.token_count)
+                event_bus.publish(
+                    CompactionCompletedEvent(
+                        previous_token_count=original_token_count,
+                        new_token_count=context.token_count,
+                        tokens_reclaimed=tokens_reclaimed,
+                        summary=summary,
+                    )
+                )
+        elif event_bus:
+            event_bus.publish(CompactionFailedEvent(reason=str(compaction_error)))
+        raise
 
     if not compacted_any:
         reason = "No messages to compact"

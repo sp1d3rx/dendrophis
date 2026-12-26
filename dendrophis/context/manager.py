@@ -263,9 +263,11 @@ class ContextManager:
         else:
             self.transcript.insert(min(insert_index, len(self.transcript)), mirrored)
 
-    def append_user(self, text: str) -> None:
-        msg = make_user_message(text)
-        self._record_message(msg, count_tokens(text))
+    def append_user(self, text: str, images: list[str] | tuple[str, ...] | None = None) -> None:
+        msg = make_user_message(text, images)
+        # Image blocks have no textual tokens; charge the same flat estimate
+        # the tokenizer uses for image_url blocks.
+        self._record_message(msg, count_tokens(text) + 310 * len(images or ()))
         self._mirror_to_transcript(msg)
         self._turn_count += 1
         self._turn_to_index[self._turn_count] = len(self.messages) - 1
@@ -286,7 +288,11 @@ class ContextManager:
         if not self.messages or self.messages[-1].get("role") != "user":
             return False
         popped_message = self.messages.pop()
-        if self.transcript and self.transcript[-1] == popped_message:
+        if (
+            self.transcript
+            and self.transcript[-1].get("role") == "user"
+            and self.transcript[-1].get("content") == popped_message.get("content")
+        ):
             self.transcript.pop()
         if self._turn_count > 0:
             self._turn_to_index.pop(self._turn_count, None)
@@ -337,6 +343,7 @@ class ContextManager:
             if not (isinstance(message.get("content"), str) and message["content"].startswith(prefix))
         ]
         self._rebuild_indexes_after_removal(removal_set)
+        self.recalculate_tokens()
         return len(removed_indices)
 
     def _rebuild_indexes_after_removal(self, removed_indices: set[int]) -> None:
@@ -497,15 +504,17 @@ class ContextManager:
             content = encoded_bytes[: self.MAX_FILE_BYTES].decode("utf-8", errors="ignore") + "\n... [truncated]"
         text = _file_fence(path, content)
 
-        # Track file for caching if enabled
-        if self._config.caching.enabled and self._config.caching.tier2_file_blocks:
+        caching_file_blocks = self._config.caching.enabled and self._config.caching.tier2_file_blocks
+        if caching_file_blocks:
             previous_index = self._file_tracker.get_file_message_index(path)
             if previous_index is not None and 0 <= previous_index < len(self.messages):
                 self.messages[previous_index].pop("cache_control", None)
-            message_index = len(self.messages)  # Index after append_user
-            self._file_tracker.track_file(path, content, self._turn_count, message_index)
 
         self.append_user(text)
+
+        if caching_file_blocks:
+            message_index = len(self.messages) - 1
+            self._file_tracker.track_file(path, content, self._turn_count, message_index)
 
     # ── Sync from API usage ────────────────────────────────────────────────────
 
@@ -573,7 +582,7 @@ class ContextManager:
         cacheable_files = self._file_tracker.get_cacheable_files(self._turn_count)
         for file_path in cacheable_files:
             msg_idx = self._file_tracker.get_file_message_index(file_path)
-            if msg_idx >= 0 and msg_idx < len(self.messages):
+            if msg_idx is not None and 0 <= msg_idx < len(self.messages):
                 # Mark file as cached and add cache_control
                 msg = self.messages[msg_idx]
                 if "cache_control" not in msg:
@@ -585,7 +594,7 @@ class ContextManager:
         self._file_tracker.invalidate_file(path, current_turn=self._turn_count)
         # Remove cache_control from corresponding message
         msg_idx = self._file_tracker.get_file_message_index(path)
-        if msg_idx >= 0 and msg_idx < len(self.messages):
+        if msg_idx is not None and 0 <= msg_idx < len(self.messages):
             self.messages[msg_idx].pop("cache_control", None)
 
     def invalidate_all_file_caches(self) -> None:
@@ -658,31 +667,44 @@ class ContextManager:
             return True
         return False
 
-    def merge_last_turns(self) -> None:
-        """Collapse a continuation-nudge exchange.
+    @staticmethod
+    def _collapse_trailing_nudge(message_list: list[dict[str, Any]]) -> tuple[int, int] | None:
+        """Collapse trailing ``[assistant_pre, user_nudge, *system_msgs, assistant_post]``.
 
-        The nudge is a user message sandwiched between two assistant turns.
-        Remove it and merge the two assistant turns into one, so the nudge never
-        pollutes the persisted transcript. Safe to call repeatedly for
-        back-to-back nudges (each call collapses one nudge). Applied to both
-        the LLM working set and the full-fidelity transcript.
+        Preserves any intervening system messages (such as memory associations)
+        right after the merged assistant turn. Returns ``(pre_index, nudge_index)``
+        in the original list when a merge happened, or ``None``.
         """
-        if len(self.messages) < 3:
-            return
-        merged = _merge_nudge_exchange(self.messages[-3:])
+        if len(message_list) < 3 or message_list[-1].get("role") != "assistant":
+            return None
+        post_index = len(message_list) - 1
+        scan_index = post_index - 1
+        while scan_index >= 0 and message_list[scan_index].get("role") == "system":
+            scan_index -= 1
+        nudge_index = scan_index
+        pre_index = nudge_index - 1
+        if pre_index < 0:
+            return None
+        merged = _merge_nudge_exchange([message_list[pre_index], message_list[nudge_index], message_list[post_index]])
         if merged is None:
-            return
-        self.messages[-3:] = [merged]
-        if len(self.transcript) >= 3:
-            transcript_merged = _merge_nudge_exchange(self.transcript[-3:])
-            if transcript_merged is not None:
-                self.transcript[-3:] = [transcript_merged]
+            return None
+        intervening_systems = message_list[nudge_index + 1 : post_index]
+        message_list[pre_index:] = [merged, *intervening_systems]
+        return (pre_index, nudge_index)
 
-        # The nudge's append_user incremented the turn count; undo it since the
-        # user message is now gone.
-        if self._turn_count > 0:
-            self._turn_to_index.pop(self._turn_count, None)
-            self._turn_count -= 1
+    def merge_last_turns(self) -> None:
+        """Collapse a continuation-nudge exchange across messages and transcript.
+
+        Handles optional intervening ``system`` messages (e.g. surfaced memory
+        associations) between the nudge and the follow-up assistant turn, and
+        rebases positional turn/file-block indexes after removal.
+        """
+        merge_indices = self._collapse_trailing_nudge(self.messages)
+        if merge_indices is None:
+            return
+        self._collapse_trailing_nudge(self.transcript)
+        _pre_index, nudge_index = merge_indices
+        self._rebuild_indexes_after_removal({nudge_index, len(self.messages) + 1})
 
         # Recompute token count from scratch for correctness.
         self.recalculate_tokens()

@@ -29,7 +29,7 @@ OVERRIDE_FILE = Path.home() / ".config" / "dendrophis" / "model_overrides.yaml"
 
 # Process-level mtime cache for OVERRIDE_FILE so hot paths (e.g. LLMClient._build_payload)
 # do not re-parse YAML from disk multiple times per turn.
-_OVERRIDE_FILE_CACHE: tuple[float | None, dict[str, ModelCapabilities]] | None = None
+_OVERRIDE_FILE_CACHE: tuple[int | None, dict[str, ModelCapabilities]] | None = None
 
 
 def _new_yaml(*, safe: bool = False) -> YAML:
@@ -256,31 +256,34 @@ class ModelOverrideStore:
         self.path = path or OVERRIDE_FILE
         self._overrides: dict[str, ModelCapabilities] = {}
         self._loaded = False
+        self._loaded_mtime_ns: int | None = None
 
     def _ensure_dir(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def load(self) -> dict[str, ModelCapabilities]:
-        """Load overrides from YAML file, using an mtime cache for OVERRIDE_FILE."""
+        """Load overrides from YAML file, using an mtime_ns cache for reload detection."""
         global _OVERRIDE_FILE_CACHE
-        if self._loaded:
+        is_default_path = self.path == OVERRIDE_FILE
+        current_mtime_ns: int | None = None
+        try:
+            current_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            current_mtime_ns = None
+
+        if self._loaded and current_mtime_ns == self._loaded_mtime_ns:
             return self._overrides
 
-        is_default_path = self.path == OVERRIDE_FILE
-        current_mtime: float | None = None
-        try:
-            current_mtime = self.path.stat().st_mtime
-        except OSError:
-            current_mtime = None
-
-        if is_default_path and _OVERRIDE_FILE_CACHE is not None and _OVERRIDE_FILE_CACHE[0] == current_mtime:
+        if is_default_path and _OVERRIDE_FILE_CACHE is not None and _OVERRIDE_FILE_CACHE[0] == current_mtime_ns:
             self._overrides = dict(_OVERRIDE_FILE_CACHE[1])
             self._loaded = True
+            self._loaded_mtime_ns = current_mtime_ns
             return self._overrides
 
-        if current_mtime is None:
+        if current_mtime_ns is None:
             self._overrides = {}
             self._loaded = True
+            self._loaded_mtime_ns = None
             if is_default_path:
                 _OVERRIDE_FILE_CACHE = (None, {})
             return self._overrides
@@ -303,8 +306,9 @@ class ModelOverrideStore:
             self._overrides = {}
 
         if is_default_path:
-            _OVERRIDE_FILE_CACHE = (current_mtime, dict(self._overrides))
+            _OVERRIDE_FILE_CACHE = (current_mtime_ns, dict(self._overrides))
         self._loaded = True
+        self._loaded_mtime_ns = current_mtime_ns
         return self._overrides
 
     def save(self) -> None:
@@ -317,12 +321,14 @@ class ModelOverrideStore:
             buf = StringIO()
             yaml_parser.dump(data, buf)
             self.path.write_text(buf.getvalue(), encoding="utf-8")
+            try:
+                new_mtime_ns = self.path.stat().st_mtime_ns
+            except OSError:
+                new_mtime_ns = None
+            self._loaded = True
+            self._loaded_mtime_ns = new_mtime_ns
             if self.path == OVERRIDE_FILE:
-                try:
-                    new_mtime = self.path.stat().st_mtime
-                except OSError:
-                    new_mtime = None
-                _OVERRIDE_FILE_CACHE = (new_mtime, dict(self._overrides))
+                _OVERRIDE_FILE_CACHE = (new_mtime_ns, dict(self._overrides))
         except Exception as save_error:
             logger.error("Failed to save model overrides: %s", save_error)
 

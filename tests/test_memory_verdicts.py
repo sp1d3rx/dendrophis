@@ -245,7 +245,7 @@ class _StubContext:
         self.system_messages: list[str] = []
         self.user_texts: list[str] = []
 
-    def append_user(self, text: str) -> None:
+    def append_user(self, text: str, images=None) -> None:
         self.user_texts.append(text)
 
     def append_system(self, text: str) -> None:

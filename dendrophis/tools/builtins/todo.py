@@ -66,12 +66,12 @@ class TodoTool(BaseTool):
         if action not in ("add", "toggle", "remove", "list"):
             return {"status": "error", "action": action, "error": f"Unknown todo action '{action}'."}
 
+        request_id = uuid.uuid4().hex
         if self._todo_manager is None:
             event_bus = get_event_bus()
-            event_bus.publish(TodoRequestEvent(action=action, text=text, todo_id=todo_id))
-            return {"status": "request_sent", "action": action}
+            event_bus.publish(TodoRequestEvent(action=action, text=text, todo_id=todo_id, request_id=request_id))
+            return {"status": "request_sent", "action": action, "request_id": request_id}
 
-        request_id = uuid.uuid4().hex
         try:
             if action == "add" and text is not None:
                 self._todo_manager.add(text, request_id=request_id)

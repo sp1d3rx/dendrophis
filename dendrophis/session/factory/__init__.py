@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable
 
@@ -139,6 +140,7 @@ class SessionFactory:
         confirmation_results: dict[str, bool] = {}
         cancel_flag = threading.Event()
         stream_lock = threading.Lock()
+        compaction_lock = asyncio.Lock()
 
         # 6. Session Tool Executor (Runs tool calls)
         tool_executor_session = SessionToolExecutor(
@@ -169,6 +171,7 @@ class SessionFactory:
             debug_logger=debug_logger,
             stream_lock=stream_lock,
             cancel_flag=cancel_flag,
+            compaction_lock=compaction_lock,
         )
 
         # 8. Session Facade
@@ -203,6 +206,7 @@ class SessionFactory:
         session._confirmation_results = confirmation_results
         session._cancel_flag = cancel_flag
         session._stream_lock = stream_lock
+        session._compaction_lock = compaction_lock
         session._tool_executor_session = tool_executor_session
 
         # Sync orchestrator state references

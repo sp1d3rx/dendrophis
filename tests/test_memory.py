@@ -974,3 +974,105 @@ class TestMemoryStoreStabilityRegressions:
 
         percent_matches = [tag_name for tag_name, _count in searcher.autocomplete_tags("percent%")]
         assert percent_matches == ["percent%tag"]
+
+    def test_project_primer_verify_preserves_staleness_across_calls_and_reload(self, tmp_path):
+        """Repeated verify_files() calls or reload must keep changed files stale until mark_fresh()."""
+        from dendrophis.memory import project as project_module
+
+        original_dir = project_module._PRIMER_DIR
+        project_module._PRIMER_DIR = tmp_path / "primers"
+        try:
+            target = tmp_path / "module.py"
+            target.write_text("value = 1\n")
+            primer = ProjectPrimer(project_id="stale_test", project_root=str(tmp_path), project_name="stale")
+            primer.add_file("module.py", "value = 1\n", summary="Original summary")
+            save_primer(primer)
+
+            target.write_text("value = 2\n")
+            assert primer.verify_files(tmp_path) == ["module.py"]
+            # Second call before mark_fresh must still report stale!
+            assert primer.verify_files(tmp_path) == ["module.py"]
+            assert primer.has_stale_files()
+
+            # Saving and reloading before mark_fresh must also preserve staleness!
+            save_primer(primer)
+            reloaded = load_primer("stale_test")
+            assert reloaded is not None
+            assert reloaded.verify_files(tmp_path) == ["module.py"]
+
+            # add_file after verify_files must invalidate stale summary & clear _stale_files
+            reloaded.add_file("module.py", "value = 2\n", summary="Fresh summary")
+            assert not reloaded.has_stale_files()
+            assert reloaded.key_files[0].summary == "Fresh summary"
+
+            # mark_fresh advances content_hash and restores mtime_ns so next verify is clean
+            target.write_text("value = 3\n")
+            assert reloaded.verify_files(tmp_path) == ["module.py"]
+            reloaded.mark_fresh("module.py")
+            assert not reloaded.has_stale_files()
+            assert reloaded.key_files[0].mtime_ns > 0
+            assert reloaded.verify_files(tmp_path) == []
+        finally:
+            project_module._PRIMER_DIR = original_dir
+
+    def test_searcher_cache_does_not_thrash_across_threads_and_detects_external_writes(self, tmp_path):
+        """Separate thread-local connections must share cache without thrashing and still
+        invalidate when an external SQLite connection modifies the database."""
+        import sqlite3
+        import threading
+
+        db_path = tmp_path / "threaded_search.db"
+        store = MemoryStore(str(db_path))
+        try:
+            store.save_memory(content="shared cached entry", tags=["shared"])
+            searcher = MemorySearcher(store)
+
+            # Warm cache on main thread.
+            first_bundle = searcher._get_cached_candidates(
+                project_id=None, source=None, tag=None, project_ids=None, need_vectors=False
+            )
+            worker_bundles = []
+
+            def run_in_worker() -> None:
+                worker_bundles.append(
+                    searcher._get_cached_candidates(
+                        project_id=None, source=None, tag=None, project_ids=None, need_vectors=False
+                    )
+                )
+
+            worker_thread = threading.Thread(target=run_in_worker)
+            worker_thread.start()
+            worker_thread.join(timeout=5.0)
+
+            assert len(worker_bundles) == 1
+            # Same cached bundle object reused across threads (no PRAGMA data_version thrash)
+            assert worker_bundles[0] is first_bundle
+
+            # External write via a separate SQLite connection must invalidate cache.
+            external_conn = sqlite3.connect(str(db_path))
+            try:
+                external_conn.execute(
+                    "INSERT INTO memories (id, content, tags, source, created_at, updated_at, score, project_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "ext_mem_1",
+                        "externally inserted entry",
+                        "[]",
+                        "manual",
+                        "2026-12-25T00:00:00",
+                        "2026-12-25T00:00:00",
+                        0.0,
+                        None,
+                    ),
+                )
+                external_conn.commit()
+            finally:
+                external_conn.close()
+
+            after_external_bundle = searcher._get_cached_candidates(
+                project_id=None, source=None, tag=None, project_ids=None, need_vectors=False
+            )
+            assert after_external_bundle is not first_bundle
+            assert any(entry.id == "ext_mem_1" for entry in after_external_bundle[0])
+        finally:
+            store.close()

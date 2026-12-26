@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import json
 import os
 import threading
@@ -47,6 +48,15 @@ class ToolLike(Protocol):
 
     @silent.setter
     def silent(self, value: bool) -> None: ...
+
+
+class _ConfirmationOutcome(enum.Enum):
+    """Explicit outcome of waiting for a tool confirmation prompt."""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
 
 
 class ToolRegistryLike(Protocol):
@@ -104,25 +114,32 @@ class SessionToolExecutor:
         self._cancel_flag = cancel_flag
         self._emit = emit
         self._debug_logger = debug_logger
-        self._confirmation_futures: dict[str, asyncio.Future] = {}
+        self._confirmation_futures: dict[str, asyncio.Future[_ConfirmationOutcome]] = {}
         self._cancel_watcher_task: asyncio.Task | None = None
+        self._cancel_watcher_waiters: int = 0
 
     def respond_to_confirmation(self, request_identifier: str, approved: bool) -> None:
         """Record a confirmation response and wake its waiting coroutine immediately."""
+        outcome = _ConfirmationOutcome.APPROVED if approved else _ConfirmationOutcome.REJECTED
         future = self._confirmation_futures.get(request_identifier)
         if future is not None:
             self._confirmation_results.pop(request_identifier, None)
             target_loop = future.get_loop()
+            if target_loop.is_closed():
+                return
             try:
                 running_loop = asyncio.get_running_loop()
             except RuntimeError:
                 running_loop = None
-            if running_loop is target_loop:
-                if not future.done():
-                    future.set_result(approved)
-            else:
-                target_loop.call_soon_threadsafe(lambda: future.set_result(approved) if not future.done() else None)
-        else:
+            with contextlib.suppress(RuntimeError):
+                if running_loop is target_loop:
+                    if not future.done():
+                        future.set_result(outcome)
+                else:
+                    target_loop.call_soon_threadsafe(lambda: future.set_result(outcome) if not future.done() else None)
+        elif request_identifier in self._pending_confirmations:
+            # Only buffer responses for still-pending requests so late responses
+            # arriving after timeout/cancellation never leak in _confirmation_results.
             self._confirmation_results[request_identifier] = approved
 
     def update_tools(
@@ -190,8 +207,10 @@ class SessionToolExecutor:
 
         # Wait for confirmation responses sequentially so UI frontends never stack
         # concurrent confirmation modals or fight over stdin.
+        watcher_acquired = False
         if pending_approvals:
             self._ensure_cancel_watcher()
+            watcher_acquired = True
         active_request_identifier: str | None = None
         try:
             for call_index, tool_call, reason in pending_approvals:
@@ -199,24 +218,17 @@ class SessionToolExecutor:
                     break
 
                 active_request_identifier = self._emit_confirmation_request(tool_call, reason)
-                approved = await self._wait_for_confirmation(active_request_identifier)
+                outcome = await self._wait_for_confirmation(active_request_identifier)
                 active_request_identifier = None
 
-                if approved is None:
-                    # Timeout or cancellation
-                    # Plain message: _make_error_result performs the JSON encoding.
-                    # (Passing a pre-encoded '{"error": ...}' string here used to
-                    # double-encode it into {"error": "{\\"error\\": ...}"}.)
-                    error_text = (
-                        "Tool execution cancelled"
-                        if self._cancel_flag.is_set()
-                        else "Tool execution timed out waiting for approval"
-                    )
-                    single_result = self._make_error_result(tool_call, error_text)
+                if outcome == _ConfirmationOutcome.CANCELLED:
+                    single_result = self._make_error_result(tool_call, "Tool execution cancelled")
                     results_by_index[call_index] = single_result
-                    if self._cancel_flag.is_set():
-                        break
-                elif not approved:
+                    break
+                if outcome == _ConfirmationOutcome.TIMED_OUT:
+                    single_result = self._make_error_result(tool_call, "Tool execution timed out waiting for approval")
+                    results_by_index[call_index] = single_result
+                elif outcome == _ConfirmationOutcome.REJECTED:
                     single_result = self._make_error_result(tool_call, "Tool execution rejected by user")
                     results_by_index[call_index] = single_result
                 else:
@@ -229,8 +241,8 @@ class SessionToolExecutor:
                 self._cancel_pending_confirmation(active_request_identifier)
             raise
         finally:
-            # No more confirmation waits this turn — stop the cancel watcher.
-            await self._stop_cancel_watcher()
+            if watcher_acquired:
+                await self._stop_cancel_watcher()
 
         # Sort approved tools by original call index to preserve tool call order
         approved_tools.sort(key=lambda approved_item: approved_item[0])
@@ -388,30 +400,36 @@ class SessionToolExecutor:
         )
         return request_identifier
 
-    async def _wait_for_confirmation(self, request_identifier: str) -> bool | None:
-        """Wait for a user confirmation response.
+    async def _wait_for_confirmation(self, request_identifier: str) -> _ConfirmationOutcome:
+        """Wait for a user confirmation response and return an explicit outcome.
 
-        Returns True if approved, False if rejected, None on timeout or cancellation.
         Woken immediately by respond_to_confirmation (or the cancel watcher) — no polling.
         """
         future = self._confirmation_futures.get(request_identifier)
         if future is None:
             # Response already recorded before we started waiting.
-            return self._confirmation_results.pop(request_identifier, None)
+            buffered_decision = self._confirmation_results.pop(request_identifier, None)
+            if buffered_decision is True:
+                return _ConfirmationOutcome.APPROVED
+            if buffered_decision is False:
+                return _ConfirmationOutcome.REJECTED
+            return _ConfirmationOutcome.CANCELLED if self._cancel_flag.is_set() else _ConfirmationOutcome.TIMED_OUT
         try:
-            result = await asyncio.wait_for(future, timeout=CONFIRMATION_TIMEOUT)
+            outcome = await asyncio.wait_for(future, timeout=CONFIRMATION_TIMEOUT)
         except TimeoutError:
-            result = None
+            outcome = _ConfirmationOutcome.CANCELLED if self._cancel_flag.is_set() else _ConfirmationOutcome.TIMED_OUT
         except asyncio.CancelledError:
             self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="cancelled"))
             raise
         finally:
             self._confirmation_futures.pop(request_identifier, None)
             self._pending_confirmations.pop(request_identifier, None)
-        if result is None:
-            reason = "cancelled" if self._cancel_flag.is_set() else "timeout"
-            self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason=reason))
-        return result
+            self._confirmation_results.pop(request_identifier, None)
+        if outcome == _ConfirmationOutcome.CANCELLED:
+            self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="cancelled"))
+        elif outcome == _ConfirmationOutcome.TIMED_OUT:
+            self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="timeout"))
+        return outcome
 
     def _cancel_pending_confirmation(self, request_identifier: str) -> None:
         """Clean up one unawaited confirmation request and notify UI listeners."""
@@ -419,16 +437,21 @@ class SessionToolExecutor:
         self._pending_confirmations.pop(request_identifier, None)
         self._confirmation_results.pop(request_identifier, None)
         if future is not None and not future.done():
-            future.set_result(None)
+            future.set_result(_ConfirmationOutcome.CANCELLED)
         self._emit(ToolConfirmationCancelledEvent(request_id=request_identifier, reason="cancelled"))
 
     def _ensure_cancel_watcher(self) -> None:
-        """Start the single task that resolves pending confirmations when streaming is cancelled."""
+        """Start (or ref-count) the shared task resolving pending confirmations on cancel."""
+        self._cancel_watcher_waiters += 1
         if self._cancel_watcher_task is None or self._cancel_watcher_task.done():
             self._cancel_watcher_task = asyncio.create_task(self._watch_cancel_flag())
 
     async def _stop_cancel_watcher(self) -> None:
-        """Stop the cancel watcher if it is still running (turn ended without cancel)."""
+        """Decrement waiter ref-count and stop the cancel watcher when the last waiter exits."""
+        if self._cancel_watcher_waiters > 0:
+            self._cancel_watcher_waiters -= 1
+        if self._cancel_watcher_waiters > 0:
+            return
         watcher = self._cancel_watcher_task
         self._cancel_watcher_task = None
         if watcher is not None and not watcher.done():
@@ -437,21 +460,12 @@ class SessionToolExecutor:
                 await watcher
 
     async def _watch_cancel_flag(self) -> None:
-        """Mirror the threading cancel flag into pending confirmation futures.
-
-        ``_cancel_flag`` is a ``threading.Event`` set from the UI/cancel thread,
-        which has no native asyncio awaitable. Instead of blocking a thread-pool
-        worker on ``event.wait()`` per confirmation, this single shared task
-        polls the flag on the event loop every ``POLL_INTERVAL`` (100 ms —
-        imperceptible for a cancel) and, once set, resolves every pending
-        confirmation future with ``None`` so the waiting coroutines treat it as
-        a cancellation.
-        """
+        """Mirror the threading cancel flag into pending confirmation futures."""
         while not self._cancel_flag.is_set():
             await asyncio.sleep(POLL_INTERVAL)
         for future in list(self._confirmation_futures.values()):
             if not future.done():
-                future.set_result(None)
+                future.set_result(_ConfirmationOutcome.CANCELLED)
 
     def _parallel_tools_enabled(self) -> bool:
         """Return the configured parallel-execution switch (default: enabled)."""
@@ -567,9 +581,14 @@ class SessionToolExecutor:
         )
 
         # For self-confirming tools, communicate whether to skip interactive UI
+        # and always restore the singleton tool's previous flag afterward.
+        silent_tool_instance = None
+        previous_silent = False
         if self._tool_registry:
             tool_instance = self._tool_registry.get(tool_call.name)
             if tool_instance is not None and getattr(tool_instance, "self_confirming", False):
+                silent_tool_instance = tool_instance
+                previous_silent = bool(getattr(tool_instance, "silent", False))
                 tool_instance.silent = silent
 
         # Execute the tool
@@ -624,6 +643,9 @@ class SessionToolExecutor:
         except Exception as execution_error:
             error_details = str(execution_error)
             single_result = self._make_error_result(tool_call, f"Execution failed: {execution_error}")
+        finally:
+            if silent_tool_instance is not None:
+                silent_tool_instance.silent = previous_silent
 
         duration_seconds = max(0.0, asyncio.get_running_loop().time() - start_time)
 

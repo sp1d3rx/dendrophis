@@ -42,7 +42,7 @@ class _StubContext:
     def __init__(self) -> None:
         self.user_messages: list[str] = []
 
-    def append_user(self, text) -> None:
+    def append_user(self, text, images=None) -> None:
         self.user_messages.append(text)
 
     def needs_compaction(self) -> bool:

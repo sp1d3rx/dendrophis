@@ -6,7 +6,10 @@ Supports multiple backends: spaCy (local), OpenAI (cloud), or none (ngram-only).
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -85,6 +88,8 @@ class OpenAIEmbedder(BaseEmbedder):
         "text-embedding-3-large": 3072,
         "text-embedding-ada-002": 1536,
     }
+    _INITIAL_BACKOFF_SECONDS: ClassVar[float] = 5.0
+    _MAX_BACKOFF_SECONDS: ClassVar[float] = 60.0
 
     def __init__(
         self,
@@ -98,8 +103,12 @@ class OpenAIEmbedder(BaseEmbedder):
         self._model = model
         self._base_url = base_url
         self._api_key = api_key
+        self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
+        self._closed = False
         self._failure_warned = False
+        self._consecutive_failures = 0
+        self._backoff_until = 0.0
 
         if model in self.MODEL_DIMENSIONS:
             if dimension is not None and dimension != self.MODEL_DIMENSIONS[model]:
@@ -118,15 +127,27 @@ class OpenAIEmbedder(BaseEmbedder):
             self._dimension_override = dimension
 
     def close(self) -> None:
-        """Close the persistent HTTP client if opened."""
-        if self._http_client is not None:
-            self._http_client.close()
+        """Close the persistent HTTP client if opened (terminal)."""
+        with self._client_lock:
+            self._closed = True
+            http_client = self._http_client
             self._http_client = None
+        if http_client is not None:
+            with contextlib.suppress(Exception):
+                http_client.close()
 
     def embed(self, text: str) -> np.ndarray | None:
+        with self._client_lock:
+            if self._closed:
+                return None
+            active_client = self._client
+            in_backoff = active_client is None and self._backoff_until > 0.0 and time.monotonic() < self._backoff_until
+        if in_backoff:
+            logger.debug("Embedding skipped during outage backoff (model=%s)", self._model)
+            return None
         try:
-            if self._client is not None:
-                response = self._client.embeddings.create(
+            if active_client is not None:
+                response = active_client.embeddings.create(
                     model=self._model,
                     input=text,
                 )
@@ -139,7 +160,10 @@ class OpenAIEmbedder(BaseEmbedder):
                 return None
             import numpy as np
 
-            self._failure_warned = False
+            with self._client_lock:
+                self._failure_warned = False
+                self._consecutive_failures = 0
+                self._backoff_until = 0.0
             return np.array(embedding, dtype=np.float32)
         except Exception as exc:
             self._warn_failure(str(exc))
@@ -149,7 +173,17 @@ class OpenAIEmbedder(BaseEmbedder):
         """Warn once per outage so a broken embedder is visible - semantic search
         silently degrades to keyword-only while embed() keeps returning None.
         Repeat failures stay at debug until an embed succeeds again."""
-        if self._failure_warned:
+        with self._client_lock:
+            self._consecutive_failures += 1
+            backoff_delay = min(
+                self._MAX_BACKOFF_SECONDS,
+                self._INITIAL_BACKOFF_SECONDS * (2 ** (self._consecutive_failures - 1)),
+            )
+            self._backoff_until = time.monotonic() + backoff_delay
+            already_warned = self._failure_warned
+            if not already_warned:
+                self._failure_warned = True
+        if already_warned:
             logger.debug("Embedding failed (model=%s): %s", self._model, detail)
         else:
             logger.warning(
@@ -157,7 +191,6 @@ class OpenAIEmbedder(BaseEmbedder):
                 self._model,
                 detail,
             )
-            self._failure_warned = True
 
     def _fetch_embedding_httpx(self, text: str) -> list[float] | None:
         """Fetch embedding using a persistent httpx client."""
@@ -175,12 +208,16 @@ class OpenAIEmbedder(BaseEmbedder):
             "input": text,
         }
 
-        if self._http_client is None or self._http_client.is_closed:
-            import httpx
+        with self._client_lock:
+            if self._closed:
+                return None
+            if self._http_client is None or self._http_client.is_closed:
+                import httpx
 
-            self._http_client = httpx.Client(timeout=30.0)
+                self._http_client = httpx.Client(timeout=30.0)
+            http_client = self._http_client
 
-        response = self._http_client.post(url, headers=headers, json=payload)
+        response = http_client.post(url, headers=headers, json=payload)
         response.raise_for_status()
         response_data = response.json()
         return response_data["data"][0]["embedding"]

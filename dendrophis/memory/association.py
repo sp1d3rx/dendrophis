@@ -70,6 +70,11 @@ class MemoryAssociationGenerator:
         """Random interval between associations - feels organic."""
         return random.randint(self._association_min_interval, self._association_max_interval)
 
+    def reset(self) -> None:
+        """Reset turn counter and pick a new trigger interval."""
+        self._turns_since_last = 0
+        self._next_trigger = self._random_trigger_interval()
+
     def on_turn(self, user_message: str) -> MemoryAssociationEvent | None:
         """Called each turn. May return an association, may not."""
         self._turns_since_last += 1
@@ -77,11 +82,15 @@ class MemoryAssociationGenerator:
         if self._turns_since_last < self._next_trigger:
             return None
 
-        # Time to surface something
-        self._turns_since_last = 0
-        self._next_trigger = self._random_trigger_interval()
+        association_event = self._generate_association(user_message)
+        if association_event is not None:
+            self.reset()
+            return association_event
 
-        return self._generate_association(user_message)
+        # Nothing surfaced (e.g. empty store): retry on the next turn instead
+        # of sleeping another full interval.
+        self._turns_since_last = self._next_trigger - 1
+        return None
 
     def _generate_association(self, trigger: str) -> MemoryAssociationEvent | None:
         """Find a memory and frame it with narrative voice."""

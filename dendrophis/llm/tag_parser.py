@@ -23,6 +23,7 @@ Two entry points are used by the rest of the codebase:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from typing import Any
@@ -37,6 +38,8 @@ from dendrophis.events import (
     ToolCallStartEvent,
     ToolCallStreamingEvent,
 )
+
+logger = logging.getLogger(__name__)
 
 # Model "thinking" blocks that must never be executed as tool calls.
 # An unclosed opener swallows the rest of the text on purpose: anything after a
@@ -549,6 +552,7 @@ def _run_tag_state_machine(
         elif parsing_state["mode"] == "tool_calling":
             remaining_content = _scan_tool_calling_mode(remaining_content, parsing_state, events)
         else:
+            logger.warning("Unknown tag parser mode %r; resetting to 'text'", parsing_state.get("mode"))
             parsing_state["mode"] = "text"
     return remaining_content
 

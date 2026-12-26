@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import re
 import subprocess
 from typing import Any
@@ -23,12 +24,14 @@ class BashTool(BaseTool):
     blanket_invalidates_files = True
 
     def __init__(self) -> None:
-        self._precomputed_simulations: dict[str, Any] = {}
+        self._precomputed_simulations: collections.OrderedDict[str, Any] = collections.OrderedDict()
 
     def set_precomputed_simulation(self, command: str, simulation: Any) -> None:
-        """Store a precomputed BashSandbox simulation from the permission layer."""
-        if len(self._precomputed_simulations) >= 64:
-            self._precomputed_simulations.clear()
+        """Store a deterministic BashSandbox simulation from the permission layer."""
+        if command in self._precomputed_simulations:
+            self._precomputed_simulations.move_to_end(command)
+        elif len(self._precomputed_simulations) >= 64:
+            self._precomputed_simulations.popitem(last=False)
         self._precomputed_simulations[command] = simulation
 
     _declared_name = "bash"
@@ -85,7 +88,7 @@ class BashTool(BaseTool):
         full_output: bool = False,
     ) -> dict[str, Any]:
         try:
-            simulation = self._precomputed_simulations.pop(command, None)
+            simulation = self._precomputed_simulations.get(command)
             if simulation is None:
                 simulation = BashSandbox().simulate(command)
             if simulation.dangerous:

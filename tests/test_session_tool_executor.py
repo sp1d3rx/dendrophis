@@ -915,3 +915,40 @@ async def test_task_cancellation_during_confirmation_stops_watcher_and_cleans_pe
     assert pending_confirmations == {}
     assert executor._confirmation_futures == {}
     assert any(isinstance(event, ToolConfirmationCancelledEvent) for event in events_list)
+
+
+@pytest.mark.anyio
+async def test_late_confirmation_response_does_not_leak_and_silent_flag_restores() -> None:
+    """Late responses for non-pending IDs are ignored, singleton silent flag is restored,
+    and BashTool precomputed simulation cache is non-destructive."""
+    from dendrophis.tools.builtins.filesystem.bash import BashTool
+
+    self_confirming_tool = MockTool("write", self_confirming=True)
+    self_confirming_tool.silent = False
+    tool_registry = MockToolRegistry({"write": self_confirming_tool})
+    confirmation_results: dict[str, bool] = {}
+    config = DendrophisConfig()
+    config.permissions.allowed_tools = ["write"]
+
+    executor = SessionToolExecutor(
+        tool_registry=tool_registry,
+        tool_executor=MockToolExecutor(),
+        event_bus=None,
+        config=config,
+        pending_confirmations={},
+        confirmation_results=confirmation_results,
+        cancel_flag=threading.Event(),
+        emit=lambda _event: None,
+    )
+
+    executor.respond_to_confirmation("stale_req_after_timeout", True)
+    assert "stale_req_after_timeout" not in confirmation_results
+
+    await executor._execute_single_tool(MockToolCall(id="call_s", name="write", arguments="{}"), silent=True)
+    assert self_confirming_tool.silent is False
+
+    bash_tool = BashTool()
+    bash_tool.set_precomputed_simulation("echo ok", object())
+    assert "echo ok" in bash_tool._precomputed_simulations
+    await bash_tool.execute(command="echo ok", description="echo")
+    assert "echo ok" in bash_tool._precomputed_simulations

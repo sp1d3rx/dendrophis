@@ -54,7 +54,7 @@ class _FakeContext:
         self.messages: list[dict] = [{"role": "system", "content": "sys"}]
         self.token_count = 100
 
-    def append_user(self, text: str) -> None:
+    def append_user(self, text: str, images=None) -> None:
         self.messages.append({"role": "user", "content": text})
 
     def append_assistant(self, content, tool_calls=None, reasoning_content=None) -> None:
