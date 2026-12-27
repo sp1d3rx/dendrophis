@@ -6,12 +6,10 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 import threading
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from dendrophis.events.bus import EventBus
@@ -24,7 +22,6 @@ from dendrophis.events.types import (
     CompactionFailedEvent,
     CompactionStartedEvent,
     CompactRequest,
-    ConfigChangeRequest,
     ConfigReloadedEvent,
     ContextUpdatedEvent,
     EditApprovalEvent,
@@ -51,7 +48,6 @@ from dendrophis.events.types import (
     PythonExecProposalEvent,
     ReasoningDeltaEvent,
     ReasoningEffortChangedEvent,
-    ReasoningEffortChangeRequest,
     RetryEvent,
     ScoutProgressEvent,
     SendMessageRequest,
@@ -65,7 +61,6 @@ from dendrophis.events.types import (
     SubagentTaskFinishedEvent,
     SubagentTaskStartedEvent,
     TemperatureChangedEvent,
-    TemperatureChangeRequest,
     TextDeltaEvent,
     TodoChangedEvent,
     TodoUpdatedEvent,
@@ -84,6 +79,7 @@ from dendrophis.events.types import (
     WriteApprovalEvent,
     WriteProposalEvent,
 )
+from dendrophis.web import memories
 from dendrophis.web.approvals import ApprovalRegistry
 from dendrophis.web.connection import ConnectionRegistry
 from dendrophis.web.filesystem import (
@@ -92,8 +88,31 @@ from dendrophis.web.filesystem import (
     extract_diff_from_content,
     extract_file_path_from_args,
 )
+from dendrophis.web.handlers import memory as memory_handlers
+from dendrophis.web.handlers import misc as misc_handlers
+from dendrophis.web.handlers import session as session_handlers
+from dendrophis.web.handlers import tools as tool_handlers
+from dendrophis.web.handlers.context import HandlerContext
 from dendrophis.web.history import ChatHistory
 from dendrophis.web.session_state import SessionState
+from dendrophis.web.settings_screen import (
+    WebSettingsScreen,
+)
+from dendrophis.web.settings_screen import (
+    export_session_markdown as build_export_markdown,
+)
+from dendrophis.web.settings_screen import (
+    primer_payload as build_primer_payload,
+)
+from dendrophis.web.settings_screen import (
+    skills_payload as build_skills_payload,
+)
+from dendrophis.web.settings_screen import (
+    track_primer_file as build_track_primer_file,
+)
+from dendrophis.web.settings_screen import (
+    untrack_primer_file as build_untrack_primer_file,
+)
 from dendrophis.web.stream_buffers import StreamBuffers
 
 logger = logging.getLogger(__name__)
@@ -106,25 +125,6 @@ logger = logging.getLogger(__name__)
 # the web tests monkeypatch on this module — keep them here.
 _SEND_TIMEOUT_S = 10.0
 _CLIENT_QUEUE_MAX = 512
-
-
-def llm_settings_snapshot(llm_config: Any) -> dict[str, Any]:
-    """Build the webui settings-screen snapshot from an LLMConfig instance."""
-    return {
-        "model": getattr(llm_config, "model", ""),
-        "temperature": getattr(llm_config, "temperature", None),
-        "reasoning_effort": getattr(llm_config, "reasoning_effort", None),
-        "max_tokens": getattr(llm_config, "max_tokens", None),
-        "top_k": getattr(llm_config, "top_k", None),
-        "top_p": getattr(llm_config, "top_p", None),
-        "min_p": getattr(llm_config, "min_p", None),
-        "repetition_penalty": getattr(llm_config, "repetition_penalty", None),
-        "presence_penalty": getattr(llm_config, "presence_penalty", None),
-        "frequency_penalty": getattr(llm_config, "frequency_penalty", None),
-        "context_limit": getattr(llm_config, "context_limit", None),
-        "compaction_threshold": getattr(llm_config, "compaction_threshold", None),
-        "timeout": getattr(llm_config, "timeout", None),
-    }
 
 
 class EventBridge:
@@ -154,18 +154,24 @@ class EventBridge:
             session_provider=lambda: self._config_session,
             session_id_provider=lambda: self._session_identity()["session_id"],
         )
-        # Optional callable returning the current settings dict for the
-        # webui settings screen; pushed on connect and on every change.
-        self._settings_provider: Callable[[], dict[str, Any]] | None = None
-        # Session attached for the full schema-driven settings screen.
-        self._config_session: Any = None
+        # Settings screen domain (bridge.py split, Phase A step 3): the
+        # provider callable, the attached config session, and the calibration
+        # task live in WebSettingsScreen. The bridge keeps the
+        # _config_session / _settings_provider / _calibration_task properties
+        # forwarding to it so server.py, the inbound router, and the web tests
+        # keep their attribute names.
+        self._settings = WebSettingsScreen(
+            state_lock=self._state_lock,
+            broadcast=self.broadcast,
+            event_bus_provider=lambda: self.event_bus,
+            resolve_target_loop=self._resolve_target_loop,
+        )
         self._mcp_status: dict[str, Any] = {
             "success": None,
             "connected_servers": [],
             "tool_count": 0,
             "error": "",
         }
-        self._calibration_task: asyncio.Task[Any] | None = None
 
         # Extracted lock-free state objects (bridge.py split, Phase A step 1).
         # The bridge keeps the single _state_lock above; these holders own the
@@ -182,6 +188,20 @@ class EventBridge:
         )
         self._approvals = ApprovalRegistry(self._state_lock)
         self._filesystem = FilesystemTracker(self._state_lock)
+        # One frozen bundle of the services the extracted handler functions
+        # need (bridge.py split, Phase A step 3); handlers never touch the
+        # bridge object itself.
+        self._handler_context = HandlerContext(
+            broadcast=self.broadcast,
+            state_lock=self._state_lock,
+            session_state=self._session_state,
+            stats_snapshot=self._stats_snapshot,
+            approvals=self._approvals,
+            chat_history=self._chat_history,
+            filesystem=self._filesystem,
+            reset_stream_buffers=lambda: self._reset_stream_buffers(),
+            session_identity=self._session_identity,
+        )
 
     @property
     def _session_stats(self) -> dict[str, Any]:
@@ -242,13 +262,36 @@ class EventBridge:
         """Live chat-history event buffer (owned by ChatHistory); kept for tests."""
         return self._chat_history.entries
 
+    @property
+    def _config_session(self) -> Any:
+        """Session attached for the settings screen (owned by WebSettingsScreen)."""
+        return self._settings.config_session
+
+    @_config_session.setter
+    def _config_session(self, session: Any) -> None:
+        self._settings.config_session = session
+
+    @property
+    def _settings_provider(self) -> Callable[[], dict[str, Any]] | None:
+        """Settings snapshot provider (owned by WebSettingsScreen)."""
+        return self._settings.settings_provider
+
+    @property
+    def _calibration_task(self) -> asyncio.Task[Any] | None:
+        """In-flight calibration task (owned by WebSettingsScreen)."""
+        return self._settings.calibration_task
+
+    @_calibration_task.setter
+    def _calibration_task(self, task: asyncio.Task[Any] | None) -> None:
+        self._settings.calibration_task = task
+
     def set_settings_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
         """Register the settings snapshot provider used by the settings screen."""
-        self._settings_provider = provider
+        self._settings.set_settings_provider(provider)
 
     def set_config_session(self, session: Any) -> None:
         """Attach the session so the full settings screen can read/apply config."""
-        self._config_session = session
+        self._settings.set_config_session(session)
 
     def _session_identity(self) -> dict[str, str]:
         """Current session id and saved-file path, read live from the attached session."""
@@ -266,27 +309,14 @@ class EventBridge:
         return self._session_state.stats_snapshot(self._session_identity())
 
     def _broadcast_settings_schema(self) -> None:
-        if self._config_session is None:
-            return
-        try:
-            from dendrophis.web.settings import build_settings_payload
-
-            self.broadcast("SETTINGS_SCHEMA", build_settings_payload(self._config_session))
-        except Exception:
-            logger.debug("Settings schema broadcast failed", exc_info=True)
+        self._settings.broadcast_settings_schema()
 
     def has_connected_clients(self) -> bool:
         """True when at least one WebSocket or SSE browser client is attached."""
         return self._connections.has_listeners()
 
     def _current_settings(self) -> dict[str, Any] | None:
-        if self._settings_provider is None:
-            return None
-        try:
-            return self._settings_provider()
-        except Exception:
-            logger.debug("Settings provider failed", exc_info=True)
-            return None
+        return self._settings.current_settings()
 
     def _bind_loop(self, candidate_loop: asyncio.AbstractEventLoop | None) -> None:
         self._connections.bind_loop(candidate_loop)
@@ -1460,77 +1490,19 @@ class EventBridge:
             )
 
     def _handle_memory_saved(self, event: MemorySavedEvent) -> None:
-        self.broadcast(
-            "MEMORY_RETRIEVAL",
-            {
-                "id": event.memory_id,
-                "content": event.content[:16000],
-                "relevance": 1.0,
-                "action": "saved",
-                "tags": event.tags,
-            },
-        )
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🧠 Memory saved [{', '.join(event.tags)}]: '{event.content[:80]}...'",
-                "level": "info",
-            },
-        )
+        memory_handlers.handle_memory_saved(self._handler_context, event)
 
     def _handle_memory_association(self, event: MemoryAssociationEvent) -> None:
-        self.broadcast(
-            "MEMORY_RETRIEVAL",
-            {
-                "id": event.memory_id,
-                "content": (event.memory_content or event.memory_summary)[:16000],
-                "summary": event.memory_summary,
-                "relevance": event.relevance_score,
-                "action": "association",
-                "confidence": event.confidence,
-                "tags": [event.confidence, event.source],
-            },
-        )
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"💡 Memory association ({event.confidence}): {event.memory_summary}",
-                "level": "info",
-            },
-        )
+        memory_handlers.handle_memory_association(self._handler_context, event)
 
     def _handle_memory_search_request(self, event: MemorySearchRequest) -> None:
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"\U0001f50d Searching memories: '{event.query[:60]}' (limit {event.limit})",
-                "level": "info",
-            },
-        )
+        memory_handlers.handle_memory_search_request(self._handler_context, event)
 
     def _handle_memory_search(self, event: MemorySearchResponse) -> None:
-        for search_result in event.results[:8]:
-            result_tags = search_result.get("tags") if isinstance(search_result, dict) else []
-            self.broadcast(
-                "MEMORY_RETRIEVAL",
-                {
-                    # SearchMemoryTool serializes results as memory_id/summary;
-                    # fall back to the legacy id/content keys for older payloads.
-                    "id": str(search_result.get("memory_id") or search_result.get("id", "mem")),
-                    "content": str(search_result.get("content") or search_result.get("summary", ""))[:16000],
-                    "summary": str(search_result.get("summary", ""))[:400],
-                    "relevance": float(search_result.get("score", 0.8)),
-                    "action": "retrieved",
-                    "query": event.query,
-                    "tags": result_tags if isinstance(result_tags, list) else [],
-                },
-            )
+        memory_handlers.handle_memory_search(self._handler_context, event)
 
     def _handle_memory_stats(self, event: MemoryStatsUpdatedEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["total_memories"] = event.total_memories
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        memory_handlers.handle_memory_stats(self._handler_context, event)
 
     def _handle_primer_loaded(self, event: PrimerLoadedEvent) -> None:
         project_name = event.project_name or "Project Primer"
@@ -1680,283 +1652,70 @@ class EventBridge:
 
     def _handle_approval_response(self, event: Any) -> None:
         """Bridge Edit/Write/Append/PythonExec approval responses onto the APPROVAL wire type."""
-        with self._state_lock:
-            self._approvals.pop(event.request_id)
-        kind_by_event_type = {
-            "EditApprovalEvent": "edit",
-            "WriteApprovalEvent": "write",
-            "AppendApprovalEvent": "append",
-            "PythonExecApprovalEvent": "python_exec",
-        }
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": kind_by_event_type.get(type(event).__name__, "unknown"),
-                "phase": "approved" if event.approved else "rejected",
-                "request_id": event.request_id,
-            },
-        )
+        tool_handlers.handle_approval_response(self._handler_context, event)
 
     def _handle_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
-        with self._state_lock:
-            self._approvals.record(event.request_id, "tool_confirmation")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "tool_confirmation",
-                "phase": "request",
-                "request_id": event.request_id,
-                "tool_name": event.tool_name,
-                "arguments": event.arguments[:4000],
-                "reason": event.reason,
-            },
-        )
+        tool_handlers.handle_tool_confirmation_request(self._handler_context, event)
 
     def _handle_tool_confirmation_response(self, event: ToolConfirmationResponseEvent) -> None:
-        with self._state_lock:
-            self._approvals.pop(event.request_id)
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "tool_confirmation",
-                "phase": "approved" if event.approved else "rejected",
-                "request_id": event.request_id,
-            },
-        )
+        tool_handlers.handle_tool_confirmation_response(self._handler_context, event)
 
     def _handle_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
-        with self._state_lock:
-            self._approvals.pop(event.request_id)
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "tool_confirmation",
-                "phase": "cancelled",
-                "request_id": event.request_id,
-                "reason": event.reason,
-            },
-        )
+        tool_handlers.handle_tool_confirmation_cancelled(self._handler_context, event)
 
     def _handle_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
-        with self._state_lock:
-            self._approvals.record(event.request_id, "multiple_choice")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "multiple_choice",
-                "phase": "request",
-                "request_id": event.request_id,
-                "question": event.question,
-                "options": list(event.options),
-            },
-        )
+        tool_handlers.handle_multiple_choice_request(self._handler_context, event)
 
     def _handle_multiple_choice_response(self, event: MultipleChoiceResponseEvent) -> None:
-        with self._state_lock:
-            self._approvals.pop(event.request_id)
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "multiple_choice",
-                "phase": "answered",
-                "request_id": event.request_id,
-                "selected_option": event.selected_option,
-            },
-        )
+        tool_handlers.handle_multiple_choice_response(self._handler_context, event)
 
     def _handle_tool_call_delta(self, event: ToolCallDeltaEvent) -> None:
-        if not event.arguments_delta:
-            return
-        self.broadcast("TOOL_CALL_DELTA", {"index": event.index, "delta": event.arguments_delta})
+        tool_handlers.handle_tool_call_delta(self._handler_context, event)
 
     def _handle_tool_call_done(self, event: ToolCallDoneEvent) -> None:
-        tool_call = event.tool_call
-        self.broadcast(
-            "TOOL_CALL_DONE",
-            {
-                "index": tool_call.index,
-                "id": tool_call.id,
-                "name": tool_call.name,
-                "arguments": tool_call.arguments,
-            },
-        )
+        tool_handlers.handle_tool_call_done(self._handler_context, event)
 
     def _handle_hint(self, event: HintEvent) -> None:
-        self.broadcast("HINT", {"text": event.text, "icon": event.icon})
+        misc_handlers.handle_hint(self._handler_context, event)
 
     def _handle_config_reloaded(self, event: ConfigReloadedEvent) -> None:
-        self.broadcast("CONFIG_RELOADED", {"external": event.external})
-        self._handle_settings_changed(None)
-        self._broadcast_settings_schema()
+        self._settings.handle_config_reloaded(event)
 
     def _handle_settings_changed(self, event: Any) -> None:
         """Re-broadcast the settings snapshot after any settings change."""
-        current_settings = self._current_settings()
-        if current_settings is not None:
-            self.broadcast("SETTINGS", {"settings": current_settings})
+        self._settings.handle_settings_changed(event)
 
     def broadcast_settings_schema(self) -> None:
         """Broadcast the current settings schema snapshot to all connected clients."""
-        self._broadcast_settings_schema()
+        self._settings.broadcast_settings_schema()
 
     def switch_config_file(self, path: str) -> str | None:
         """Switch the active config file and broadcast the refreshed schema."""
-        if self._config_session is None:
-            return "No session attached"
-        if not path:
-            return "Missing config path"
-        try:
-            self._config_session.switch_config(path)
-        except Exception as switch_error:
-            return f"Config switch failed: {switch_error}"
-        self._broadcast_settings_schema()
-        return None
+        return self._settings.switch_config_file(path)
 
     def _handle_settings_save(self, payload: dict[str, Any]) -> None:
         """Apply a full settings-screen save and re-broadcast the schema."""
-        error = self.save_settings(payload)
-        self.broadcast("SETTINGS_SAVE_RESULT", {"error": error} if error else {"error": None})
-        if not error:
-            self._broadcast_settings_schema()
+        self._settings.handle_settings_save(payload)
 
     def _handle_settings_switch_config(self, path: str) -> None:
         """Switch the active config file from the settings screen header."""
-        if self._config_session is None or not path:
-            return
-        error = self.switch_config_file(path)
-        if error:
-            self.broadcast("SETTINGS_SAVE_RESULT", {"error": error})
+        self._settings.handle_settings_switch_config(path)
 
     def get_skills_payload(self) -> dict[str, Any] | None:
         """Build the list of available skills for sidebar and autocomplete."""
-        skill_manager = getattr(self._config_session, "_skill_manager", None)
-        if skill_manager is None:
-            return None
-        skills_list: list[dict[str, str]] = []
-        for skill_name in skill_manager.list_skills():
-            skill_instance = skill_manager.get_skill(skill_name)
-            if skill_instance is None:
-                continue
-            first_line = (skill_instance.description or "").splitlines()[0] if skill_instance.description else ""
-            skills_list.append({"name": skill_name, "description": first_line})
-        return {"skills": skills_list}
+        return build_skills_payload(self._config_session)
 
     def get_memories_payload(self, query: str = "", limit: int = 50) -> dict[str, Any]:
         """List or search memories from the attached session's MemoryStore."""
-        memory_store = getattr(self._config_session, "memory_store", None) or getattr(
-            self._config_session, "_memory_store", None
-        )
-        if memory_store is None:
-            return {"memories": [], "available": False}
-        cleaned_query = query.strip()
-        try:
-            if cleaned_query:
-                if hasattr(memory_store, "list_memories"):
-                    from dendrophis.memory.search import MemorySearcher
-
-                    search_results = MemorySearcher(memory_store).search(query=cleaned_query, limit=limit)
-                    memories = [
-                        {
-                            "id": str(getattr(result_item.memory, "id", "") or ""),
-                            "content": str(getattr(result_item.memory, "content", "")),
-                            "summary": str(getattr(result_item.memory, "summary", "") or ""),
-                            "tags": list(getattr(result_item.memory, "tags", []) or []),
-                            "source": str(getattr(result_item.memory, "source", "") or ""),
-                            "project_id": str(getattr(result_item.memory, "project_id", "") or ""),
-                            "session_id": str(getattr(result_item.memory, "session_id", "") or ""),
-                            "created_at": str(getattr(result_item.memory, "created_at", "") or ""),
-                            "updated_at": str(getattr(result_item.memory, "updated_at", "") or ""),
-                            "score": float(getattr(result_item, "score", 0.0) or 0.0),
-                        }
-                        for result_item in search_results
-                    ]
-                else:
-                    rows = memory_store.search(cleaned_query, limit=limit)
-                    memories = [
-                        {
-                            "id": str(getattr(row, "memory_id", "") or getattr(row, "id", "")),
-                            "content": str(getattr(row, "content", "")),
-                            "summary": str(getattr(row, "summary", "") or ""),
-                            "tags": list(getattr(row, "tags", []) or []),
-                            "source": str(getattr(row, "source", "") or ""),
-                            "project_id": str(getattr(row, "project_id", "") or ""),
-                            "session_id": str(getattr(row, "session_id", "") or ""),
-                            "created_at": str(getattr(row, "created_at", "") or ""),
-                            "updated_at": str(getattr(row, "updated_at", "") or ""),
-                            "score": float(getattr(row, "score", 0.0) or 0.0),
-                        }
-                        for row in rows
-                    ]
-            else:
-                if hasattr(memory_store, "list_memories"):
-                    rows = memory_store.list_memories(limit=limit, include_embeddings=False)
-                elif hasattr(memory_store, "list_recent"):
-                    rows = memory_store.list_recent(limit=limit)
-                else:
-                    rows = []
-                memories = [
-                    {
-                        "id": str(getattr(row, "id", "") or getattr(row, "memory_id", "")),
-                        "content": str(getattr(row, "content", "")),
-                        "summary": str(getattr(row, "summary", "") or ""),
-                        "tags": list(getattr(row, "tags", []) or []),
-                        "source": str(getattr(row, "source", "") or ""),
-                        "project_id": str(getattr(row, "project_id", "") or ""),
-                        "session_id": str(getattr(row, "session_id", "") or ""),
-                        "created_at": str(getattr(row, "created_at", "") or ""),
-                        "updated_at": str(getattr(row, "updated_at", "") or ""),
-                    }
-                    for row in rows
-                ]
-            return {"memories": memories, "available": True}
-        except Exception as memory_error:
-            logger.debug("Memory query failed: %s", memory_error)
-            return {"memories": [], "available": False, "error": str(memory_error)}
+        return memories.memories_payload(self._config_session, query, limit)
 
     def get_memory_by_id(self, memory_id: str) -> dict[str, Any] | None:
         """Return a single full memory record (without embedding blob) or None."""
-        memory_store = getattr(self._config_session, "memory_store", None) or getattr(
-            self._config_session, "_memory_store", None
-        )
-        if memory_store is None or not memory_id:
-            return None
-        try:
-            if hasattr(memory_store, "get_memory"):
-                entry = memory_store.get_memory(memory_id)
-                if entry is None:
-                    return None
-                if hasattr(entry, "to_dict"):
-                    record = entry.to_dict()
-                    record.pop("embedding_blob", None)
-                    return record
-                return {
-                    "id": str(getattr(entry, "id", "") or memory_id),
-                    "content": str(getattr(entry, "content", "")),
-                    "summary": str(getattr(entry, "summary", "") or ""),
-                    "tags": list(getattr(entry, "tags", []) or []),
-                    "source": str(getattr(entry, "source", "") or ""),
-                    "project_id": str(getattr(entry, "project_id", "") or ""),
-                    "session_id": str(getattr(entry, "session_id", "") or ""),
-                    "created_at": str(getattr(entry, "created_at", "") or ""),
-                    "updated_at": str(getattr(entry, "updated_at", "") or ""),
-                }
-        except Exception as lookup_error:
-            logger.debug("Memory lookup failed for %s: %s", memory_id, lookup_error)
-        return None
+        return memories.memory_by_id(self._config_session, memory_id)
 
     def delete_memory(self, memory_id: str) -> str | None:
         """Delete a memory by ID; returns error string or None on success."""
-        memory_store = getattr(self._config_session, "memory_store", None) or getattr(
-            self._config_session, "_memory_store", None
-        )
-        if memory_store is None:
-            return "Memory store unavailable."
-        if not memory_id:
-            return "Missing memory id."
-        deleted = memory_store.delete_memory(memory_id)
-        if not deleted:
-            return f"Memory not found: {memory_id}"
-        return None
+        return memories.delete_memory_record(self._config_session, memory_id)
 
     def update_memory(
         self,
@@ -1966,121 +1725,21 @@ class EventBridge:
         tags: list[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Update a memory's content and/or tags; returns (record, error_message)."""
-        memory_store = getattr(self._config_session, "memory_store", None) or getattr(
-            self._config_session, "_memory_store", None
-        )
-        if memory_store is None:
-            return None, "Memory store unavailable."
-        if not memory_id:
-            return None, "Missing memory id."
-        update_fields: dict[str, Any] = {}
-        if content is not None:
-            cleaned_content = content.strip()
-            if not cleaned_content:
-                return None, "Memory content cannot be empty."
-            update_fields["content"] = cleaned_content
-        if tags is not None:
-            normalized_tags: list[str] = []
-            seen_tags: set[str] = set()
-            for raw_tag in tags:
-                cleaned_tag = str(raw_tag).strip()
-                if cleaned_tag and cleaned_tag not in seen_tags:
-                    seen_tags.add(cleaned_tag)
-                    normalized_tags.append(cleaned_tag)
-            update_fields["tags"] = normalized_tags
-        if not update_fields:
-            return None, "No fields to update."
-        try:
-            updated_entry = memory_store.update_memory(memory_id, **update_fields)
-        except ValueError as validation_error:
-            return None, str(validation_error)
-        except Exception as update_error:
-            logger.debug("Memory update failed for %s: %s", memory_id, update_error)
-            return None, f"Update failed: {update_error}"
-        if updated_entry is None:
-            return None, f"Memory not found: {memory_id}"
-        if hasattr(updated_entry, "to_dict"):
-            record = updated_entry.to_dict()
-            record.pop("embedding_blob", None)
-            return record, None
-        return {
-            "id": str(getattr(updated_entry, "id", "") or memory_id),
-            "content": str(getattr(updated_entry, "content", "")),
-            "summary": str(getattr(updated_entry, "summary", "") or ""),
-            "tags": list(getattr(updated_entry, "tags", []) or []),
-            "source": str(getattr(updated_entry, "source", "") or ""),
-            "project_id": str(getattr(updated_entry, "project_id", "") or ""),
-            "session_id": str(getattr(updated_entry, "session_id", "") or ""),
-            "created_at": str(getattr(updated_entry, "created_at", "") or ""),
-            "updated_at": str(getattr(updated_entry, "updated_at", "") or ""),
-        }, None
+        return memories.update_memory_record(self._config_session, memory_id, content=content, tags=tags)
 
     def get_primer_payload(self) -> dict[str, Any]:
         """Return tracked primer files and metadata from the attached session."""
-        if self._config_session is None:
-            return {"available": False, "files": [], "project_name": ""}
-        primer_manager = getattr(self._config_session, "_primer", None)
-        tracked_files: list[str] = []
-        if primer_manager is not None and hasattr(primer_manager, "get_tracked_files"):
-            with contextlib.suppress(Exception):
-                tracked_files = list(primer_manager.get_tracked_files())
-        elif hasattr(self._config_session, "_tracked_files"):
-            with contextlib.suppress(Exception):
-                tracked_files = list(self._config_session._tracked_files)
-        return {
-            "available": True,
-            "project_name": str(getattr(primer_manager, "project_name", "") or Path.cwd().name),
-            "files": tracked_files,
-        }
+        return build_primer_payload(self._config_session)
 
     def track_primer_file(self, file_path: str) -> str | None:
-        if self._config_session is None or not hasattr(self._config_session, "track_file"):
-            return "Primer unavailable."
-        cleaned_path = file_path.strip()
-        if not cleaned_path:
-            return "Missing file path."
-        if not self._config_session.track_file(cleaned_path):
-            return f"Could not track file: {cleaned_path}"
-        return None
+        return build_track_primer_file(self._config_session, file_path)
 
     def untrack_primer_file(self, file_path: str) -> str | None:
-        if self._config_session is None or not hasattr(self._config_session, "untrack_file"):
-            return "Primer unavailable."
-        cleaned_path = file_path.strip()
-        if not cleaned_path:
-            return "Missing file path."
-        if not self._config_session.untrack_file(cleaned_path):
-            return f"Could not untrack file: {cleaned_path}"
-        return None
+        return build_untrack_primer_file(self._config_session, file_path)
 
     def export_session_markdown(self) -> tuple[str, str]:
         """Render the current session conversation as Markdown and return (filename, content)."""
-        session_id = str(getattr(self._config_session, "session_id", "") or "session")[:8]
-        filename = f"dendrophis-{session_id}.md"
-        context_obj = getattr(self._config_session, "context", None)
-        messages = getattr(context_obj, "messages", []) if context_obj is not None else []
-        lines: list[str] = [f"# Dendrophis Session `{session_id}`", ""]
-        for message_entry in messages:
-            if not isinstance(message_entry, dict):
-                continue
-            role = str(message_entry.get("role", "unknown")).capitalize()
-            content = message_entry.get("content", "")
-            if isinstance(content, list):
-                text_parts = [
-                    str(part.get("text", ""))
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                body = "\n".join(text_parts)
-            else:
-                body = str(content or "")
-            if not body.strip():
-                continue
-            lines.append(f"## {role}")
-            lines.append("")
-            lines.append(body)
-            lines.append("")
-        return filename, "\n".join(lines)
+        return build_export_markdown(self._config_session)
 
     def get_debug_log(self, limit: int = 200) -> list[dict[str, Any]]:
         """Return recent buffered events for the Debug Log modal."""
@@ -2093,73 +1752,15 @@ class EventBridge:
         Returns an error string when calibration cannot start; the result
         itself arrives asynchronously as SETTINGS_CALIBRATION_DONE.
         """
-        if self._config_session is None:
-            return "No session attached"
-        model_id = str(payload.get("model_id") or "").strip()
-        if not model_id:
-            return "Please specify a model name to calibrate."
-        llm_config = getattr(self._config_session.config, "llm", None)
-        base_url = str(payload.get("base_url") or "").strip() or getattr(llm_config, "base_url", "")
-        api_key = str(payload.get("api_key") or "").strip() or getattr(llm_config, "api_key", "")
-        try:
-            target_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            target_loop = self._resolve_target_loop()
-        if target_loop is None or target_loop.is_closed():
-            return "Calibration unavailable: no event loop."
-        with self._state_lock:
-            if self._calibration_task is not None and not self._calibration_task.done():
-                return "Calibration already in progress."
-            calibration_task = target_loop.create_task(self._run_calibration(model_id, base_url, api_key))
-            self._calibration_task = calibration_task
-        return None
+        return self._settings.start_calibration(payload, run_calibration=self._run_calibration)
 
     async def _run_calibration(self, model_id: str, base_url: str, api_key: str) -> None:
         """Run calibration in the background and push the populated form back to clients."""
-        from dendrophis.llm.calibration import (
-            calibrate_model,
-            diff_calibration_changes,
-            format_calibration_changes,
-            format_calibration_summary,
-        )
-
-        try:
-            capabilities = await calibrate_model(model_id=model_id, base_url=base_url, api_key=api_key, force=True)
-            summary_text = format_calibration_summary(capabilities)
-            saved_llm = self._config_session.config_loader._raw.get("llm") or {}
-            changes_text = format_calibration_changes(diff_calibration_changes(capabilities, saved_llm))
-            from dendrophis.web.settings import apply_calibration_to_payload, build_settings_payload
-
-            refreshed_payload = build_settings_payload(self._config_session)
-            apply_calibration_to_payload(refreshed_payload, capabilities)
-            self.broadcast("SETTINGS_SCHEMA", refreshed_payload)
-            if changes_text:
-                message = f"Calibrated {model_id} — changes vs saved config: {changes_text}. Review and Save."
-            else:
-                message = f"Calibrated {model_id} — config already matches ({summary_text})."
-            self.broadcast("SETTINGS_CALIBRATION_DONE", {"model": model_id, "message": message})
-        except asyncio.CancelledError:
-            raise
-        except Exception as calibration_error:
-            logger.debug("Calibration failed", exc_info=True)
-            self.broadcast("SETTINGS_CALIBRATION_DONE", {"model": model_id, "error": str(calibration_error)})
-        finally:
-            current_task = asyncio.current_task()
-            with self._state_lock:
-                if self._calibration_task is current_task:
-                    self._calibration_task = None
+        await self._settings.run_calibration(model_id, base_url, api_key)
 
     def save_settings(self, payload: dict[str, Any]) -> str | None:
         """Apply a settings save synchronously; returns an error string or None."""
-        if self._config_session is None:
-            return "No session attached"
-        from dendrophis.web.settings import apply_settings_changes
-
-        try:
-            return apply_settings_changes(self._config_session, payload)
-        except Exception as save_exception:
-            logger.debug("Settings save failed", exc_info=True)
-            return f"Save failed: {save_exception}"
+        return self._settings.save_settings(payload)
 
     def apply_settings(self, key: str, value: Any) -> str | None:
         """Apply one settings-screen change; returns an error string or None.
@@ -2168,35 +1769,10 @@ class EventBridge:
         events (which persist and emit change notifications); everything else
         uses the generic ConfigChangeRequest setter.
         """
-        if self.event_bus is None:
-            return "No event bus attached; settings are unavailable."
-        if key == "temperature":
-            try:
-                parsed_value = float(value)
-            except (TypeError, ValueError):
-                return f"Invalid temperature: {value!r}"
-            self.event_bus.publish(TemperatureChangeRequest(temperature=parsed_value))
-        elif key == "reasoning_effort":
-            normalized = str(value).strip().lower() if value is not None else ""
-            if normalized == "default":
-                normalized = None
-            self.event_bus.publish(ReasoningEffortChangeRequest(reasoning_effort=normalized or None))
-        elif key in ("max_tokens", "top_k", "context_limit"):
-            try:
-                parsed_value = int(value)
-            except (TypeError, ValueError):
-                return f"Invalid {key}: {value!r}"
-            self.event_bus.publish(ConfigChangeRequest(key=key, value=parsed_value))
-        else:
-            return f"Unknown setting: {key!r}"
-        return None
+        return self._settings.apply_settings(key, value)
 
     def _handle_auth_failed(self, event: AuthFailedEvent) -> None:
-        self.broadcast("AUTH_FAILED", {"url": event.url})
-        self.broadcast(
-            "THOUGHT_LOG",
-            {"text": f"🔑 Authentication failed for {event.url} — check your API key.", "level": "error"},
-        )
+        misc_handlers.handle_auth_failed(self._handler_context, event)
 
     def _handle_file_created(self, event: FileCreatedEvent) -> None:
         self._record_file_activity(event.file_path, "created", tool_name="write")
@@ -2205,21 +1781,7 @@ class EventBridge:
         self._record_file_activity(event.file_path, "modified", diff_text=event.diff, tool_name="edit")
 
     def _handle_model_switched(self, event: ModelSwitchedEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["model"] = event.model_id
-            if event.context_window:
-                self._session_state.stats["context_limit"] = event.context_window
-                context_tokens = int(self._session_state.stats.get("context_tokens", 0) or 0)
-                self._session_state.stats["context_pct"] = round((context_tokens / event.context_window) * 100.0, 1)
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🔄 Model switched to {event.model_id} (Context: {event.context_window:,} tokens)",
-                "level": "info",
-            },
-        )
+        session_handlers.handle_model_switched(self._handler_context, event)
 
     def _models_payload(self) -> dict[str, Any] | None:
         """Build the MODELS event payload (catalog + active model + favorites) or None."""
@@ -2258,192 +1820,38 @@ class EventBridge:
         return is_favorite, list(self._config_session.config.llm.favorite_models)
 
     def _handle_models_updated(self, event: ModelsUpdatedEvent) -> None:
-        self.broadcast(
-            "MODELS",
-            {
-                "models": list(event.models),
-                "active_model": event.active_model,
-                "favorites": list(event.favorites),
-            },
-        )
+        session_handlers.handle_models_updated(self._handler_context, event)
 
     def _handle_message_sent(self, event: MessageSentEvent) -> None:
-        message_content = getattr(event, "message_text", "") or getattr(event, "message", "")
-        # Context user messages carry a "[YYYY-MM-DD HH:MM TZ]" prefix from
-        # make_user_message; strip it so the echo matches the client's
-        # optimistic render and its duplicate-message dedup fires.
-        message_content = re.sub(r"^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*", "", message_content)
-        # No truncation here: the client dedups its optimistic bubble by exact
-        # text match, so a shortened echo would render a second, clipped bubble.
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"💬 User: {message_content}",
-                "level": "user",
-            },
-        )
+        session_handlers.handle_message_sent(self._handler_context, event)
 
     def _reset_session_visual_state(self) -> None:
         """Clear session-scoped transient graphs, timelines, files, and stats."""
-        self._reset_stream_buffers()
-        with self._state_lock:
-            self._approvals.pending_kinds.clear()
-            self._filesystem.clear()
-            self._session_state.tool_executions.clear()
-            self._session_state.active_node_calls.clear()
-            self._session_state.reset_subagents()
-            self._session_state.reset_stats()
-            stats_snapshot = self._stats_snapshot()
-            subagent_snapshot = {
-                "agents": self._session_state.agents_snapshot(),
-                "active_agent": "dendrophis-core",
-                "action": "init",
-            }
-        self.broadcast("SUBAGENT_STATE", subagent_snapshot)
-        self.broadcast("FILESYSTEM_CHANGE", {"files": {}, "details": {}, "action": "init"})
-        self.broadcast("TOOL_TIMELINE", {"executions": [], "action": "init"})
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        session_handlers.reset_session_visual_state(self._handler_context)
 
     def _handle_session_reset(self, event: SessionResetEvent) -> None:
-        self._reset_session_visual_state()
-        with self._state_lock:
-            self._chat_history.reset_session()
+        session_handlers.handle_session_reset(self._handler_context, event)
 
     def _handle_stats_updated(self, event: StatsUpdatedEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["prompt_tokens"] = event.prompt_tokens
-            self._session_state.stats["completion_tokens"] = event.completion_tokens
-            self._session_state.stats["cached_tokens"] = event.cached_tokens
-            self._session_state.stats["total_cost_usd"] = round(float(event.total_cost_usd), 4)
-            self._session_state.stats["tokens_per_sec"] = round(float(event.tokens_per_sec), 1)
-            if event.tokens_per_sec > 0:
-                rounded_tps = round(float(event.tokens_per_sec), 1)
-                tps_history = list(self._session_state.stats.get("tps_history", []))
-                tps_history.append(rounded_tps)
-                self._session_state.stats["tps_history"] = tps_history[-30:]
-                self._session_state.record_tps_sample(event.tokens_per_sec)
-            self._session_state.stats["time_to_first_token"] = round(float(event.time_to_first_token), 2)
-            if event.prompt_tokens > 0:
-                self._session_state.stats["cache_hit_pct"] = round(
-                    (event.cached_tokens / event.prompt_tokens) * 100.0, 1
-                )
-            else:
-                self._session_state.stats["cache_hit_pct"] = 0.0
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        session_handlers.handle_stats_updated(self._handler_context, event)
 
     def _handle_usage_updated(self, event: UsageEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["prompt_tokens"] = event.prompt_tokens
-            self._session_state.stats["completion_tokens"] = event.completion_tokens
-            self._session_state.stats["cached_tokens"] = event.cached_tokens
-            if event.prompt_tokens > 0:
-                self._session_state.stats["cache_hit_pct"] = round(
-                    (event.cached_tokens / event.prompt_tokens) * 100.0, 1
-                )
-            else:
-                self._session_state.stats["cache_hit_pct"] = 0.0
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        session_handlers.handle_usage_updated(self._handler_context, event)
 
     def _handle_context_updated(self, event: ContextUpdatedEvent) -> None:
-        if getattr(event, "full_chat_restored", False):
-            self._reset_session_visual_state()
-            replay_payload = self._chat_history.build_replay_payload() or {
-                "session_id": self._session_identity()["session_id"],
-                "messages": [],
-                "total_messages": 0,
-            }
-            with self._state_lock:
-                self._chat_history.clear_transient()
-                self._chat_history.set_snapshot(replay_payload)
-            self.broadcast("CHAT_HISTORY", replay_payload)
-        with self._state_lock:
-            self._session_state.stats["context_tokens"] = event.token_count
-            self._session_state.stats["context_pct"] = round(float(event.token_pct) * 100.0, 1)
-            self._session_state.stats["turn_count"] = event.turn_count
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        session_handlers.handle_context_updated(self._handler_context, event)
 
     def _handle_compaction_started(self, event: CompactionStartedEvent) -> None:
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"⚙ Compacting context ({event.original_token_count:,} tokens)...",
-                "level": "tool",
-                "tool_name": "compact_context",
-            },
-        )
+        session_handlers.handle_compaction_started(self._handler_context, event)
 
     def _handle_compaction_completed(self, event: CompactionCompletedEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["compactions_count"] = (
-                int(self._session_state.stats.get("compactions_count", 0)) + 1
-            )
-            self._session_state.stats["tokens_reclaimed"] = int(
-                self._session_state.stats.get("tokens_reclaimed", 0)
-            ) + int(event.tokens_reclaimed)
-            self._session_state.stats["context_tokens"] = event.new_token_count
-            context_limit = int(self._session_state.stats.get("context_limit") or 131072)
-            if context_limit > 0:
-                self._session_state.stats["context_pct"] = round((event.new_token_count / context_limit) * 100.0, 1)
-            stats_snapshot = self._stats_snapshot()
-            self._session_state.tool_executions.append(
-                {
-                    "id": f"compact-{self._session_state.stats['compactions_count']}",
-                    "name": "compact_context",
-                    "kind": "compaction",
-                    "status": "success",
-                    "arguments": json.dumps(
-                        {
-                            "previous_token_count": event.previous_token_count,
-                            "new_token_count": event.new_token_count,
-                            "tokens_reclaimed": event.tokens_reclaimed,
-                        }
-                    ),
-                    "description": f"{event.previous_token_count:,} -> {event.new_token_count:,} tokens",
-                    "output": event.summary,
-                    "diff": "",
-                    "duration_seconds": None,
-                    "started_at": datetime.now(UTC).isoformat(),
-                }
-            )
-            executions_snapshot = [dict(execution_item) for execution_item in self._session_state.tool_executions]
-        self.broadcast("SESSION_STATS", stats_snapshot)
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "executions": executions_snapshot,
-                "action": "update",
-            },
-        )
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": (
-                    f"✓ Context compacted: {event.previous_token_count:,} → {event.new_token_count:,} "
-                    f"(-{event.tokens_reclaimed:,} reclaimed)"
-                ),
-                "level": "success",
-                "tool_name": "compact_context",
-            },
-        )
+        session_handlers.handle_compaction_completed(self._handler_context, event)
 
     def _handle_compaction_failed(self, event: CompactionFailedEvent) -> None:
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"⚠ Compaction skipped: {event.reason}",
-                "level": "warning",
-                "tool_name": "compact_context",
-            },
-        )
+        session_handlers.handle_compaction_failed(self._handler_context, event)
 
     def _handle_todo_updated(self, event: TodoUpdatedEvent | TodoChangedEvent) -> None:
-        with self._state_lock:
-            self._session_state.stats["todos"] = list(event.todos)
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        session_handlers.handle_todo_updated(self._handler_context, event)
 
     def _update_agent_status(self, agent_id: str, status: str, task: str = "") -> None:
         with self._state_lock:
