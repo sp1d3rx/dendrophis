@@ -7,6 +7,7 @@ venice.yaml
 *.local.yml
 *secrets*.yaml
 *secrets*.yml
+configs/mistral.yaml
 
 
 # logs
@@ -99,6 +100,8 @@ LFM2.5-1.2B-*
 .claude/
 .kilo/
 .venv_pypy/
+.hermes/
+.scout_index.md
 
 # session artifacts
 tmp_verify_*/
