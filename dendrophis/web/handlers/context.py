@@ -5,7 +5,8 @@ and passes it to each handler function, so the handlers never reach back into
 the bridge object itself. Field semantics match the EventBridge attributes the
 original method bodies used: ``broadcast``, ``_state_lock``, ``_session_state``,
 ``_stats_snapshot``, ``_approvals``, ``_chat_history``, ``_filesystem``,
-``_reset_stream_buffers``, and ``_session_identity``.
+``_reset_stream_buffers``, ``_session_identity``, ``_stream_buffers``,
+``_schedule_stream_flush``, and ``_flush_pending_stream_deltas``.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from dendrophis.web.approvals import ApprovalRegistry
 from dendrophis.web.filesystem import FilesystemTracker
 from dendrophis.web.history import ChatHistory
 from dendrophis.web.session_state import SessionState
+from dendrophis.web.stream_buffers import StreamBuffers
 
 
 @dataclass(frozen=True)
@@ -34,3 +36,6 @@ class HandlerContext:
     filesystem: FilesystemTracker
     reset_stream_buffers: Callable[[], None]
     session_identity: Callable[[], dict[str, str]]
+    stream_buffers: StreamBuffers
+    schedule_stream_flush: Callable[[], None]
+    flush_pending_stream_deltas: Callable[..., None]

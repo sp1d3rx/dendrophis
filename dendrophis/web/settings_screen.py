@@ -261,6 +261,37 @@ class WebSettingsScreen:
 # ---------------------------------------------------------------------------
 
 
+def models_payload(config_session: Any, active_model: str) -> dict[str, Any] | None:
+    """Build the MODELS event payload (catalog + active model + favorites) or None.
+
+    Mirrors the original ``EventBridge._models_payload``: ``active_model`` is
+    the bridge's live stats model, falling back to the config's llm.model.
+    """
+    if config_session is None:
+        return None
+    try:
+        models_snapshot = [
+            {
+                "id": model_info.id,
+                "context_window": model_info.context_window,
+                "cost_per_1m": model_info.cost_per_1m,
+                "supports_tools": model_info.supports_tools,
+                "is_text_generation": model_info.is_text_generation,
+            }
+            for model_info in (getattr(config_session, "models", None) or [])
+        ]
+        if not models_snapshot:
+            return None
+        return {
+            "models": models_snapshot,
+            "active_model": active_model or config_session.config.llm.model,
+            "favorites": list(config_session.config.llm.favorite_models),
+        }
+    except Exception:
+        logger.debug("Models payload build failed", exc_info=True)
+        return None
+
+
 def skills_payload(config_session: Any) -> dict[str, Any] | None:
     """Build the list of available skills for sidebar and autocomplete."""
     skill_manager = getattr(config_session, "_skill_manager", None)
@@ -331,9 +362,7 @@ def export_session_markdown(config_session: Any) -> tuple[str, str]:
         content = message_entry.get("content", "")
         if isinstance(content, list):
             text_parts = [
-                str(part.get("text", ""))
-                for part in content
-                if isinstance(part, dict) and part.get("type") == "text"
+                str(part.get("text", "")) for part in content if isinstance(part, dict) and part.get("type") == "text"
             ]
             body = "\n".join(text_parts)
         else:

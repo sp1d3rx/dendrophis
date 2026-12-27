@@ -82,15 +82,15 @@ from dendrophis.events.types import (
 from dendrophis.web import memories
 from dendrophis.web.approvals import ApprovalRegistry
 from dendrophis.web.connection import ConnectionRegistry
-from dendrophis.web.filesystem import (
-    FILE_TOOL_ACTIONS,
-    FilesystemTracker,
-    extract_diff_from_content,
-    extract_file_path_from_args,
-)
+from dendrophis.web.filesystem import FilesystemTracker
+from dendrophis.web.handlers import filesystem as filesystem_handlers
 from dendrophis.web.handlers import memory as memory_handlers
 from dendrophis.web.handlers import misc as misc_handlers
+from dendrophis.web.handlers import primer as primer_handlers
 from dendrophis.web.handlers import session as session_handlers
+from dendrophis.web.handlers import stream as stream_handlers
+from dendrophis.web.handlers import subagents as subagent_handlers
+from dendrophis.web.handlers import tool_lifecycle as tool_lifecycle_handlers
 from dendrophis.web.handlers import tools as tool_handlers
 from dendrophis.web.handlers.context import HandlerContext
 from dendrophis.web.history import ChatHistory
@@ -100,6 +100,9 @@ from dendrophis.web.settings_screen import (
 )
 from dendrophis.web.settings_screen import (
     export_session_markdown as build_export_markdown,
+)
+from dendrophis.web.settings_screen import (
+    models_payload as build_models_payload,
 )
 from dendrophis.web.settings_screen import (
     primer_payload as build_primer_payload,
@@ -166,12 +169,6 @@ class EventBridge:
             event_bus_provider=lambda: self.event_bus,
             resolve_target_loop=self._resolve_target_loop,
         )
-        self._mcp_status: dict[str, Any] = {
-            "success": None,
-            "connected_servers": [],
-            "tool_count": 0,
-            "error": "",
-        }
 
         # Extracted lock-free state objects (bridge.py split, Phase A step 1).
         # The bridge keeps the single _state_lock above; these holders own the
@@ -189,7 +186,7 @@ class EventBridge:
         self._approvals = ApprovalRegistry(self._state_lock)
         self._filesystem = FilesystemTracker(self._state_lock)
         # One frozen bundle of the services the extracted handler functions
-        # need (bridge.py split, Phase A step 3); handlers never touch the
+        # need (bridge.py split, Phase A steps 3-4); handlers never touch the
         # bridge object itself.
         self._handler_context = HandlerContext(
             broadcast=self.broadcast,
@@ -201,6 +198,9 @@ class EventBridge:
             filesystem=self._filesystem,
             reset_stream_buffers=lambda: self._reset_stream_buffers(),
             session_identity=self._session_identity,
+            stream_buffers=self._stream_buffers,
+            schedule_stream_flush=self._schedule_stream_flush,
+            flush_pending_stream_deltas=self._flush_pending_stream_deltas,
         )
 
     @property
@@ -486,7 +486,7 @@ class EventBridge:
                     "timestamp": now_iso,
                 }
             )
-        models_payload = self._models_payload()
+        models_payload = build_models_payload(self._config_session, self._session_state.stats.get("model", ""))
         if models_payload is not None:
             initial_states.append(
                 {
@@ -517,11 +517,11 @@ class EventBridge:
                     "timestamp": now_iso,
                 }
             )
-        if self._mcp_status["success"] is not None:
+        if self._session_state.mcp_status["success"] is not None:
             initial_states.append(
                 {
                     "type": "MCP_STATUS",
-                    "payload": dict(self._mcp_status),
+                    "payload": dict(self._session_state.mcp_status),
                     "timestamp": now_iso,
                 }
             )
@@ -883,611 +883,48 @@ class EventBridge:
         """Reset active thought/response accumulators at turn or clear boundaries."""
         self._stream_buffers.reset(flush=flush)
 
-    def _record_file_activity(
-        self,
-        file_path: str,
-        action: str,
-        diff_text: str = "",
-        tool_name: str = "",
-    ) -> None:
-        """Record file activity in tracked files and broadcast the incremental file detail."""
-        detail_copy = self._filesystem.record_activity(file_path, action, diff_text, tool_name)
-        if detail_copy is not None:
-            self.broadcast(
-                "FILESYSTEM_CHANGE",
-                {
-                    "path": file_path,
-                    "action": action,
-                    "detail": detail_copy,
-                },
-            )
-
     # -------------------------------------------------------------------------
     # Event Handlers
     # -------------------------------------------------------------------------
 
-    def _finalize_turn_tps_locked(self) -> dict[str, Any] | None:
-        """Roll accumulated turn TPS samples into the running average; caller holds _state_lock."""
-        return self._session_state.finalize_turn_tps(self._session_identity())
-
     def _handle_stream_start(self, event: StreamingStartedEvent) -> None:
-        self._reset_stream_buffers()
-        prompt_preview = event.user_message[:120]
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🚀 Turn started: {prompt_preview}",
-                "level": "info",
-                "phase": "turn_start",
-            },
-        )
-        self.broadcast(
-            "MEMORY_RETRIEVAL",
-            {
-                "id": f"prompt-ctx-{len(self._history)}",
-                "content": f"Turn Context: '{event.user_message[:80]}'",
-                "relevance": 0.9,
-                "action": "retrieved",
-                "tags": ["turn-prompt"],
-            },
-        )
-        self._update_agent_status("dendrophis-core", "thinking", task=event.user_message[:80])
-        with self._state_lock:
-            self._finalize_turn_tps_locked()
-            self._session_state.stats["tps_history"] = []
-            self._session_state.turn_tps_sum = 0.0
-            self._session_state.turn_tps_samples = 0
-            stats_snapshot = self._stats_snapshot()
-        self.broadcast("SESSION_STATS", stats_snapshot)
+        stream_handlers.handle_stream_start(self._handler_context, event)
 
     def _handle_stream_finish(self, event: StreamingFinishedEvent) -> None:
-        self._reset_stream_buffers()
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": "✅ Turn completed.",
-                "level": "success",
-                "phase": "turn_complete",
-            },
-        )
-        cancelled_entries: list[dict[str, Any]] = []
-        with self._state_lock:
-            speed_stats_snapshot = self._finalize_turn_tps_locked()
-            self._session_state.active_node_calls.clear()
-            for node_id, node_data in self._session_state.subagents.items():
-                if node_id != "dendrophis-core" and node_data.get("status") in ("executing", "thinking"):
-                    node_data["status"] = "idle"
-                    node_data["task"] = "Completed"
-            for execution_entry in self._session_state.tool_executions:
-                if execution_entry.get("status") == "running":
-                    execution_entry["status"] = "cancelled"
-                    cancelled_entries.append(dict(execution_entry))
-        if speed_stats_snapshot is not None:
-            self.broadcast("SESSION_STATS", speed_stats_snapshot)
-        for cancelled_entry in cancelled_entries:
-            self.broadcast(
-                "TOOL_TIMELINE",
-                {
-                    "execution": cancelled_entry,
-                    "action": "upsert",
-                },
-            )
-        self._update_agent_status("dendrophis-core", "idle", task="Waiting for input")
+        stream_handlers.handle_stream_finish(self._handler_context, event)
 
     def _handle_reasoning(self, event: ReasoningDeltaEvent) -> None:
-        if not event.delta:
-            return
-        with self._state_lock:
-            closing_response = self._stream_buffers.active_response_stream_id is not None
-        if closing_response:
-            self._flush_pending_stream_deltas(dispatch=True)
-            with self._state_lock:
-                self._stream_buffers.active_response_stream_id = None
-                self._stream_buffers.active_response_parts.clear()
-                self._stream_buffers.pending_response_deltas.clear()
-                self._stream_buffers.active_response_entry = None
-        with self._state_lock:
-            if self._stream_buffers.active_thought_stream_id is None:
-                self._stream_buffers.stream_sequence += 1
-                self._stream_buffers.active_thought_stream_id = f"thought-{self._stream_buffers.stream_sequence}"
-                self._stream_buffers.active_thought_parts.clear()
-                self._stream_buffers.pending_thought_deltas.clear()
-                self._stream_buffers.active_thought_entry = None
-            self._stream_buffers.active_thought_parts.append(event.delta)
-            self._stream_buffers.pending_thought_deltas.append(event.delta)
-        self._schedule_stream_flush()
+        stream_handlers.handle_reasoning(self._handler_context, event)
 
     def _handle_text_delta(self, event: TextDeltaEvent) -> None:
-        if not event.delta:
-            return
-        with self._state_lock:
-            closing_thought = self._stream_buffers.active_thought_stream_id is not None
-        if closing_thought:
-            self._flush_pending_stream_deltas(dispatch=True)
-            with self._state_lock:
-                self._stream_buffers.active_thought_stream_id = None
-                self._stream_buffers.active_thought_parts.clear()
-                self._stream_buffers.pending_thought_deltas.clear()
-                self._stream_buffers.active_thought_entry = None
-        with self._state_lock:
-            if self._stream_buffers.active_response_stream_id is None:
-                self._stream_buffers.stream_sequence += 1
-                self._stream_buffers.active_response_stream_id = f"response-{self._stream_buffers.stream_sequence}"
-                self._stream_buffers.active_response_parts.clear()
-                self._stream_buffers.pending_response_deltas.clear()
-                self._stream_buffers.active_response_entry = None
-            self._stream_buffers.active_response_parts.append(event.delta)
-            self._stream_buffers.pending_response_deltas.append(event.delta)
-        self._schedule_stream_flush()
+        stream_handlers.handle_text_delta(self._handler_context, event)
 
     def _handle_error(self, event: ErrorEvent) -> None:
-        self._reset_stream_buffers()
-        failed_entries: list[dict[str, Any]] = []
-        with self._state_lock:
-            speed_stats_snapshot = self._finalize_turn_tps_locked()
-            self._session_state.active_node_calls.clear()
-            for execution_entry in self._session_state.tool_executions:
-                if execution_entry.get("status") == "running":
-                    execution_entry["status"] = "error"
-                    failed_entries.append(dict(execution_entry))
-            for node_id, node_data in self._session_state.subagents.items():
-                if node_id != "dendrophis-core" and node_data.get("status") in ("executing", "thinking"):
-                    node_data["status"] = "error"
-                    node_data["task"] = "Interrupted by error"
-            if "dendrophis-core" in self._session_state.subagents:
-                self._session_state.subagents["dendrophis-core"]["status"] = "idle"
-                self._session_state.subagents["dendrophis-core"]["task"] = "Waiting for input"
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"⚠ Error: {event.message}",
-                "level": "error",
-            },
-        )
-        if speed_stats_snapshot is not None:
-            self.broadcast("SESSION_STATS", speed_stats_snapshot)
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": "dendrophis-core",
-                "action": "update",
-            },
-        )
-        for failed_entry in failed_entries:
-            self.broadcast(
-                "TOOL_TIMELINE",
-                {
-                    "execution": failed_entry,
-                    "action": "upsert",
-                },
-            )
+        stream_handlers.handle_error(self._handler_context, event)
 
     def _handle_retry(self, event: RetryEvent) -> None:
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🔄 Retry #{event.attempt} in {event.delay:.1f}s: {event.message}",
-                "level": "warning",
-            },
-        )
+        stream_handlers.handle_retry(self._handler_context, event)
 
     def _handle_tool_start(self, event: ToolCallStartEvent) -> None:
-        self._reset_stream_buffers()
-        agent_id = f"subagent-{event.name}"
-        short_call_id = (event.id or "unknown")[:8]
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🛠️ Tool call [{event.name}] ({short_call_id})",
-                "level": "tool",
-                "tool_name": event.name,
-                "tool_call_id": event.id,
-                "index": event.index,
-            },
-        )
-        with self._state_lock:
-            if event.id:
-                self._session_state.active_node_calls.setdefault(agent_id, set()).add(event.id)
-            existing_node = self._session_state.subagents.get(agent_id, {})
-            call_count = int(existing_node.get("calls", 0)) + 1
-            self._session_state.subagents[agent_id] = {
-                "id": agent_id,
-                "name": f"Tool: {event.name}",
-                "kind": "tool",
-                "status": "executing",
-                "task": f"Executing {event.name}",
-                "parent": "dendrophis-core",
-                "calls": call_count,
-            }
-            execution_record = {
-                "id": event.id,
-                "name": event.name,
-                "kind": "tool",
-                "status": "running",
-                "arguments": "",
-                "output": "",
-                "diff": "",
-                "duration_seconds": None,
-                "started_at": datetime.now(UTC).isoformat(),
-            }
-            self._session_state.tool_executions.append(execution_record)
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-            execution_snapshot = dict(execution_record)
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": agent_id,
-                "action": "update",
-            },
-        )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "execution": execution_snapshot,
-                "action": "upsert",
-            },
-        )
+        tool_lifecycle_handlers.handle_tool_start(self._handler_context, event)
 
     def _handle_tool_exec_start(self, event: ToolExecutionStartedEvent) -> None:
-        tool_name = getattr(event, "tool_name", "tool")
-        raw_arguments = getattr(event, "arguments", "") or ""
-        description_text = getattr(event, "description", "") or ""
-        tool_call_id = getattr(event, "tool_call_id", "") or ""
-        agent_id = f"subagent-{tool_name}"
-        extracted_path = extract_file_path_from_args(raw_arguments, description_text)
-        task_label = (
-            f"{tool_name}: {extracted_path}" if extracted_path else (description_text or f"Running {tool_name}")
-        )
-
-        # Match exact tool_call_id first so parallel same-name calls never cross-wire.
-        with self._state_lock:
-            matched_execution = None
-            if tool_call_id:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["id"] == tool_call_id:
-                        matched_execution = execution_entry
-                        break
-            if matched_execution is None:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["name"] == tool_name and not execution_entry.get("arguments"):
-                        matched_execution = execution_entry
-                        break
-            if matched_execution is not None:
-                matched_execution["arguments"] = raw_arguments
-                matched_execution["description"] = description_text
-            else:
-                matched_execution = {
-                    # Use the provider call id when present so finish/result events
-                    # (which carry tool_call_id) pair exactly; fall back to a counter.
-                    "id": tool_call_id or f"exec-{len(self._session_state.tool_executions) + 1}",
-                    "name": tool_name,
-                    "kind": "tool",
-                    "status": "running",
-                    "arguments": raw_arguments,
-                    "description": description_text,
-                    "output": "",
-                    "diff": "",
-                    "duration_seconds": None,
-                    "started_at": datetime.now(UTC).isoformat(),
-                }
-                self._session_state.tool_executions.append(matched_execution)
-
-            self._session_state.active_node_calls.setdefault(agent_id, set()).add(matched_execution["id"])
-            if agent_id in self._session_state.subagents:
-                self._session_state.subagents[agent_id]["status"] = "executing"
-                self._session_state.subagents[agent_id]["task"] = task_label[:80]
-            execution_snapshot = dict(matched_execution)
-
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"⚡ Executing {task_label[:100]}",
-                "level": "tool",
-                "tool_name": tool_name,
-                "tool_call_id": matched_execution["id"],
-            },
-        )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "execution": execution_snapshot,
-                "action": "upsert",
-            },
-        )
+        tool_lifecycle_handlers.handle_tool_exec_start(self._handler_context, event)
 
     def _handle_tool_exec_finish(self, event: ToolExecutionFinishedEvent) -> None:
-        tool_name = getattr(event, "tool_name", "tool")
-        agent_id = f"subagent-{tool_name}"
-
-        with self._state_lock:
-            # Two-pass match: exact tool_call_id first, fallback to name+running only if unmatched.
-            updated_execution = None
-            if event.tool_call_id:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["id"] == event.tool_call_id:
-                        updated_execution = execution_entry
-                        break
-            if updated_execution is None:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["name"] == tool_name and execution_entry["status"] == "running":
-                        updated_execution = execution_entry
-                        break
-
-            active_call_ids = self._session_state.active_node_calls.get(agent_id)
-            if active_call_ids is not None:
-                completed_call_id = updated_execution["id"] if updated_execution is not None else event.tool_call_id
-                if completed_call_id:
-                    active_call_ids.discard(completed_call_id)
-                if not active_call_ids:
-                    self._session_state.active_node_calls.pop(agent_id, None)
-            if agent_id in self._session_state.subagents and not self._session_state.active_node_calls.get(agent_id):
-                self._session_state.subagents[agent_id]["status"] = "idle"
-
-            execution_snapshot = None
-            if updated_execution is not None:
-                updated_execution["status"] = "success" if event.success else "error"
-                updated_execution["duration_seconds"] = round(float(event.duration_seconds or 0.0), 3)
-                if event.error_message:
-                    updated_execution["error"] = event.error_message
-                execution_snapshot = dict(updated_execution)
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": "dendrophis-core",
-                "action": "update",
-            },
-        )
-        if execution_snapshot is not None:
-            self.broadcast(
-                "TOOL_TIMELINE",
-                {
-                    "execution": execution_snapshot,
-                    "action": "upsert",
-                },
-            )
+        tool_lifecycle_handlers.handle_tool_exec_finish(self._handler_context, event)
 
     def _handle_tool_result(self, event: ToolResultEvent) -> None:
-        level = "success" if event.consecutive_failures == 0 else "error"
-        status_icon = "✓" if level == "success" else "❌"
-        description_suffix = f" ({event.description})" if event.description else ""
-        extracted_diff = extract_diff_from_content(event.content)
-
-        # Two-pass match: exact tool_call_id first, fallback to name+empty-output only if unmatched.
-        with self._state_lock:
-            matched_entry = None
-            if event.tool_call_id:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["id"] == event.tool_call_id:
-                        matched_entry = execution_entry
-                        break
-            if matched_entry is None:
-                for execution_entry in reversed(self._session_state.tool_executions):
-                    if execution_entry["name"] == event.name and not execution_entry.get("output"):
-                        matched_entry = execution_entry
-                        break
-
-            if matched_entry is None:
-                matched_entry = {
-                    "id": event.tool_call_id or f"res-{len(self._session_state.tool_executions) + 1}",
-                    "name": event.name,
-                    "kind": "tool",
-                    "status": level,
-                    "arguments": event.arguments or "",
-                    "description": event.description or "",
-                    "output": "",
-                    "diff": "",
-                    "duration_seconds": None,
-                    "started_at": datetime.now(UTC).isoformat(),
-                }
-                self._session_state.tool_executions.append(matched_entry)
-
-            if event.arguments and not matched_entry.get("arguments"):
-                matched_entry["arguments"] = event.arguments
-            if matched_entry["status"] == "running" or level == "error":
-                matched_entry["status"] = level
-            matched_entry["output"] = (event.content or "")[:8000]
-            if extracted_diff:
-                matched_entry["diff"] = extracted_diff[:8000]
-            execution_snapshot = dict(matched_entry)
-            tool_node_id = f"subagent-{event.name}"
-            active_call_ids = self._session_state.active_node_calls.get(tool_node_id)
-            if active_call_ids is not None:
-                completed_call_id = matched_entry.get("id") or event.tool_call_id
-                if completed_call_id:
-                    active_call_ids.discard(completed_call_id)
-                if not active_call_ids:
-                    self._session_state.active_node_calls.pop(tool_node_id, None)
-            if tool_node_id in self._session_state.subagents and not self._session_state.active_node_calls.get(
-                tool_node_id
-            ):
-                self._session_state.subagents[tool_node_id]["status"] = "idle"
-                self._session_state.subagents[tool_node_id]["task"] = (
-                    "Completed" if matched_entry["status"] == "success" else "Failed"
-                )
-                subagent_snapshot = {
-                    "agents": [dict(agent_info) for agent_info in self._session_state.subagents.values()],
-                    "active_agent": "dendrophis-core",
-                    "action": "update",
-                }
-            else:
-                subagent_snapshot = None
-
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"{status_icon} Tool [{event.name}]{description_suffix} completed.",
-                "level": level,
-                "tool_name": event.name,
-                "tool_call_id": event.tool_call_id,
-            },
-        )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "execution": execution_snapshot,
-                "action": "upsert",
-            },
-        )
-        if subagent_snapshot is not None:
-            self.broadcast("SUBAGENT_STATE", subagent_snapshot)
-
-        # File system tracking for all Dendrophis and legacy file tools
-        if event.name in FILE_TOOL_ACTIONS:
-            file_action = FILE_TOOL_ACTIONS[event.name]
-            target_path = extract_file_path_from_args(event.arguments, event.description) or "workspace"
-            self._record_file_activity(
-                file_path=target_path,
-                action=file_action,
-                diff_text=extracted_diff,
-                tool_name=event.name,
-            )
+        tool_lifecycle_handlers.handle_tool_result(self._handler_context, event)
 
     def _handle_subagent_started(self, event: SubagentTaskStartedEvent) -> None:
-        self._reset_stream_buffers()
-        node_id = f"agent-{event.agent_name}"
-        task_summary = ""
-        if isinstance(event.payload, dict):
-            task_summary = str(
-                event.payload.get("task")
-                or event.payload.get("prompt")
-                or event.payload.get("question")
-                or event.payload.get("description")
-                or ""
-            )[:100]
-        with self._state_lock:
-            self._session_state.active_node_calls.setdefault(node_id, set()).add(event.task_id)
-            existing_node = self._session_state.subagents.get(node_id, {})
-            call_count = int(existing_node.get("calls", 0)) + 1
-            self._session_state.subagents[node_id] = {
-                "id": node_id,
-                "name": f"Agent: {event.agent_name}",
-                "kind": "subagent",
-                "status": "executing",
-                "task": task_summary or f"Task {event.task_id[:8]}",
-                "parent": "dendrophis-core",
-                "calls": call_count,
-            }
-            subagent_execution = {
-                "id": event.task_id,
-                "name": f"subagent:{event.agent_name}",
-                "kind": "subagent",
-                "status": "running",
-                "arguments": json.dumps(event.payload, default=str)[:4000] if event.payload else "",
-                "description": task_summary,
-                "output": "",
-                "diff": "",
-                "duration_seconds": None,
-                "started_at": datetime.now(UTC).isoformat(),
-            }
-            self._session_state.tool_executions.append(subagent_execution)
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-            execution_snapshot = dict(subagent_execution)
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"🤖 Subagent [{event.agent_name}] started: {task_summary}",
-                "level": "subagent",
-                "agent_name": event.agent_name,
-            },
-        )
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": node_id,
-                "action": "update",
-            },
-        )
-        self.broadcast(
-            "TOOL_TIMELINE",
-            {
-                "execution": execution_snapshot,
-                "action": "upsert",
-            },
-        )
+        subagent_handlers.handle_subagent_started(self._handler_context, event)
 
     def _handle_subagent_progress(self, event: SubagentProgressEvent) -> None:
-        node_id = f"agent-{event.agent_name}"
-        with self._state_lock:
-            if node_id in self._session_state.subagents:
-                self._session_state.subagents[node_id]["task"] = event.log_line[:80]
-                self._session_state.subagents[node_id]["status"] = "thinking"
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"↳ [{event.agent_name}] {event.log_line}",
-                "level": "subagent",
-                "agent_name": event.agent_name,
-            },
-        )
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": node_id,
-                "action": "update",
-            },
-        )
+        subagent_handlers.handle_subagent_progress(self._handler_context, event)
 
     def _handle_subagent_finished(self, event: SubagentTaskFinishedEvent) -> None:
-        node_id = f"agent-{event.agent_name}"
-        with self._state_lock:
-            active_call_ids = self._session_state.active_node_calls.get(node_id)
-            if active_call_ids is not None:
-                active_call_ids.discard(event.task_id)
-                if not active_call_ids:
-                    self._session_state.active_node_calls.pop(node_id, None)
-            if node_id in self._session_state.subagents and not self._session_state.active_node_calls.get(node_id):
-                self._session_state.subagents[node_id]["status"] = "idle" if event.success else "error"
-                self._session_state.subagents[node_id]["task"] = (
-                    "Completed" if event.success else (event.error_message or "Failed")[:80]
-                )
-
-            execution_snapshot = None
-            for execution_entry in reversed(self._session_state.tool_executions):
-                if execution_entry["id"] == event.task_id:
-                    execution_entry["status"] = "success" if event.success else "error"
-                    execution_entry["output"] = (
-                        json.dumps(event.result, indent=2, default=str)[:8000]
-                        if event.result
-                        else (event.error_message or "")
-                    )
-                    execution_snapshot = dict(execution_entry)
-                    break
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-
-        status_icon = "✓" if event.success else "❌"
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"{status_icon} Subagent [{event.agent_name}] finished.",
-                "level": "success" if event.success else "error",
-                "agent_name": event.agent_name,
-            },
-        )
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": "dendrophis-core",
-                "action": "update",
-            },
-        )
-        if execution_snapshot is not None:
-            self.broadcast(
-                "TOOL_TIMELINE",
-                {
-                    "execution": execution_snapshot,
-                    "action": "upsert",
-                },
-            )
+        subagent_handlers.handle_subagent_finished(self._handler_context, event)
 
     def _handle_memory_saved(self, event: MemorySavedEvent) -> None:
         memory_handlers.handle_memory_saved(self._handler_context, event)
@@ -1505,150 +942,31 @@ class EventBridge:
         memory_handlers.handle_memory_stats(self._handler_context, event)
 
     def _handle_primer_loaded(self, event: PrimerLoadedEvent) -> None:
-        project_name = event.project_name or "Project Primer"
-        self.broadcast(
-            "MEMORY_RETRIEVAL",
-            {
-                "id": f"primer-{event.project_id or 'default'}",
-                "content": f"{project_name} ({event.file_count} files tracked)",
-                "relevance": 0.95,
-                "action": "primer",
-                "tags": ["primer"],
-                "stats": {
-                    "project_name": project_name,
-                    "file_count": event.file_count,
-                    "summarised_count": event.summarised_count,
-                    "stale_count": event.stale_count,
-                    "manifest_tokens": event.manifest_tokens,
-                },
-            },
-        )
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": f"📚 Project primer loaded: {project_name} ({event.file_count} files)",
-                "level": "info",
-                "source": "primer",
-            },
-        )
+        primer_handlers.handle_primer_loaded(self._handler_context, event)
 
     def _handle_scout_progress(self, event: ScoutProgressEvent) -> None:
-        # Scout activity lives in the sidebar primer panel only; feed it as a
-        # primer MEMORY_RETRIEVAL so the panel's value line tracks scouting.
-        self.broadcast(
-            "MEMORY_RETRIEVAL",
-            {
-                "id": f"scout-{event.project_id or 'default'}",
-                "content": f"Scouting {event.summarised_count}/{event.file_count} files…",
-                "relevance": 0.9,
-                "action": "primer",
-                "tags": ["scout", "primer"],
-                "stats": {
-                    "file_count": event.file_count,
-                    "summarised_count": event.summarised_count,
-                    "stale_count": event.stale_count,
-                },
-            },
-        )
+        primer_handlers.handle_scout_progress(self._handler_context, event)
 
     def _handle_mcp_sync_completed(self, event: McpSyncCompletedEvent) -> None:
-        self._mcp_status = {
-            "success": bool(event.success),
-            "connected_servers": list(event.connected_servers),
-            "tool_count": int(event.tool_count),
-            "error": event.error or "",
-        }
-        self.broadcast("MCP_STATUS", dict(self._mcp_status))
-        if event.success:
-            log_level = "info"
-            log_text = (
-                f"\U0001f50c MCP sync complete: {len(event.connected_servers)} server(s) connected, "
-                f"{event.tool_count} tool(s) registered"
-            )
-        else:
-            log_level = "error"
-            log_text = f"\U0001f50c MCP sync failed: {event.error or 'unknown error'}"
-        self.broadcast(
-            "THOUGHT_LOG",
-            {
-                "text": log_text,
-                "level": log_level,
-            },
-        )
+        primer_handlers.handle_mcp_sync_completed(self._handler_context, event)
 
     def _handle_track_file(self, event: TrackFileRequest) -> None:
-        self._record_file_activity(event.path, "tracked")
+        filesystem_handlers.handle_track_file(self._handler_context, event)
 
     def _handle_untrack_file(self, event: UntrackFileRequest) -> None:
-        with self._state_lock:
-            files_snapshot, details_snapshot = self._filesystem.untrack(event.path)
-        self.broadcast(
-            "FILESYSTEM_CHANGE",
-            {
-                "path": event.path,
-                "action": "untracked",
-                "files": files_snapshot,
-                "details": details_snapshot,
-            },
-        )
+        filesystem_handlers.handle_untrack_file(self._handler_context, event)
 
     def _handle_file_write_proposal(self, event: WriteProposalEvent) -> None:
-        self._record_file_activity(event.file_path, "proposal", tool_name="write")
-        with self._state_lock:
-            self._approvals.record(event.request_id, "write")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "write",
-                "phase": "proposal",
-                "request_id": event.request_id,
-                "file_path": event.file_path,
-                "content": event.content[:4000],
-            },
-        )
+        filesystem_handlers.handle_file_write_proposal(self._handler_context, event)
 
     def _handle_file_edit_proposal(self, event: EditProposalEvent) -> None:
-        self._record_file_activity(event.file_path, "proposal", diff_text=event.diff, tool_name="edit")
-        with self._state_lock:
-            self._approvals.record(event.request_id, "edit")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "edit",
-                "phase": "proposal",
-                "request_id": event.request_id,
-                "file_path": event.file_path,
-                "diff": event.diff[:4000],
-            },
-        )
+        filesystem_handlers.handle_file_edit_proposal(self._handler_context, event)
 
     def _handle_file_append_proposal(self, event: AppendProposalEvent) -> None:
-        self._record_file_activity(event.file_path, "proposal", tool_name="append")
-        with self._state_lock:
-            self._approvals.record(event.request_id, "append")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "append",
-                "phase": "proposal",
-                "request_id": event.request_id,
-                "file_path": event.file_path,
-                "content": event.content[:4000],
-            },
-        )
+        filesystem_handlers.handle_file_append_proposal(self._handler_context, event)
 
     def _handle_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
-        with self._state_lock:
-            self._approvals.record(event.request_id, "python_exec")
-        self.broadcast(
-            "APPROVAL",
-            {
-                "kind": "python_exec",
-                "phase": "proposal",
-                "request_id": event.request_id,
-                "code": event.code[:4000],
-            },
-        )
+        filesystem_handlers.handle_python_exec_proposal(self._handler_context, event)
 
     def _handle_approval_response(self, event: Any) -> None:
         """Bridge Edit/Write/Append/PythonExec approval responses onto the APPROVAL wire type."""
@@ -1775,46 +1093,20 @@ class EventBridge:
         misc_handlers.handle_auth_failed(self._handler_context, event)
 
     def _handle_file_created(self, event: FileCreatedEvent) -> None:
-        self._record_file_activity(event.file_path, "created", tool_name="write")
+        filesystem_handlers.handle_file_created(self._handler_context, event)
 
     def _handle_file_modified(self, event: FileModifiedEvent) -> None:
-        self._record_file_activity(event.file_path, "modified", diff_text=event.diff, tool_name="edit")
+        filesystem_handlers.handle_file_modified(self._handler_context, event)
 
     def _handle_model_switched(self, event: ModelSwitchedEvent) -> None:
         session_handlers.handle_model_switched(self._handler_context, event)
-
-    def _models_payload(self) -> dict[str, Any] | None:
-        """Build the MODELS event payload (catalog + active model + favorites) or None."""
-        if self._config_session is None:
-            return None
-        try:
-            models_snapshot = [
-                {
-                    "id": model_info.id,
-                    "context_window": model_info.context_window,
-                    "cost_per_1m": model_info.cost_per_1m,
-                    "supports_tools": model_info.supports_tools,
-                    "is_text_generation": model_info.is_text_generation,
-                }
-                for model_info in (getattr(self._config_session, "models", None) or [])
-            ]
-            if not models_snapshot:
-                return None
-            return {
-                "models": models_snapshot,
-                "active_model": self._session_state.stats.get("model", "") or self._config_session.config.llm.model,
-                "favorites": list(self._config_session.config.llm.favorite_models),
-            }
-        except Exception:
-            logger.debug("Models payload build failed", exc_info=True)
-            return None
 
     def toggle_favorite(self, model_id: str) -> tuple[bool, list[str]] | None:
         """Toggle a model id as favorite and rebroadcast MODELS; returns (new_state, favorites)."""
         if self._config_session is None:
             return None
         is_favorite = self._config_session.toggle_favorite_model(model_id)
-        models_payload = self._models_payload()
+        models_payload = build_models_payload(self._config_session, self._session_state.stats.get("model", ""))
         if models_payload is not None:
             self.broadcast("MODELS", models_payload)
         return is_favorite, list(self._config_session.config.llm.favorite_models)
@@ -1852,20 +1144,3 @@ class EventBridge:
 
     def _handle_todo_updated(self, event: TodoUpdatedEvent | TodoChangedEvent) -> None:
         session_handlers.handle_todo_updated(self._handler_context, event)
-
-    def _update_agent_status(self, agent_id: str, status: str, task: str = "") -> None:
-        with self._state_lock:
-            if agent_id not in self._session_state.subagents:
-                return
-            self._session_state.subagents[agent_id]["status"] = status
-            if task:
-                self._session_state.subagents[agent_id]["task"] = task
-            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
-        self.broadcast(
-            "SUBAGENT_STATE",
-            {
-                "agents": agents_snapshot,
-                "active_agent": agent_id,
-                "action": "update",
-            },
-        )

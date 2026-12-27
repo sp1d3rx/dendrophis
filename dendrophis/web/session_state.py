@@ -67,6 +67,12 @@ class SessionState:
         self.subagents: dict[str, dict[str, Any]] = _initial_subagents()
         self.tool_executions: deque[dict[str, Any]] = deque(maxlen=100)
         self.active_node_calls: dict[str, set[str]] = {}
+        self.mcp_status: dict[str, Any] = {
+            "success": None,
+            "connected_servers": [],
+            "tool_count": 0,
+            "error": "",
+        }
 
     def stats_snapshot(self, session_identity: dict[str, str]) -> dict[str, Any]:
         """SESSION_STATS payload copy, always carrying the live session identity."""

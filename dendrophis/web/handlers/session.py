@@ -112,9 +112,7 @@ def handle_stats_updated(context: HandlerContext, event: StatsUpdatedEvent) -> N
             context.session_state.record_tps_sample(event.tokens_per_sec)
         context.session_state.stats["time_to_first_token"] = round(float(event.time_to_first_token), 2)
         if event.prompt_tokens > 0:
-            context.session_state.stats["cache_hit_pct"] = round(
-                (event.cached_tokens / event.prompt_tokens) * 100.0, 1
-            )
+            context.session_state.stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
         else:
             context.session_state.stats["cache_hit_pct"] = 0.0
         stats_snapshot = context.stats_snapshot()
@@ -127,9 +125,7 @@ def handle_usage_updated(context: HandlerContext, event: UsageEvent) -> None:
         context.session_state.stats["completion_tokens"] = event.completion_tokens
         context.session_state.stats["cached_tokens"] = event.cached_tokens
         if event.prompt_tokens > 0:
-            context.session_state.stats["cache_hit_pct"] = round(
-                (event.cached_tokens / event.prompt_tokens) * 100.0, 1
-            )
+            context.session_state.stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
         else:
             context.session_state.stats["cache_hit_pct"] = 0.0
         stats_snapshot = context.stats_snapshot()
