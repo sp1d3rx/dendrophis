@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
 import re
@@ -12,11 +11,10 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from dendrophis.events.bus import EventBus, Subscription
+from dendrophis.events.bus import EventBus
 from dendrophis.events.types import (
     AppendApprovalEvent,
     AppendProposalEvent,
@@ -87,12 +85,14 @@ from dendrophis.events.types import (
     WriteProposalEvent,
 )
 from dendrophis.web.approvals import ApprovalRegistry
+from dendrophis.web.connection import ConnectionRegistry
 from dendrophis.web.filesystem import (
     FILE_TOOL_ACTIONS,
     FilesystemTracker,
     extract_diff_from_content,
     extract_file_path_from_args,
 )
+from dendrophis.web.history import ChatHistory
 from dendrophis.web.session_state import SessionState
 from dendrophis.web.stream_buffers import StreamBuffers
 
@@ -102,13 +102,10 @@ logger = logging.getLogger(__name__)
 # would otherwise leave client.send_text() awaiting forever, so its done callback
 # never fires and the client is never retired -> one stuck send task per broadcast
 # (unbounded). After this many seconds the send is abandoned and the client dropped.
+# Both knobs are consumed by ConnectionRegistry at construction and are the names
+# the web tests monkeypatch on this module — keep them here.
 _SEND_TIMEOUT_S = 10.0
 _CLIENT_QUEUE_MAX = 512
-_STATE_SNAPSHOT_EVENT_TYPES = frozenset(
-    {"SUBAGENT_STATE", "FILESYSTEM_CHANGE", "TOOL_TIMELINE", "SESSION_STATS", "CHAT_HISTORY"}
-)
-_CHAT_TRANSIENT_EVENT_TYPES = frozenset({"THOUGHT_LOG", "APPROVAL", "TOOL_CALL_DELTA", "TOOL_CALL_DONE"})
-_USER_TIMESTAMP_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*")
 
 
 def llm_settings_snapshot(llm_config: Any) -> dict[str, Any]:
@@ -130,12 +127,6 @@ def llm_settings_snapshot(llm_config: Any) -> dict[str, Any]:
     }
 
 
-class _ClientConnectionState(StrEnum):
-    PAUSED = "paused"
-    ACTIVE = "active"
-    CLOSING = "closing"
-
-
 class EventBridge:
     """Subscribes to EventBus events and broadcasts formatted JSON to WebSocket clients."""
 
@@ -148,26 +139,26 @@ class EventBridge:
     ) -> None:
         self.event_bus = event_bus
         self._state_lock = threading.RLock()
-        self._subscriptions: list[Subscription] = []
-        self._clients: set[Any] = set()
-        self._paused_clients: set[Any] = set()
-        self._client_states: dict[Any, _ClientConnectionState] = {}
-        self._client_queues: dict[Any, deque[str]] = {}
-        self._client_send_tasks: dict[Any, asyncio.Task[Any]] = {}
-        self._sse_queues: set[asyncio.Queue[str | None]] = set()
-        self._history: deque[dict[str, Any]] = deque(maxlen=history_size)
-        self._state_history_entries: dict[str, dict[str, Any]] = {}
-        self._loop: asyncio.AbstractEventLoop | None = None
-        # Keep strong refs to in-flight send/close tasks so they aren't GC'd mid-flight.
-        self._send_tasks: set[asyncio.Task[Any]] = set()
-        self._close_tasks: set[asyncio.Task[Any]] = set()
+        # Extracted lock-free holders (bridge.py split, Phase A step 2). The bridge
+        # keeps the single _state_lock above: ConnectionRegistry reuses it at the
+        # points the original client-lifecycle methods locked, and ChatHistory is
+        # caller-locked (every call site holds _state_lock). Neither owns a lock.
+        self._connections = ConnectionRegistry(
+            state_lock=self._state_lock,
+            event_bus_provider=lambda: self.event_bus,
+            send_timeout_s=_SEND_TIMEOUT_S,
+            client_queue_max=_CLIENT_QUEUE_MAX,
+        )
+        self._chat_history = ChatHistory(
+            history_size,
+            session_provider=lambda: self._config_session,
+            session_id_provider=lambda: self._session_identity()["session_id"],
+        )
         # Optional callable returning the current settings dict for the
         # webui settings screen; pushed on connect and on every change.
         self._settings_provider: Callable[[], dict[str, Any]] | None = None
         # Session attached for the full schema-driven settings screen.
         self._config_session: Any = None
-        # Last full chat replay payload built on session load/fork (or lazily on snapshot).
-        self._chat_history_snapshot: dict[str, Any] | None = None
         self._mcp_status: dict[str, Any] = {
             "success": None,
             "connected_servers": [],
@@ -183,8 +174,8 @@ class EventBridge:
         self._session_state = SessionState(initial_model, context_limit)
         self._stream_buffers = StreamBuffers(
             state_lock=self._state_lock,
-            history=self._history,
-            has_listeners=lambda: bool(self._clients or self._sse_queues),
+            history=self._chat_history.entries,
+            has_listeners=lambda: self._connections.has_listeners(),
             dispatch_message=self._dispatch_message,
             resolve_target_loop=self._resolve_target_loop,
             resolve_target_loop_locked=self._resolve_target_loop_locked,
@@ -227,6 +218,30 @@ class EventBridge:
         """Per-file detail records (owned by FilesystemTracker)."""
         return self._filesystem.file_details
 
+    @property
+    def _clients(self) -> set[Any]:
+        """Connected WebSocket clients (owned by ConnectionRegistry); kept for tests."""
+        return self._connections.clients
+
+    @property
+    def _send_tasks(self) -> set[asyncio.Task[Any]]:
+        """In-flight send tasks (owned by ConnectionRegistry); kept for tests."""
+        return self._connections.send_tasks
+
+    @property
+    def _loop(self) -> asyncio.AbstractEventLoop | None:
+        """Event loop broadcasts dispatch on (owned by ConnectionRegistry)."""
+        return self._connections.loop
+
+    @_loop.setter
+    def _loop(self, candidate_loop: asyncio.AbstractEventLoop | None) -> None:
+        self._connections.loop = candidate_loop
+
+    @property
+    def _history(self) -> deque[dict[str, Any]]:
+        """Live chat-history event buffer (owned by ChatHistory); kept for tests."""
+        return self._chat_history.entries
+
     def set_settings_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
         """Register the settings snapshot provider used by the settings screen."""
         self._settings_provider = provider
@@ -262,7 +277,7 @@ class EventBridge:
 
     def has_connected_clients(self) -> bool:
         """True when at least one WebSocket or SSE browser client is attached."""
-        return bool(self._clients or self._sse_queues)
+        return self._connections.has_listeners()
 
     def _current_settings(self) -> dict[str, Any] | None:
         if self._settings_provider is None:
@@ -274,24 +289,13 @@ class EventBridge:
             return None
 
     def _bind_loop(self, candidate_loop: asyncio.AbstractEventLoop | None) -> None:
-        if candidate_loop is None or candidate_loop.is_closed():
-            return
-        with self._state_lock:
-            self._loop = candidate_loop
+        self._connections.bind_loop(candidate_loop)
 
     def _resolve_target_loop_locked(self) -> asyncio.AbstractEventLoop | None:
-        if self._loop is not None:
-            if not self._loop.is_closed():
-                return self._loop
-            self._loop = None
-        bus_loop = getattr(self.event_bus, "_loop", None)
-        if bus_loop is not None and not bus_loop.is_closed():
-            return bus_loop
-        return None
+        return self._connections.resolve_target_loop_locked()
 
     def _resolve_target_loop(self) -> asyncio.AbstractEventLoop | None:
-        with self._state_lock:
-            return self._resolve_target_loop_locked()
+        return self._connections.resolve_target_loop()
 
     def attach_event_bus(self, event_bus: EventBus) -> None:
         """Attach to an EventBus instance and register event handlers."""
@@ -371,13 +375,14 @@ class EventBridge:
             (MultipleChoiceRequestEvent, self._handle_multiple_choice_request),
             (MultipleChoiceResponseEvent, self._handle_multiple_choice_response),
         ]
-        self._subscriptions = [event_bus.subscribe(event_cls, handler_fn) for event_cls, handler_fn in handlers]
+        self._connections.replace_subscriptions(
+            [event_bus.subscribe(event_cls, handler_fn) for event_cls, handler_fn in handlers]
+        )
 
     def detach_event_bus(self) -> None:
         """Unsubscribe all registered EventBus handlers and cancel active calibration."""
-        for subscription in self._subscriptions:
+        for subscription in self._connections.take_subscriptions():
             subscription.unsubscribe()
-        self._subscriptions.clear()
         with self._state_lock:
             calibration_task = self._calibration_task
             self._calibration_task = None
@@ -490,9 +495,9 @@ class EventBridge:
                     "timestamp": now_iso,
                 }
             )
-        chat_history_payload = self._chat_history_snapshot
-        if chat_history_payload is None and not any(entry.get("type") == "THOUGHT_LOG" for entry in self._history):
-            candidate_payload = self._build_chat_history_payload()
+        chat_history_payload = self._chat_history.snapshot_payload
+        if chat_history_payload is None and not self._chat_history.has_thought_log():
+            candidate_payload = self._chat_history.build_replay_payload()
             if candidate_payload and candidate_payload.get("messages"):
                 chat_history_payload = candidate_payload
         if chat_history_payload is not None:
@@ -504,17 +509,10 @@ class EventBridge:
                 }
             )
         # Exclude coalesced state-snapshot entries from history tail because
-        # initial_states already provides fresh authoritative snapshots.
-        # Copy each entry dict so subsequent in-place coalescing in _history
-        # cannot mutate a snapshot already handed to a connecting client.
-        tail_history = [
-            {
-                **entry,
-                "payload": dict(entry["payload"]) if isinstance(entry.get("payload"), dict) else entry.get("payload"),
-            }
-            for entry in self._history
-            if entry.get("type") not in _STATE_SNAPSHOT_EVENT_TYPES
-        ]
+        # initial_states already provides fresh authoritative snapshots; the
+        # builder copies each entry so later in-place coalescing cannot mutate
+        # a snapshot already handed to a connecting client.
+        tail_history = self._chat_history.snapshot_tail()
         return initial_states + tail_history
 
     def get_snapshot(self) -> list[dict[str, Any]]:
@@ -530,7 +528,7 @@ class EventBridge:
 
         When ``defer_drain`` is True, live broadcasts queue behind the initial
         snapshot until the caller invokes ``resume_client(websocket)`` so the
-        handshake never races ``_drain_client_queue`` on ``websocket.send_text``.
+        handshake never races the queue drainer on ``websocket.send_text``.
         """
         with contextlib.suppress(RuntimeError):
             self._bind_loop(asyncio.get_running_loop())
@@ -540,49 +538,16 @@ class EventBridge:
         self._flush_pending_stream_deltas(dispatch=True)
         with self._state_lock:
             snapshot = self._build_snapshot_locked()
-            self._clients.add(websocket)
-            self._client_queues.setdefault(websocket, deque())
-            if defer_drain:
-                self._paused_clients.add(websocket)
-                self._client_states[websocket] = _ClientConnectionState.PAUSED
-            else:
-                self._paused_clients.discard(websocket)
-                self._client_states[websocket] = _ClientConnectionState.ACTIVE
+            self._connections.register(websocket, defer_drain=defer_drain)
         return snapshot
 
     def resume_client(self, websocket: Any) -> None:
         """Start draining queued live messages for a client after initial snapshot send."""
-        should_drain = False
-        with self._state_lock:
-            if websocket not in self._clients:
-                return
-            self._paused_clients.discard(websocket)
-            self._client_states[websocket] = _ClientConnectionState.ACTIVE
-            should_drain = bool(self._client_queues.get(websocket))
-        if should_drain:
-            self._ensure_client_drainer(websocket)
+        self._connections.resume(websocket)
 
     def send_to_client(self, websocket: Any, message: str) -> None:
         """Enqueue a message for a single client through its serialized send drainer."""
-        overflowed = False
-        should_drain = False
-        with self._state_lock:
-            if websocket not in self._clients:
-                return
-            client_queue = self._client_queues.get(websocket)
-            if client_queue is None:
-                client_queue = deque()
-                self._client_queues[websocket] = client_queue
-            if len(client_queue) >= _CLIENT_QUEUE_MAX:
-                overflowed = True
-            else:
-                client_queue.append(message)
-                should_drain = self._client_states.get(websocket) is _ClientConnectionState.ACTIVE
-        if overflowed:
-            self._drop_client(websocket, close_code=1008, close_reason="Client queue overflow")
-            return
-        if should_drain:
-            self._ensure_client_drainer(websocket)
+        self._connections.send(websocket, message)
 
     # -------------------------------------------------------------------------
     # Inbound browser commands (WS + REST)
@@ -722,10 +687,8 @@ class EventBridge:
         """Drop buffered history, pending stream deltas, and tell every client to wipe its view."""
         self._reset_stream_buffers(flush=False)
         with self._state_lock:
-            self._history.clear()
-            self._state_history_entries.clear()
+            self._chat_history.clear()
             self._approvals.pending_kinds.clear()
-            self._chat_history_snapshot = None
         self.broadcast("SCREEN_CLEAR", {})
 
     def load_session(self, path: str, fork: bool = False) -> str | None:
@@ -834,87 +797,25 @@ class EventBridge:
 
     def _send_error(self, websocket: Any, message: str) -> None:
         """Send an ERROR package to one client through its serialized drainer."""
-        self.send_to_client(
-            websocket,
-            json.dumps(
-                {
-                    "type": "ERROR",
-                    "payload": {"message": message},
-                    "timestamp": datetime.now(UTC).isoformat(),
-                }
-            ),
-        )
+        self._connections.send_error(websocket, message)
 
     def unregister_client(self, websocket: Any) -> None:
         """Unregister a disconnected WebSocket client."""
-        active_task: asyncio.Task[Any] | None = None
-        with self._state_lock:
-            self._clients.discard(websocket)
-            self._paused_clients.discard(websocket)
-            self._client_states.pop(websocket, None)
-            self._client_queues.pop(websocket, None)
-            active_task = self._client_send_tasks.pop(websocket, None)
-            if active_task is not None:
-                self._send_tasks.discard(active_task)
-        if active_task is not None and not active_task.done():
-            active_task.cancel()
-
-    def _drop_client(
-        self,
-        client: Any,
-        *,
-        close_code: int = 1011,
-        close_reason: str = "Connection closed",
-    ) -> None:
-        """Unregister a client and best-effort close its underlying WebSocket."""
-        with self._state_lock:
-            if client in self._clients:
-                self._client_states[client] = _ClientConnectionState.CLOSING
-        self.unregister_client(client)
-        self._schedule_client_close(client, close_code=close_code, close_reason=close_reason)
-
-    def _schedule_client_close(self, client: Any, *, close_code: int, close_reason: str) -> None:
-        """Schedule closing a dropped WebSocket without blocking or leaking tasks."""
-        close_fn = getattr(client, "close", None)
-        if not callable(close_fn):
-            return
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        if running_loop.is_closed():
-            return
-        close_task = running_loop.create_task(
-            self._close_client_socket(client, close_code=close_code, close_reason=close_reason)
-        )
-        self._close_tasks.add(close_task)
-        close_task.add_done_callback(self._close_tasks.discard)
-
-    async def _close_client_socket(self, client: Any, *, close_code: int, close_reason: str) -> None:
-        """Best-effort close of a dropped client socket."""
-        close_fn = getattr(client, "close", None)
-        if not callable(close_fn):
-            return
-        with contextlib.suppress(Exception):
-            close_result = close_fn(code=close_code, reason=close_reason)
-            if inspect.isawaitable(close_result):
-                await close_result
+        self._connections.unregister(websocket)
 
     def register_sse_client(self) -> tuple[asyncio.Queue[str | None], list[dict[str, Any]]]:
         """Register a Server-Sent Events client queue and return initial snapshot."""
         with contextlib.suppress(RuntimeError):
             self._bind_loop(asyncio.get_running_loop())
         self._flush_pending_stream_deltas(dispatch=True)
-        sse_queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)
         with self._state_lock:
             snapshot = self._build_snapshot_locked()
-            self._sse_queues.add(sse_queue)
+            sse_queue = self._connections.add_sse_queue()
         return sse_queue, snapshot
 
     def unregister_sse_client(self, sse_queue: asyncio.Queue[str | None]) -> None:
         """Unregister a disconnected Server-Sent Events client queue."""
-        with self._state_lock:
-            self._sse_queues.discard(sse_queue)
+        self._connections.remove_sse(sse_queue)
 
     def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         """Construct a standardized event package and send to all connected clients."""
@@ -926,138 +827,19 @@ class EventBridge:
         }
 
         with self._state_lock:
-            if event_type in _STATE_SNAPSHOT_EVENT_TYPES:
-                # Keep at most one coalesced entry per state event type in _history
-                # so reconnect snapshots and history buffers don't accumulate redundant copies.
-                existing_state_entry = self._state_history_entries.get(event_type)
-                if existing_state_entry is not None and existing_state_entry in self._history:
-                    existing_state_entry["payload"] = payload
-                    existing_state_entry["timestamp"] = now_iso
-                else:
-                    self._history.append(event_data)
-                    self._state_history_entries[event_type] = event_data
-            else:
-                # Coalesce streaming THOUGHT_LOG deltas with the same stream_id in history
-                stream_identifier = payload.get("stream_id") if event_type == "THOUGHT_LOG" else None
-                updated_existing = False
-                if stream_identifier and self._history:
-                    for history_entry in reversed(self._history):
-                        if (
-                            history_entry.get("type") == "THOUGHT_LOG"
-                            and history_entry.get("payload", {}).get("stream_id") == stream_identifier
-                        ):
-                            history_entry["payload"] = payload
-                            history_entry["timestamp"] = now_iso
-                            updated_existing = True
-                            break
-
-                if not updated_existing:
-                    self._history.append(event_data)
-            has_listeners = bool(self._clients or self._sse_queues)
+            # History coalescing (state-entry dedupe + THOUGHT_LOG stream merge)
+            # lives in ChatHistory; dispatch lives in ConnectionRegistry.
+            self._chat_history.record(event_data, now_iso=now_iso)
+            has_listeners = self._connections.has_listeners()
 
         if not has_listeners:
             return
 
-        message = json.dumps(event_data)
-        self._dispatch_message(message)
+        self._connections.dispatch(json.dumps(event_data))
 
     def _dispatch_message(self, message: str) -> None:
         """Schedule WebSocket sends and SSE queue puts on the event loop."""
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-
-        if running_loop is None:
-            target_loop = self._resolve_target_loop()
-            if target_loop is not None:
-                with contextlib.suppress(RuntimeError):
-                    target_loop.call_soon_threadsafe(self._dispatch_on_loop, message)
-            return
-
-        self._dispatch_on_loop(message)
-
-    def _dispatch_on_loop(self, message: str) -> None:
-        """Send serialized event JSON to all active WebSocket and SSE clients on the event loop."""
-        overflowed_clients: list[Any] = []
-        active_clients: list[Any] = []
-        with self._state_lock:
-            sse_snapshot = list(self._sse_queues)
-            for sse_queue in sse_snapshot:
-                try:
-                    sse_queue.put_nowait(message)
-                except asyncio.QueueFull:
-                    self._sse_queues.discard(sse_queue)
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        sse_queue.get_nowait()
-                    with contextlib.suppress(asyncio.QueueFull):
-                        sse_queue.put_nowait(None)
-
-            for client in list(self._clients):
-                client_queue = self._client_queues.get(client)
-                if client_queue is None:
-                    client_queue = deque()
-                    self._client_queues[client] = client_queue
-                if len(client_queue) >= _CLIENT_QUEUE_MAX:
-                    overflowed_clients.append(client)
-                    continue
-                client_queue.append(message)
-                if self._client_states.get(client) is _ClientConnectionState.ACTIVE:
-                    active_clients.append(client)
-
-        for overflowed_client in overflowed_clients:
-            logger.debug("WebSocket client queue overflowed (%d); closing for resync", _CLIENT_QUEUE_MAX)
-            self._drop_client(overflowed_client, close_code=1008, close_reason="Client queue overflow")
-
-        for active_client in active_clients:
-            self._ensure_client_drainer(active_client)
-
-    def _ensure_client_drainer(self, client: Any) -> None:
-        """Start the per-client queue drainer task if not already running."""
-        with self._state_lock:
-            if client not in self._clients or self._client_states.get(client) is not _ClientConnectionState.ACTIVE:
-                return
-            existing_task = self._client_send_tasks.get(client)
-            if existing_task is not None and not existing_task.done():
-                return
-            try:
-                drainer_task = asyncio.create_task(self._drain_client_queue(client))
-            except Exception:
-                should_drop = True
-            else:
-                should_drop = False
-                self._client_send_tasks[client] = drainer_task
-                self._send_tasks.add(drainer_task)
-                drainer_task.add_done_callback(
-                    lambda done_task, target_client=client: self._on_send_done(target_client, done_task)
-                )
-        if should_drop:
-            self._drop_client(client, close_code=1011, close_reason="Failed to schedule send")
-
-    async def _drain_client_queue(self, client: Any) -> None:
-        """Drain queued messages for a single client in order with bounded per-send timeout."""
-        while True:
-            with self._state_lock:
-                if client not in self._clients or self._client_states.get(client) is not _ClientConnectionState.ACTIVE:
-                    return
-                client_queue = self._client_queues.get(client)
-                if not client_queue:
-                    return
-                next_message = client_queue.popleft()
-            await asyncio.wait_for(client.send_text(next_message), timeout=_SEND_TIMEOUT_S)
-
-    def _on_send_done(self, client: Any, task: asyncio.Task[Any]) -> None:
-        """Done callback for a per-client queue drainer."""
-        with self._state_lock:
-            self._send_tasks.discard(task)
-            if self._client_send_tasks.get(client) is task:
-                self._client_send_tasks.pop(client, None)
-        if task.cancelled():
-            return
-        send_exception = task.exception()
-        if send_exception is not None:
-            logger.debug("WebSocket send failed, dropping client: %s", send_exception)
-            self._drop_client(client, close_code=1011, close_reason="Send timeout or failure")
+        self._connections.dispatch(message)
 
     def _schedule_stream_flush(self) -> None:
         """Coalesce high-frequency token deltas into ~30ms incremental flushes."""
@@ -2522,123 +2304,10 @@ class EventBridge:
         self.broadcast("TOOL_TIMELINE", {"executions": [], "action": "init"})
         self.broadcast("SESSION_STATS", stats_snapshot)
 
-    @staticmethod
-    def _extract_message_text(raw_content: Any) -> str:
-        """Extract displayable text from a message content string or block list."""
-        if isinstance(raw_content, list):
-            return " ".join(
-                str(part.get("text", "")) for part in raw_content if isinstance(part, dict) and part.get("text")
-            )
-        return str(raw_content or "")
-
-    @staticmethod
-    def _is_tool_error_content(raw_text: str) -> bool:
-        """Detect whether a persisted tool result represents an error."""
-        stripped_text = raw_text.strip()
-        if not stripped_text:
-            return False
-        if stripped_text.startswith(("Error:", "❌")):
-            return True
-        if stripped_text.startswith("{"):
-            try:
-                parsed_body = json.loads(stripped_text)
-                if isinstance(parsed_body, dict) and parsed_body.get("error"):
-                    return True
-            except Exception:
-                return False
-        return False
-
-    def _build_chat_history_payload(self) -> dict[str, Any] | None:
-        """Build a normalized CHAT_HISTORY replay payload from the attached session context."""
-        config_session = self._config_session
-        context = getattr(config_session, "context", None) if config_session is not None else None
-        if context is None:
-            return None
-        replay_source = getattr(context, "transcript", None) or getattr(context, "messages", None) or []
-        raw_scrollback = getattr(getattr(getattr(config_session, "config", None), "ui", None), "scrollback_limit", 200)
-        try:
-            scrollback_limit = max(20, min(int(raw_scrollback or 200), 500))
-        except (TypeError, ValueError):
-            scrollback_limit = 200
-
-        pending_tool_calls: dict[str, dict[str, str]] = {}
-        normalized_messages: list[dict[str, Any]] = []
-        for message_index, message in enumerate(replay_source):
-            if not isinstance(message, dict):
-                continue
-            role = str(message.get("role") or "")
-            raw_text = self._extract_message_text(message.get("content"))
-            cleaned_text = raw_text
-            if role == "system":
-                if message_index == 0 or not cleaned_text.strip():
-                    continue
-                normalized_messages.append({"role": "system", "content": cleaned_text})
-            elif role == "user":
-                cleaned_text = _USER_TIMESTAMP_PREFIX_RE.sub("", raw_text)
-                if cleaned_text.strip():
-                    normalized_messages.append({"role": "user", "content": cleaned_text})
-            elif role == "assistant":
-                reasoning_text = str(message.get("reasoning_content") or "")
-                tool_calls_payload: list[dict[str, str]] = []
-                for tool_call in message.get("tool_calls") or []:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    call_id = str(tool_call.get("id") or "")
-                    function_dict = tool_call.get("function") if isinstance(tool_call.get("function"), dict) else {}
-                    tool_name = str(function_dict.get("name") or "tool")
-                    tool_arguments = str(function_dict.get("arguments") or "")
-                    if call_id:
-                        pending_tool_calls[call_id] = {"name": tool_name, "arguments": tool_arguments}
-                    tool_calls_payload.append({"id": call_id, "name": tool_name, "arguments": tool_arguments[:4000]})
-                if reasoning_text or cleaned_text or tool_calls_payload:
-                    normalized_messages.append(
-                        {
-                            "role": "assistant",
-                            "reasoning": reasoning_text,
-                            "content": cleaned_text,
-                            "tool_calls": tool_calls_payload,
-                        }
-                    )
-            elif role == "tool":
-                call_id = str(message.get("tool_call_id") or "")
-                matched_call = pending_tool_calls.pop(call_id, None) if call_id else None
-                tool_name = matched_call["name"] if matched_call is not None else str(message.get("name") or "tool")
-                tool_arguments = matched_call["arguments"] if matched_call is not None else ""
-                normalized_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "tool_name": tool_name,
-                        "arguments": tool_arguments[:4000],
-                        "is_error": self._is_tool_error_content(raw_text),
-                    }
-                )
-
-        windowed_messages = normalized_messages[-scrollback_limit:]
-        return {
-            "session_id": self._session_identity()["session_id"],
-            "messages": windowed_messages,
-            "total_messages": len(normalized_messages),
-            "cwd": str(Path.cwd()),
-        }
-
-    def _clear_chat_history_locked(self) -> None:
-        """Remove prior session's transient chat/approval entries from history under _state_lock."""
-        kept_entries = [entry for entry in self._history if entry.get("type") not in _CHAT_TRANSIENT_EVENT_TYPES]
-        self._history = deque(kept_entries, maxlen=self._history.maxlen)
-        self._state_history_entries = {
-            event_type: entry
-            for event_type, entry in self._state_history_entries.items()
-            if event_type in _STATE_SNAPSHOT_EVENT_TYPES and entry in self._history
-        }
-        self._chat_history_snapshot = None
-        self._state_history_entries.pop("CHAT_HISTORY", None)
-
     def _handle_session_reset(self, event: SessionResetEvent) -> None:
         self._reset_session_visual_state()
         with self._state_lock:
-            self._chat_history_snapshot = None
-            self._state_history_entries.pop("CHAT_HISTORY", None)
+            self._chat_history.reset_session()
 
     def _handle_stats_updated(self, event: StatsUpdatedEvent) -> None:
         with self._state_lock:
@@ -2680,14 +2349,14 @@ class EventBridge:
     def _handle_context_updated(self, event: ContextUpdatedEvent) -> None:
         if getattr(event, "full_chat_restored", False):
             self._reset_session_visual_state()
-            replay_payload = self._build_chat_history_payload() or {
+            replay_payload = self._chat_history.build_replay_payload() or {
                 "session_id": self._session_identity()["session_id"],
                 "messages": [],
                 "total_messages": 0,
             }
             with self._state_lock:
-                self._clear_chat_history_locked()
-                self._chat_history_snapshot = replay_payload
+                self._chat_history.clear_transient()
+                self._chat_history.set_snapshot(replay_payload)
             self.broadcast("CHAT_HISTORY", replay_payload)
         with self._state_lock:
             self._session_state.stats["context_tokens"] = event.token_count
