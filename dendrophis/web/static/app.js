@@ -5187,7 +5187,12 @@
 
   if (chatClearBtn) {
     chatClearBtn.addEventListener('click', () => {
+      // Instant local feedback, then dispatch the real /clear command so the
+      // session context resets and every client's view wipes via SCREEN_CLEAR.
+      // A DOM-only wipe left the conversation alive server-side and replayed
+      // it on reconnect.
       clearChatPanel();
+      dispatchChatMessage('/clear', true, []);
       if (chatInputEl) chatInputEl.focus();
     });
   }
