@@ -86,6 +86,15 @@ from dendrophis.events.types import (
     WriteApprovalEvent,
     WriteProposalEvent,
 )
+from dendrophis.web.approvals import ApprovalRegistry
+from dendrophis.web.filesystem import (
+    FILE_TOOL_ACTIONS,
+    FilesystemTracker,
+    extract_diff_from_content,
+    extract_file_path_from_args,
+)
+from dendrophis.web.session_state import SessionState
+from dendrophis.web.stream_buffers import StreamBuffers
 
 logger = logging.getLogger(__name__)
 
@@ -94,31 +103,12 @@ logger = logging.getLogger(__name__)
 # never fires and the client is never retired -> one stuck send task per broadcast
 # (unbounded). After this many seconds the send is abandoned and the client dropped.
 _SEND_TIMEOUT_S = 10.0
-_MAX_TRACKED_FILES = 500
-_STREAM_FLUSH_INTERVAL_S = 0.03
 _CLIENT_QUEUE_MAX = 512
 _STATE_SNAPSHOT_EVENT_TYPES = frozenset(
     {"SUBAGENT_STATE", "FILESYSTEM_CHANGE", "TOOL_TIMELINE", "SESSION_STATS", "CHAT_HISTORY"}
 )
 _CHAT_TRANSIENT_EVENT_TYPES = frozenset({"THOUGHT_LOG", "APPROVAL", "TOOL_CALL_DELTA", "TOOL_CALL_DONE"})
 _USER_TIMESTAMP_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*")
-
-_FILE_TOOL_ACTIONS: dict[str, str] = {
-    "read": "accessed",
-    "read_file": "accessed",
-    "view_file": "accessed",
-    "list_dir": "accessed",
-    "edit": "modified",
-    "edit_function": "modified",
-    "replace_function": "modified",
-    "patch": "modified",
-    "replace_file_content": "modified",
-    "multi_replace_file_content": "modified",
-    "append": "modified",
-    "write": "created",
-    "write_file": "created",
-    "write_to_file": "created",
-}
 
 
 def llm_settings_snapshot(llm_config: Any) -> dict[str, Any]:
@@ -138,42 +128,6 @@ def llm_settings_snapshot(llm_config: Any) -> dict[str, Any]:
         "compaction_threshold": getattr(llm_config, "compaction_threshold", None),
         "timeout": getattr(llm_config, "timeout", None),
     }
-
-
-def _extract_file_path_from_args(raw_arguments: str, fallback_description: str = "") -> str | None:
-    """Extract a target file path from JSON tool arguments or fallback string."""
-    if raw_arguments:
-        stripped_arguments = raw_arguments.strip()
-        if stripped_arguments.startswith("{"):
-            try:
-                parsed_args = json.loads(stripped_arguments)
-                if isinstance(parsed_args, dict):
-                    for key_name in ("file_path", "path", "target_file", "directory", "dir_path"):
-                        candidate = parsed_args.get(key_name)
-                        if isinstance(candidate, str) and candidate.strip():
-                            return candidate.strip()
-            except Exception:
-                pass
-        elif "\n" not in stripped_arguments and len(stripped_arguments) < 260:
-            return stripped_arguments
-    if fallback_description and "\n" not in fallback_description and len(fallback_description) < 260:
-        return fallback_description.strip()
-    return None
-
-
-def _extract_diff_from_content(raw_content: str) -> str:
-    """Extract unified diff string from a JSON tool result if present."""
-    if not raw_content:
-        return ""
-    try:
-        parsed_result = json.loads(raw_content)
-        if isinstance(parsed_result, dict):
-            diff_value = parsed_result.get("diff")
-            if isinstance(diff_value, str):
-                return diff_value
-    except Exception:
-        pass
-    return ""
 
 
 class _ClientConnectionState(StrEnum):
@@ -207,12 +161,6 @@ class EventBridge:
         # Keep strong refs to in-flight send/close tasks so they aren't GC'd mid-flight.
         self._send_tasks: set[asyncio.Task[Any]] = set()
         self._close_tasks: set[asyncio.Task[Any]] = set()
-        self._stream_flush_handle: asyncio.TimerHandle | None = None
-        self._stream_flush_scheduled: bool = False
-        # request_id -> approval kind (edit/write/append/python_exec/
-        # tool_confirmation/multiple_choice) for proposals awaiting a browser
-        # answer; consumed by respond_to_approval and cleared on resolution.
-        self._pending_approval_kinds: dict[str, str] = {}
         # Optional callable returning the current settings dict for the
         # webui settings screen; pushed on connect and on every change.
         self._settings_provider: Callable[[], dict[str, Any]] | None = None
@@ -226,58 +174,58 @@ class EventBridge:
             "tool_count": 0,
             "error": "",
         }
-
-        # State tracking for visualization graphs & file trees
-        self._subagents: dict[str, dict[str, Any]] = {
-            "dendrophis-core": {
-                "id": "dendrophis-core",
-                "name": "Dendrophis Root",
-                "kind": "root",
-                "status": "active",
-                "task": "Coordinator",
-                "parent": None,
-                "calls": 0,
-            }
-        }
-        self._tracked_files: dict[str, str] = {}
-        self._file_details: dict[str, dict[str, Any]] = {}
-        self._tool_executions: deque[dict[str, Any]] = deque(maxlen=100)
-        self._active_node_calls: dict[str, set[str]] = {}
         self._calibration_task: asyncio.Task[Any] | None = None
-        self._stream_sequence: int = 0
-        self._active_thought_stream_id: str | None = None
-        self._active_thought_parts: list[str] = []
-        self._pending_thought_deltas: list[str] = []
-        self._active_thought_entry: dict[str, Any] | None = None
-        self._active_response_stream_id: str | None = None
-        self._active_response_parts: list[str] = []
-        self._pending_response_deltas: list[str] = []
-        self._active_response_entry: dict[str, Any] | None = None
 
-        self._turn_tps_sum: float = 0.0
-        self._turn_tps_samples: int = 0
-        self._speed_turn_count: int = 0
+        # Extracted lock-free state objects (bridge.py split, Phase A step 1).
+        # The bridge keeps the single _state_lock above; these holders own the
+        # data and are mutated inside its critical sections. None of them owns
+        # a lock of their own.
+        self._session_state = SessionState(initial_model, context_limit)
+        self._stream_buffers = StreamBuffers(
+            state_lock=self._state_lock,
+            history=self._history,
+            has_listeners=lambda: bool(self._clients or self._sse_queues),
+            dispatch_message=self._dispatch_message,
+            resolve_target_loop=self._resolve_target_loop,
+            resolve_target_loop_locked=self._resolve_target_loop_locked,
+        )
+        self._approvals = ApprovalRegistry(self._state_lock)
+        self._filesystem = FilesystemTracker(self._state_lock)
 
-        self._session_stats: dict[str, Any] = {
-            "model": initial_model,
-            "context_limit": context_limit,
-            "context_tokens": 0,
-            "context_pct": 0.0,
-            "turn_count": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cached_tokens": 0,
-            "cache_hit_pct": 0.0,
-            "total_cost_usd": 0.0,
-            "tokens_per_sec": 0.0,
-            "avg_tokens_per_sec": 0.0,
-            "tps_history": [],
-            "time_to_first_token": 0.0,
-            "compactions_count": 0,
-            "tokens_reclaimed": 0,
-            "total_memories": 0,
-            "todos": [],
-        }
+    @property
+    def _session_stats(self) -> dict[str, Any]:
+        """Session stats dict (owned by SessionState); kept for tests and REST builders."""
+        return self._session_state.stats
+
+    @property
+    def _subagents(self) -> dict[str, dict[str, Any]]:
+        """Subagent graph (owned by SessionState)."""
+        return self._session_state.subagents
+
+    @property
+    def _tool_executions(self) -> deque[dict[str, Any]]:
+        """Tool-execution timeline (owned by SessionState)."""
+        return self._session_state.tool_executions
+
+    @property
+    def _speed_turn_count(self) -> int:
+        """Completed-turn counter feeding the TPS running average (owned by SessionState)."""
+        return self._session_state.speed_turn_count
+
+    @property
+    def _pending_approval_kinds(self) -> dict[str, str]:
+        """Pending approval kind map (owned by ApprovalRegistry)."""
+        return self._approvals.pending_kinds
+
+    @property
+    def _tracked_files(self) -> dict[str, str]:
+        """Tracked file paths (owned by FilesystemTracker)."""
+        return self._filesystem.tracked_files
+
+    @property
+    def _file_details(self) -> dict[str, dict[str, Any]]:
+        """Per-file detail records (owned by FilesystemTracker)."""
+        return self._filesystem.file_details
 
     def set_settings_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
         """Register the settings snapshot provider used by the settings screen."""
@@ -300,10 +248,7 @@ class EventBridge:
 
     def _stats_snapshot(self) -> dict[str, Any]:
         """SESSION_STATS payload copy, always carrying the live session identity."""
-        stats_snapshot = dict(self._session_stats)
-        stats_snapshot["tps_history"] = list(self._session_stats.get("tps_history", []))
-        stats_snapshot.update(self._session_identity())
-        return stats_snapshot
+        return self._session_state.stats_snapshot(self._session_identity())
 
     def _broadcast_settings_schema(self) -> None:
         if self._config_session is None:
@@ -442,11 +387,12 @@ class EventBridge:
     def _build_snapshot_locked(self) -> list[dict[str, Any]]:
         """Build snapshot payload; caller must hold ``self._state_lock``."""
         now_iso = datetime.now(UTC).isoformat()
+        files_snapshot, details_snapshot = self._filesystem.snapshot()
         initial_states = [
             {
                 "type": "SUBAGENT_STATE",
                 "payload": {
-                    "agents": [dict(agent_info) for agent_info in self._subagents.values()],
+                    "agents": self._session_state.agents_snapshot(),
                     "action": "snapshot",
                 },
                 "timestamp": now_iso,
@@ -454,8 +400,8 @@ class EventBridge:
             {
                 "type": "FILESYSTEM_CHANGE",
                 "payload": {
-                    "files": dict(self._tracked_files),
-                    "details": dict(self._file_details),
+                    "files": files_snapshot,
+                    "details": details_snapshot,
                     "action": "snapshot",
                 },
                 "timestamp": now_iso,
@@ -468,7 +414,7 @@ class EventBridge:
             {
                 "type": "TOOL_TIMELINE",
                 "payload": {
-                    "executions": [dict(execution_item) for execution_item in self._tool_executions],
+                    "executions": self._session_state.executions_snapshot(),
                     "action": "snapshot",
                 },
                 "timestamp": now_iso,
@@ -778,7 +724,7 @@ class EventBridge:
         with self._state_lock:
             self._history.clear()
             self._state_history_entries.clear()
-            self._pending_approval_kinds.clear()
+            self._approvals.pending_kinds.clear()
             self._chat_history_snapshot = None
         self.broadcast("SCREEN_CLEAR", {})
 
@@ -876,46 +822,15 @@ class EventBridge:
     def respond_to_approval(self, websocket: Any, payload: dict[str, Any]) -> str | None:
         """Answer a pending approval from the browser with the matching response event.
 
-        The proposal handlers record each request's kind in
-        ``_pending_approval_kinds``; this maps that kind back onto the
-        concrete response event the session's tools are waiting for. An
-        unknown or already-resolved request_id yields an error string
-        (sent to ``websocket`` by the caller, or returned as a JSON error
-        by the REST fallback), never a silent drop.
+        The proposal handlers record each request's kind in the approval
+        registry; this maps that kind back onto the concrete response event
+        the session's tools are waiting for. An unknown or already-resolved
+        request_id yields an error string (sent to ``websocket`` by the
+        caller, or returned as a JSON error by the REST fallback), never a
+        silent drop. ``websocket`` is unused; the signature is kept for the
+        inbound-command router and the REST fallback in server.py.
         """
-        request_id = str(payload.get("request_id", ""))
-        with self._state_lock:
-            approval_kind = self._pending_approval_kinds.get(request_id)
-        if not request_id or approval_kind is None:
-            return f"No pending approval for request {request_id!r}."
-        if self.event_bus is None:
-            return "Approval unavailable: no event bus attached."
-        approved = bool(payload.get("approved", False))
-        response_event: Any
-        if approval_kind == "tool_confirmation":
-            response_event = ToolConfirmationResponseEvent(request_id=request_id, approved=approved)
-        elif approval_kind == "edit":
-            response_event = EditApprovalEvent(request_id=request_id, approved=approved)
-        elif approval_kind == "write":
-            response_event = WriteApprovalEvent(request_id=request_id, approved=approved)
-        elif approval_kind == "append":
-            response_event = AppendApprovalEvent(request_id=request_id, approved=approved)
-        elif approval_kind == "python_exec":
-            response_event = PythonExecApprovalEvent(request_id=request_id, approved=approved)
-        elif approval_kind == "multiple_choice":
-            selected_option = payload.get("selected_option")
-            response_event = MultipleChoiceResponseEvent(
-                request_id=request_id,
-                selected_option=str(selected_option) if selected_option is not None else None,
-            )
-        else:
-            return f"Unknown approval kind: {approval_kind!r}"
-        with self._state_lock:
-            popped_kind = self._pending_approval_kinds.pop(request_id, None)
-        if popped_kind is None:
-            return f"No pending approval for request {request_id!r}."
-        self.event_bus.publish(response_event)
-        return None
+        return self._approvals.respond_to_approval(payload, self.event_bus)
 
     def _send_error(self, websocket: Any, message: str) -> None:
         """Send an ERROR package to one client through its serialized drainer."""
@@ -1144,165 +1059,17 @@ class EventBridge:
             logger.debug("WebSocket send failed, dropping client: %s", send_exception)
             self._drop_client(client, close_code=1011, close_reason="Send timeout or failure")
 
-    def _cancel_timer_handle(self, flush_handle: asyncio.TimerHandle | None) -> None:
-        """Cancel a TimerHandle safely from either its owning loop or another thread."""
-        if flush_handle is None:
-            return
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        target_loop = self._resolve_target_loop()
-        if running_loop is not None and (target_loop is None or running_loop is target_loop):
-            flush_handle.cancel()
-        elif target_loop is not None:
-            with contextlib.suppress(RuntimeError):
-                target_loop.call_soon_threadsafe(flush_handle.cancel)
-
     def _schedule_stream_flush(self) -> None:
         """Coalesce high-frequency token deltas into ~30ms incremental flushes."""
-        flush_now = False
-        with self._state_lock:
-            if self._stream_flush_handle is not None or self._stream_flush_scheduled:
-                return
-            try:
-                running_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                running_loop = None
-
-            if running_loop is not None and not running_loop.is_closed():
-                self._stream_flush_scheduled = True
-                self._stream_flush_handle = running_loop.call_later(
-                    _STREAM_FLUSH_INTERVAL_S,
-                    self._flush_pending_stream_deltas,
-                )
-                return
-
-            target_loop = self._resolve_target_loop_locked()
-            if target_loop is not None:
-                try:
-                    self._stream_flush_scheduled = True
-                    target_loop.call_soon_threadsafe(self._schedule_stream_flush_on_loop, target_loop)
-                    return
-                except RuntimeError:
-                    self._stream_flush_scheduled = False
-
-            flush_now = True
-
-        if flush_now:
-            self._flush_pending_stream_deltas()
-
-    def _schedule_stream_flush_on_loop(self, target_loop: asyncio.AbstractEventLoop) -> None:
-        with self._state_lock:
-            if (
-                target_loop.is_closed()
-                or self._stream_flush_handle is not None
-                or not self._stream_flush_scheduled
-                or (not self._pending_thought_deltas and not self._pending_response_deltas)
-            ):
-                self._stream_flush_scheduled = False
-                return
-            self._stream_flush_handle = target_loop.call_later(
-                _STREAM_FLUSH_INTERVAL_S,
-                self._flush_pending_stream_deltas,
-            )
+        self._stream_buffers.schedule_flush()
 
     def _flush_pending_stream_deltas(self, *, dispatch: bool = True) -> None:
         """Flush buffered reasoning/response deltas once to history and connected clients."""
-        wire_messages: list[str] = []
-        now_iso = datetime.now(UTC).isoformat()
-
-        with self._state_lock:
-            flush_handle = self._stream_flush_handle
-            self._stream_flush_handle = None
-            self._stream_flush_scheduled = False
-            has_listeners = bool(self._clients or self._sse_queues)
-            for stream_kind in ("thought", "assistant"):
-                if stream_kind == "thought":
-                    stream_id = self._active_thought_stream_id
-                    all_parts = self._active_thought_parts
-                    pending_deltas = self._pending_thought_deltas
-                    history_entry = self._active_thought_entry
-                else:
-                    stream_id = self._active_response_stream_id
-                    all_parts = self._active_response_parts
-                    pending_deltas = self._pending_response_deltas
-                    history_entry = self._active_response_entry
-
-                if not stream_id or not pending_deltas:
-                    continue
-
-                delta_chunk = "".join(pending_deltas)
-                pending_deltas.clear()
-                full_text = "".join(all_parts)
-                if len(all_parts) > 1:
-                    all_parts[:] = [full_text]
-
-                if history_entry is None or history_entry not in self._history:
-                    history_entry = {
-                        "type": "THOUGHT_LOG",
-                        "payload": {
-                            "text": full_text,
-                            "delta": delta_chunk,
-                            "stream_id": stream_id,
-                            "level": stream_kind,
-                        },
-                        "timestamp": now_iso,
-                    }
-                    self._history.append(history_entry)
-                    if stream_kind == "thought":
-                        self._active_thought_entry = history_entry
-                    else:
-                        self._active_response_entry = history_entry
-                else:
-                    history_entry["payload"] = {
-                        "text": full_text,
-                        "delta": delta_chunk,
-                        "stream_id": stream_id,
-                        "level": stream_kind,
-                    }
-                    history_entry["timestamp"] = now_iso
-
-                if dispatch and has_listeners:
-                    # Send only the incremental delta over the wire (O(1) per flush, not O(N^2)).
-                    wire_messages.append(
-                        json.dumps(
-                            {
-                                "type": "THOUGHT_LOG",
-                                "payload": {
-                                    "delta": delta_chunk,
-                                    "stream_id": stream_id,
-                                    "level": stream_kind,
-                                },
-                                "timestamp": now_iso,
-                            }
-                        )
-                    )
-
-        self._cancel_timer_handle(flush_handle)
-        for serialized_message in wire_messages:
-            self._dispatch_message(serialized_message)
+        self._stream_buffers.flush_pending(dispatch=dispatch)
 
     def _reset_stream_buffers(self, *, flush: bool = True) -> None:
         """Reset active thought/response accumulators at turn or clear boundaries."""
-        flush_handle: asyncio.TimerHandle | None = None
-        if flush:
-            self._flush_pending_stream_deltas(dispatch=True)
-        with self._state_lock:
-            if not flush:
-                flush_handle = self._stream_flush_handle
-                self._stream_flush_handle = None
-                self._stream_flush_scheduled = False
-            self._active_thought_stream_id = None
-            self._active_thought_parts.clear()
-            self._pending_thought_deltas.clear()
-            self._active_thought_entry = None
-            self._active_response_stream_id = None
-            self._active_response_parts.clear()
-            self._pending_response_deltas.clear()
-            self._active_response_entry = None
-        if flush_handle is not None:
-            self._cancel_timer_handle(flush_handle)
+        self._stream_buffers.reset(flush=flush)
 
     def _record_file_activity(
         self,
@@ -1312,40 +1079,16 @@ class EventBridge:
         tool_name: str = "",
     ) -> None:
         """Record file activity in tracked files and broadcast the incremental file detail."""
-        if not file_path:
-            return
-        with self._state_lock:
-            # Prune tracked paths whose files vanished from disk (rm'd temp
-            # files and the like) so the tracker never shows ghosts.
-            for stale_path in [tracked_path for tracked_path in self._tracked_files if not Path(tracked_path).exists()]:
-                self._tracked_files.pop(stale_path, None)
-                self._file_details.pop(stale_path, None)
-            if file_path not in self._tracked_files and len(self._tracked_files) >= _MAX_TRACKED_FILES:
-                oldest_file = next(iter(self._tracked_files))
-                self._tracked_files.pop(oldest_file, None)
-                self._file_details.pop(oldest_file, None)
-            self._tracked_files[file_path] = action
-            existing_detail = self._file_details.get(file_path, {})
-            touch_count = int(existing_detail.get("touch_count", 0)) + 1
-            updated_diff = diff_text or existing_detail.get("diff", "")
-            detail_record = {
-                "path": file_path,
-                "action": action,
-                "touch_count": touch_count,
-                "tool_name": tool_name or existing_detail.get("tool_name", ""),
-                "diff": updated_diff[:8000] if updated_diff else "",
-                "updated_at": datetime.now(UTC).isoformat(),
-            }
-            self._file_details[file_path] = detail_record
-            detail_copy = dict(detail_record)
-        self.broadcast(
-            "FILESYSTEM_CHANGE",
-            {
-                "path": file_path,
-                "action": action,
-                "detail": detail_copy,
-            },
-        )
+        detail_copy = self._filesystem.record_activity(file_path, action, diff_text, tool_name)
+        if detail_copy is not None:
+            self.broadcast(
+                "FILESYSTEM_CHANGE",
+                {
+                    "path": file_path,
+                    "action": action,
+                    "detail": detail_copy,
+                },
+            )
 
     # -------------------------------------------------------------------------
     # Event Handlers
@@ -1353,20 +1096,7 @@ class EventBridge:
 
     def _finalize_turn_tps_locked(self) -> dict[str, Any] | None:
         """Roll accumulated turn TPS samples into the running average; caller holds _state_lock."""
-        if self._turn_tps_samples <= 0:
-            return None
-        turn_mean = self._turn_tps_sum / self._turn_tps_samples
-        if self._speed_turn_count == 0:
-            updated_avg = turn_mean
-        else:
-            updated_avg = (
-                self._speed_turn_count * float(self._session_stats.get("avg_tokens_per_sec", 0.0)) + turn_mean
-            ) / (self._speed_turn_count + 1)
-        self._session_stats["avg_tokens_per_sec"] = round(updated_avg, 1)
-        self._speed_turn_count += 1
-        self._turn_tps_sum = 0.0
-        self._turn_tps_samples = 0
-        return self._stats_snapshot()
+        return self._session_state.finalize_turn_tps(self._session_identity())
 
     def _handle_stream_start(self, event: StreamingStartedEvent) -> None:
         self._reset_stream_buffers()
@@ -1392,9 +1122,9 @@ class EventBridge:
         self._update_agent_status("dendrophis-core", "thinking", task=event.user_message[:80])
         with self._state_lock:
             self._finalize_turn_tps_locked()
-            self._session_stats["tps_history"] = []
-            self._turn_tps_sum = 0.0
-            self._turn_tps_samples = 0
+            self._session_state.stats["tps_history"] = []
+            self._session_state.turn_tps_sum = 0.0
+            self._session_state.turn_tps_samples = 0
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
@@ -1411,12 +1141,12 @@ class EventBridge:
         cancelled_entries: list[dict[str, Any]] = []
         with self._state_lock:
             speed_stats_snapshot = self._finalize_turn_tps_locked()
-            self._active_node_calls.clear()
-            for node_id, node_data in self._subagents.items():
+            self._session_state.active_node_calls.clear()
+            for node_id, node_data in self._session_state.subagents.items():
                 if node_id != "dendrophis-core" and node_data.get("status") in ("executing", "thinking"):
                     node_data["status"] = "idle"
                     node_data["task"] = "Completed"
-            for execution_entry in self._tool_executions:
+            for execution_entry in self._session_state.tool_executions:
                 if execution_entry.get("status") == "running":
                     execution_entry["status"] = "cancelled"
                     cancelled_entries.append(dict(execution_entry))
@@ -1436,46 +1166,46 @@ class EventBridge:
         if not event.delta:
             return
         with self._state_lock:
-            closing_response = self._active_response_stream_id is not None
+            closing_response = self._stream_buffers.active_response_stream_id is not None
         if closing_response:
             self._flush_pending_stream_deltas(dispatch=True)
             with self._state_lock:
-                self._active_response_stream_id = None
-                self._active_response_parts.clear()
-                self._pending_response_deltas.clear()
-                self._active_response_entry = None
+                self._stream_buffers.active_response_stream_id = None
+                self._stream_buffers.active_response_parts.clear()
+                self._stream_buffers.pending_response_deltas.clear()
+                self._stream_buffers.active_response_entry = None
         with self._state_lock:
-            if self._active_thought_stream_id is None:
-                self._stream_sequence += 1
-                self._active_thought_stream_id = f"thought-{self._stream_sequence}"
-                self._active_thought_parts.clear()
-                self._pending_thought_deltas.clear()
-                self._active_thought_entry = None
-            self._active_thought_parts.append(event.delta)
-            self._pending_thought_deltas.append(event.delta)
+            if self._stream_buffers.active_thought_stream_id is None:
+                self._stream_buffers.stream_sequence += 1
+                self._stream_buffers.active_thought_stream_id = f"thought-{self._stream_buffers.stream_sequence}"
+                self._stream_buffers.active_thought_parts.clear()
+                self._stream_buffers.pending_thought_deltas.clear()
+                self._stream_buffers.active_thought_entry = None
+            self._stream_buffers.active_thought_parts.append(event.delta)
+            self._stream_buffers.pending_thought_deltas.append(event.delta)
         self._schedule_stream_flush()
 
     def _handle_text_delta(self, event: TextDeltaEvent) -> None:
         if not event.delta:
             return
         with self._state_lock:
-            closing_thought = self._active_thought_stream_id is not None
+            closing_thought = self._stream_buffers.active_thought_stream_id is not None
         if closing_thought:
             self._flush_pending_stream_deltas(dispatch=True)
             with self._state_lock:
-                self._active_thought_stream_id = None
-                self._active_thought_parts.clear()
-                self._pending_thought_deltas.clear()
-                self._active_thought_entry = None
+                self._stream_buffers.active_thought_stream_id = None
+                self._stream_buffers.active_thought_parts.clear()
+                self._stream_buffers.pending_thought_deltas.clear()
+                self._stream_buffers.active_thought_entry = None
         with self._state_lock:
-            if self._active_response_stream_id is None:
-                self._stream_sequence += 1
-                self._active_response_stream_id = f"response-{self._stream_sequence}"
-                self._active_response_parts.clear()
-                self._pending_response_deltas.clear()
-                self._active_response_entry = None
-            self._active_response_parts.append(event.delta)
-            self._pending_response_deltas.append(event.delta)
+            if self._stream_buffers.active_response_stream_id is None:
+                self._stream_buffers.stream_sequence += 1
+                self._stream_buffers.active_response_stream_id = f"response-{self._stream_buffers.stream_sequence}"
+                self._stream_buffers.active_response_parts.clear()
+                self._stream_buffers.pending_response_deltas.clear()
+                self._stream_buffers.active_response_entry = None
+            self._stream_buffers.active_response_parts.append(event.delta)
+            self._stream_buffers.pending_response_deltas.append(event.delta)
         self._schedule_stream_flush()
 
     def _handle_error(self, event: ErrorEvent) -> None:
@@ -1483,19 +1213,19 @@ class EventBridge:
         failed_entries: list[dict[str, Any]] = []
         with self._state_lock:
             speed_stats_snapshot = self._finalize_turn_tps_locked()
-            self._active_node_calls.clear()
-            for execution_entry in self._tool_executions:
+            self._session_state.active_node_calls.clear()
+            for execution_entry in self._session_state.tool_executions:
                 if execution_entry.get("status") == "running":
                     execution_entry["status"] = "error"
                     failed_entries.append(dict(execution_entry))
-            for node_id, node_data in self._subagents.items():
+            for node_id, node_data in self._session_state.subagents.items():
                 if node_id != "dendrophis-core" and node_data.get("status") in ("executing", "thinking"):
                     node_data["status"] = "error"
                     node_data["task"] = "Interrupted by error"
-            if "dendrophis-core" in self._subagents:
-                self._subagents["dendrophis-core"]["status"] = "idle"
-                self._subagents["dendrophis-core"]["task"] = "Waiting for input"
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            if "dendrophis-core" in self._session_state.subagents:
+                self._session_state.subagents["dendrophis-core"]["status"] = "idle"
+                self._session_state.subagents["dendrophis-core"]["task"] = "Waiting for input"
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
         self.broadcast(
             "THOUGHT_LOG",
             {
@@ -1547,10 +1277,10 @@ class EventBridge:
         )
         with self._state_lock:
             if event.id:
-                self._active_node_calls.setdefault(agent_id, set()).add(event.id)
-            existing_node = self._subagents.get(agent_id, {})
+                self._session_state.active_node_calls.setdefault(agent_id, set()).add(event.id)
+            existing_node = self._session_state.subagents.get(agent_id, {})
             call_count = int(existing_node.get("calls", 0)) + 1
-            self._subagents[agent_id] = {
+            self._session_state.subagents[agent_id] = {
                 "id": agent_id,
                 "name": f"Tool: {event.name}",
                 "kind": "tool",
@@ -1570,8 +1300,8 @@ class EventBridge:
                 "duration_seconds": None,
                 "started_at": datetime.now(UTC).isoformat(),
             }
-            self._tool_executions.append(execution_record)
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            self._session_state.tool_executions.append(execution_record)
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
             execution_snapshot = dict(execution_record)
         self.broadcast(
             "SUBAGENT_STATE",
@@ -1595,7 +1325,7 @@ class EventBridge:
         description_text = getattr(event, "description", "") or ""
         tool_call_id = getattr(event, "tool_call_id", "") or ""
         agent_id = f"subagent-{tool_name}"
-        extracted_path = _extract_file_path_from_args(raw_arguments, description_text)
+        extracted_path = extract_file_path_from_args(raw_arguments, description_text)
         task_label = (
             f"{tool_name}: {extracted_path}" if extracted_path else (description_text or f"Running {tool_name}")
         )
@@ -1604,12 +1334,12 @@ class EventBridge:
         with self._state_lock:
             matched_execution = None
             if tool_call_id:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["id"] == tool_call_id:
                         matched_execution = execution_entry
                         break
             if matched_execution is None:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["name"] == tool_name and not execution_entry.get("arguments"):
                         matched_execution = execution_entry
                         break
@@ -1620,7 +1350,7 @@ class EventBridge:
                 matched_execution = {
                     # Use the provider call id when present so finish/result events
                     # (which carry tool_call_id) pair exactly; fall back to a counter.
-                    "id": tool_call_id or f"exec-{len(self._tool_executions) + 1}",
+                    "id": tool_call_id or f"exec-{len(self._session_state.tool_executions) + 1}",
                     "name": tool_name,
                     "kind": "tool",
                     "status": "running",
@@ -1631,12 +1361,12 @@ class EventBridge:
                     "duration_seconds": None,
                     "started_at": datetime.now(UTC).isoformat(),
                 }
-                self._tool_executions.append(matched_execution)
+                self._session_state.tool_executions.append(matched_execution)
 
-            self._active_node_calls.setdefault(agent_id, set()).add(matched_execution["id"])
-            if agent_id in self._subagents:
-                self._subagents[agent_id]["status"] = "executing"
-                self._subagents[agent_id]["task"] = task_label[:80]
+            self._session_state.active_node_calls.setdefault(agent_id, set()).add(matched_execution["id"])
+            if agent_id in self._session_state.subagents:
+                self._session_state.subagents[agent_id]["status"] = "executing"
+                self._session_state.subagents[agent_id]["task"] = task_label[:80]
             execution_snapshot = dict(matched_execution)
 
         self.broadcast(
@@ -1664,25 +1394,25 @@ class EventBridge:
             # Two-pass match: exact tool_call_id first, fallback to name+running only if unmatched.
             updated_execution = None
             if event.tool_call_id:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["id"] == event.tool_call_id:
                         updated_execution = execution_entry
                         break
             if updated_execution is None:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["name"] == tool_name and execution_entry["status"] == "running":
                         updated_execution = execution_entry
                         break
 
-            active_call_ids = self._active_node_calls.get(agent_id)
+            active_call_ids = self._session_state.active_node_calls.get(agent_id)
             if active_call_ids is not None:
                 completed_call_id = updated_execution["id"] if updated_execution is not None else event.tool_call_id
                 if completed_call_id:
                     active_call_ids.discard(completed_call_id)
                 if not active_call_ids:
-                    self._active_node_calls.pop(agent_id, None)
-            if agent_id in self._subagents and not self._active_node_calls.get(agent_id):
-                self._subagents[agent_id]["status"] = "idle"
+                    self._session_state.active_node_calls.pop(agent_id, None)
+            if agent_id in self._session_state.subagents and not self._session_state.active_node_calls.get(agent_id):
+                self._session_state.subagents[agent_id]["status"] = "idle"
 
             execution_snapshot = None
             if updated_execution is not None:
@@ -1691,7 +1421,7 @@ class EventBridge:
                 if event.error_message:
                     updated_execution["error"] = event.error_message
                 execution_snapshot = dict(updated_execution)
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
 
         self.broadcast(
             "SUBAGENT_STATE",
@@ -1714,25 +1444,25 @@ class EventBridge:
         level = "success" if event.consecutive_failures == 0 else "error"
         status_icon = "✓" if level == "success" else "❌"
         description_suffix = f" ({event.description})" if event.description else ""
-        extracted_diff = _extract_diff_from_content(event.content)
+        extracted_diff = extract_diff_from_content(event.content)
 
         # Two-pass match: exact tool_call_id first, fallback to name+empty-output only if unmatched.
         with self._state_lock:
             matched_entry = None
             if event.tool_call_id:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["id"] == event.tool_call_id:
                         matched_entry = execution_entry
                         break
             if matched_entry is None:
-                for execution_entry in reversed(self._tool_executions):
+                for execution_entry in reversed(self._session_state.tool_executions):
                     if execution_entry["name"] == event.name and not execution_entry.get("output"):
                         matched_entry = execution_entry
                         break
 
             if matched_entry is None:
                 matched_entry = {
-                    "id": event.tool_call_id or f"res-{len(self._tool_executions) + 1}",
+                    "id": event.tool_call_id or f"res-{len(self._session_state.tool_executions) + 1}",
                     "name": event.name,
                     "kind": "tool",
                     "status": level,
@@ -1743,7 +1473,7 @@ class EventBridge:
                     "duration_seconds": None,
                     "started_at": datetime.now(UTC).isoformat(),
                 }
-                self._tool_executions.append(matched_entry)
+                self._session_state.tool_executions.append(matched_entry)
 
             if event.arguments and not matched_entry.get("arguments"):
                 matched_entry["arguments"] = event.arguments
@@ -1754,20 +1484,22 @@ class EventBridge:
                 matched_entry["diff"] = extracted_diff[:8000]
             execution_snapshot = dict(matched_entry)
             tool_node_id = f"subagent-{event.name}"
-            active_call_ids = self._active_node_calls.get(tool_node_id)
+            active_call_ids = self._session_state.active_node_calls.get(tool_node_id)
             if active_call_ids is not None:
                 completed_call_id = matched_entry.get("id") or event.tool_call_id
                 if completed_call_id:
                     active_call_ids.discard(completed_call_id)
                 if not active_call_ids:
-                    self._active_node_calls.pop(tool_node_id, None)
-            if tool_node_id in self._subagents and not self._active_node_calls.get(tool_node_id):
-                self._subagents[tool_node_id]["status"] = "idle"
-                self._subagents[tool_node_id]["task"] = (
+                    self._session_state.active_node_calls.pop(tool_node_id, None)
+            if tool_node_id in self._session_state.subagents and not self._session_state.active_node_calls.get(
+                tool_node_id
+            ):
+                self._session_state.subagents[tool_node_id]["status"] = "idle"
+                self._session_state.subagents[tool_node_id]["task"] = (
                     "Completed" if matched_entry["status"] == "success" else "Failed"
                 )
                 subagent_snapshot = {
-                    "agents": [dict(agent_info) for agent_info in self._subagents.values()],
+                    "agents": [dict(agent_info) for agent_info in self._session_state.subagents.values()],
                     "active_agent": "dendrophis-core",
                     "action": "update",
                 }
@@ -1794,9 +1526,9 @@ class EventBridge:
             self.broadcast("SUBAGENT_STATE", subagent_snapshot)
 
         # File system tracking for all Dendrophis and legacy file tools
-        if event.name in _FILE_TOOL_ACTIONS:
-            file_action = _FILE_TOOL_ACTIONS[event.name]
-            target_path = _extract_file_path_from_args(event.arguments, event.description) or "workspace"
+        if event.name in FILE_TOOL_ACTIONS:
+            file_action = FILE_TOOL_ACTIONS[event.name]
+            target_path = extract_file_path_from_args(event.arguments, event.description) or "workspace"
             self._record_file_activity(
                 file_path=target_path,
                 action=file_action,
@@ -1817,10 +1549,10 @@ class EventBridge:
                 or ""
             )[:100]
         with self._state_lock:
-            self._active_node_calls.setdefault(node_id, set()).add(event.task_id)
-            existing_node = self._subagents.get(node_id, {})
+            self._session_state.active_node_calls.setdefault(node_id, set()).add(event.task_id)
+            existing_node = self._session_state.subagents.get(node_id, {})
             call_count = int(existing_node.get("calls", 0)) + 1
-            self._subagents[node_id] = {
+            self._session_state.subagents[node_id] = {
                 "id": node_id,
                 "name": f"Agent: {event.agent_name}",
                 "kind": "subagent",
@@ -1841,8 +1573,8 @@ class EventBridge:
                 "duration_seconds": None,
                 "started_at": datetime.now(UTC).isoformat(),
             }
-            self._tool_executions.append(subagent_execution)
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            self._session_state.tool_executions.append(subagent_execution)
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
             execution_snapshot = dict(subagent_execution)
         self.broadcast(
             "THOUGHT_LOG",
@@ -1871,10 +1603,10 @@ class EventBridge:
     def _handle_subagent_progress(self, event: SubagentProgressEvent) -> None:
         node_id = f"agent-{event.agent_name}"
         with self._state_lock:
-            if node_id in self._subagents:
-                self._subagents[node_id]["task"] = event.log_line[:80]
-                self._subagents[node_id]["status"] = "thinking"
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            if node_id in self._session_state.subagents:
+                self._session_state.subagents[node_id]["task"] = event.log_line[:80]
+                self._session_state.subagents[node_id]["status"] = "thinking"
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
         self.broadcast(
             "THOUGHT_LOG",
             {
@@ -1895,19 +1627,19 @@ class EventBridge:
     def _handle_subagent_finished(self, event: SubagentTaskFinishedEvent) -> None:
         node_id = f"agent-{event.agent_name}"
         with self._state_lock:
-            active_call_ids = self._active_node_calls.get(node_id)
+            active_call_ids = self._session_state.active_node_calls.get(node_id)
             if active_call_ids is not None:
                 active_call_ids.discard(event.task_id)
                 if not active_call_ids:
-                    self._active_node_calls.pop(node_id, None)
-            if node_id in self._subagents and not self._active_node_calls.get(node_id):
-                self._subagents[node_id]["status"] = "idle" if event.success else "error"
-                self._subagents[node_id]["task"] = (
+                    self._session_state.active_node_calls.pop(node_id, None)
+            if node_id in self._session_state.subagents and not self._session_state.active_node_calls.get(node_id):
+                self._session_state.subagents[node_id]["status"] = "idle" if event.success else "error"
+                self._session_state.subagents[node_id]["task"] = (
                     "Completed" if event.success else (event.error_message or "Failed")[:80]
                 )
 
             execution_snapshot = None
-            for execution_entry in reversed(self._tool_executions):
+            for execution_entry in reversed(self._session_state.tool_executions):
                 if execution_entry["id"] == event.task_id:
                     execution_entry["status"] = "success" if event.success else "error"
                     execution_entry["output"] = (
@@ -1917,7 +1649,7 @@ class EventBridge:
                     )
                     execution_snapshot = dict(execution_entry)
                     break
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
 
         status_icon = "✓" if event.success else "❌"
         self.broadcast(
@@ -2014,7 +1746,7 @@ class EventBridge:
 
     def _handle_memory_stats(self, event: MemoryStatsUpdatedEvent) -> None:
         with self._state_lock:
-            self._session_stats["total_memories"] = event.total_memories
+            self._session_state.stats["total_memories"] = event.total_memories
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
@@ -2095,10 +1827,7 @@ class EventBridge:
 
     def _handle_untrack_file(self, event: UntrackFileRequest) -> None:
         with self._state_lock:
-            self._tracked_files.pop(event.path, None)
-            self._file_details.pop(event.path, None)
-            files_snapshot = dict(self._tracked_files)
-            details_snapshot = dict(self._file_details)
+            files_snapshot, details_snapshot = self._filesystem.untrack(event.path)
         self.broadcast(
             "FILESYSTEM_CHANGE",
             {
@@ -2112,7 +1841,7 @@ class EventBridge:
     def _handle_file_write_proposal(self, event: WriteProposalEvent) -> None:
         self._record_file_activity(event.file_path, "proposal", tool_name="write")
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "write"
+            self._approvals.record(event.request_id, "write")
         self.broadcast(
             "APPROVAL",
             {
@@ -2127,7 +1856,7 @@ class EventBridge:
     def _handle_file_edit_proposal(self, event: EditProposalEvent) -> None:
         self._record_file_activity(event.file_path, "proposal", diff_text=event.diff, tool_name="edit")
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "edit"
+            self._approvals.record(event.request_id, "edit")
         self.broadcast(
             "APPROVAL",
             {
@@ -2142,7 +1871,7 @@ class EventBridge:
     def _handle_file_append_proposal(self, event: AppendProposalEvent) -> None:
         self._record_file_activity(event.file_path, "proposal", tool_name="append")
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "append"
+            self._approvals.record(event.request_id, "append")
         self.broadcast(
             "APPROVAL",
             {
@@ -2156,7 +1885,7 @@ class EventBridge:
 
     def _handle_python_exec_proposal(self, event: PythonExecProposalEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "python_exec"
+            self._approvals.record(event.request_id, "python_exec")
         self.broadcast(
             "APPROVAL",
             {
@@ -2170,7 +1899,7 @@ class EventBridge:
     def _handle_approval_response(self, event: Any) -> None:
         """Bridge Edit/Write/Append/PythonExec approval responses onto the APPROVAL wire type."""
         with self._state_lock:
-            self._pending_approval_kinds.pop(event.request_id, None)
+            self._approvals.pop(event.request_id)
         kind_by_event_type = {
             "EditApprovalEvent": "edit",
             "WriteApprovalEvent": "write",
@@ -2188,7 +1917,7 @@ class EventBridge:
 
     def _handle_tool_confirmation_request(self, event: ToolConfirmationRequestEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "tool_confirmation"
+            self._approvals.record(event.request_id, "tool_confirmation")
         self.broadcast(
             "APPROVAL",
             {
@@ -2203,7 +1932,7 @@ class EventBridge:
 
     def _handle_tool_confirmation_response(self, event: ToolConfirmationResponseEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds.pop(event.request_id, None)
+            self._approvals.pop(event.request_id)
         self.broadcast(
             "APPROVAL",
             {
@@ -2215,7 +1944,7 @@ class EventBridge:
 
     def _handle_tool_confirmation_cancelled(self, event: ToolConfirmationCancelledEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds.pop(event.request_id, None)
+            self._approvals.pop(event.request_id)
         self.broadcast(
             "APPROVAL",
             {
@@ -2228,7 +1957,7 @@ class EventBridge:
 
     def _handle_multiple_choice_request(self, event: MultipleChoiceRequestEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds[event.request_id] = "multiple_choice"
+            self._approvals.record(event.request_id, "multiple_choice")
         self.broadcast(
             "APPROVAL",
             {
@@ -2242,7 +1971,7 @@ class EventBridge:
 
     def _handle_multiple_choice_response(self, event: MultipleChoiceResponseEvent) -> None:
         with self._state_lock:
-            self._pending_approval_kinds.pop(event.request_id, None)
+            self._approvals.pop(event.request_id)
         self.broadcast(
             "APPROVAL",
             {
@@ -2695,11 +2424,11 @@ class EventBridge:
 
     def _handle_model_switched(self, event: ModelSwitchedEvent) -> None:
         with self._state_lock:
-            self._session_stats["model"] = event.model_id
+            self._session_state.stats["model"] = event.model_id
             if event.context_window:
-                self._session_stats["context_limit"] = event.context_window
-                context_tokens = int(self._session_stats.get("context_tokens", 0) or 0)
-                self._session_stats["context_pct"] = round((context_tokens / event.context_window) * 100.0, 1)
+                self._session_state.stats["context_limit"] = event.context_window
+                context_tokens = int(self._session_state.stats.get("context_tokens", 0) or 0)
+                self._session_state.stats["context_pct"] = round((context_tokens / event.context_window) * 100.0, 1)
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
         self.broadcast(
@@ -2729,7 +2458,7 @@ class EventBridge:
                 return None
             return {
                 "models": models_snapshot,
-                "active_model": self._session_stats.get("model", "") or self._config_session.config.llm.model,
+                "active_model": self._session_state.stats.get("model", "") or self._config_session.config.llm.model,
                 "favorites": list(self._config_session.config.llm.favorite_models),
             }
         except Exception:
@@ -2776,43 +2505,15 @@ class EventBridge:
         """Clear session-scoped transient graphs, timelines, files, and stats."""
         self._reset_stream_buffers()
         with self._state_lock:
-            self._pending_approval_kinds.clear()
-            self._tracked_files.clear()
-            self._file_details.clear()
-            self._tool_executions.clear()
-            self._active_node_calls.clear()
-            self._subagents = {
-                "dendrophis-core": {
-                    "id": "dendrophis-core",
-                    "name": "Dendrophis Root",
-                    "kind": "root",
-                    "status": "active",
-                    "task": "Coordinator",
-                    "parent": None,
-                    "calls": 0,
-                }
-            }
-            self._session_stats["prompt_tokens"] = 0
-            self._session_stats["completion_tokens"] = 0
-            self._session_stats["cached_tokens"] = 0
-            self._session_stats["cache_hit_pct"] = 0.0
-            self._session_stats["total_cost_usd"] = 0.0
-            self._session_stats["tokens_per_sec"] = 0.0
-            self._session_stats["avg_tokens_per_sec"] = 0.0
-            self._session_stats["tps_history"] = []
-            self._turn_tps_sum = 0.0
-            self._turn_tps_samples = 0
-            self._speed_turn_count = 0
-            self._session_stats["time_to_first_token"] = 0.0
-            self._session_stats["context_tokens"] = 0
-            self._session_stats["context_pct"] = 0.0
-            self._session_stats["turn_count"] = 0
-            self._session_stats["compactions_count"] = 0
-            self._session_stats["tokens_reclaimed"] = 0
-            self._session_stats["todos"] = []
+            self._approvals.pending_kinds.clear()
+            self._filesystem.clear()
+            self._session_state.tool_executions.clear()
+            self._session_state.active_node_calls.clear()
+            self._session_state.reset_subagents()
+            self._session_state.reset_stats()
             stats_snapshot = self._stats_snapshot()
             subagent_snapshot = {
-                "agents": [dict(agent_info) for agent_info in self._subagents.values()],
+                "agents": self._session_state.agents_snapshot(),
                 "active_agent": "dendrophis-core",
                 "action": "init",
             }
@@ -2941,35 +2642,38 @@ class EventBridge:
 
     def _handle_stats_updated(self, event: StatsUpdatedEvent) -> None:
         with self._state_lock:
-            self._session_stats["prompt_tokens"] = event.prompt_tokens
-            self._session_stats["completion_tokens"] = event.completion_tokens
-            self._session_stats["cached_tokens"] = event.cached_tokens
-            self._session_stats["total_cost_usd"] = round(float(event.total_cost_usd), 4)
-            self._session_stats["tokens_per_sec"] = round(float(event.tokens_per_sec), 1)
+            self._session_state.stats["prompt_tokens"] = event.prompt_tokens
+            self._session_state.stats["completion_tokens"] = event.completion_tokens
+            self._session_state.stats["cached_tokens"] = event.cached_tokens
+            self._session_state.stats["total_cost_usd"] = round(float(event.total_cost_usd), 4)
+            self._session_state.stats["tokens_per_sec"] = round(float(event.tokens_per_sec), 1)
             if event.tokens_per_sec > 0:
                 rounded_tps = round(float(event.tokens_per_sec), 1)
-                tps_history = list(self._session_stats.get("tps_history", []))
+                tps_history = list(self._session_state.stats.get("tps_history", []))
                 tps_history.append(rounded_tps)
-                self._session_stats["tps_history"] = tps_history[-30:]
-                self._turn_tps_sum += float(event.tokens_per_sec)
-                self._turn_tps_samples += 1
-            self._session_stats["time_to_first_token"] = round(float(event.time_to_first_token), 2)
+                self._session_state.stats["tps_history"] = tps_history[-30:]
+                self._session_state.record_tps_sample(event.tokens_per_sec)
+            self._session_state.stats["time_to_first_token"] = round(float(event.time_to_first_token), 2)
             if event.prompt_tokens > 0:
-                self._session_stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
+                self._session_state.stats["cache_hit_pct"] = round(
+                    (event.cached_tokens / event.prompt_tokens) * 100.0, 1
+                )
             else:
-                self._session_stats["cache_hit_pct"] = 0.0
+                self._session_state.stats["cache_hit_pct"] = 0.0
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
     def _handle_usage_updated(self, event: UsageEvent) -> None:
         with self._state_lock:
-            self._session_stats["prompt_tokens"] = event.prompt_tokens
-            self._session_stats["completion_tokens"] = event.completion_tokens
-            self._session_stats["cached_tokens"] = event.cached_tokens
+            self._session_state.stats["prompt_tokens"] = event.prompt_tokens
+            self._session_state.stats["completion_tokens"] = event.completion_tokens
+            self._session_state.stats["cached_tokens"] = event.cached_tokens
             if event.prompt_tokens > 0:
-                self._session_stats["cache_hit_pct"] = round((event.cached_tokens / event.prompt_tokens) * 100.0, 1)
+                self._session_state.stats["cache_hit_pct"] = round(
+                    (event.cached_tokens / event.prompt_tokens) * 100.0, 1
+                )
             else:
-                self._session_stats["cache_hit_pct"] = 0.0
+                self._session_state.stats["cache_hit_pct"] = 0.0
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
@@ -2986,9 +2690,9 @@ class EventBridge:
                 self._chat_history_snapshot = replay_payload
             self.broadcast("CHAT_HISTORY", replay_payload)
         with self._state_lock:
-            self._session_stats["context_tokens"] = event.token_count
-            self._session_stats["context_pct"] = round(float(event.token_pct) * 100.0, 1)
-            self._session_stats["turn_count"] = event.turn_count
+            self._session_state.stats["context_tokens"] = event.token_count
+            self._session_state.stats["context_pct"] = round(float(event.token_pct) * 100.0, 1)
+            self._session_state.stats["turn_count"] = event.turn_count
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
@@ -3004,18 +2708,20 @@ class EventBridge:
 
     def _handle_compaction_completed(self, event: CompactionCompletedEvent) -> None:
         with self._state_lock:
-            self._session_stats["compactions_count"] = int(self._session_stats.get("compactions_count", 0)) + 1
-            self._session_stats["tokens_reclaimed"] = int(self._session_stats.get("tokens_reclaimed", 0)) + int(
-                event.tokens_reclaimed
+            self._session_state.stats["compactions_count"] = (
+                int(self._session_state.stats.get("compactions_count", 0)) + 1
             )
-            self._session_stats["context_tokens"] = event.new_token_count
-            context_limit = int(self._session_stats.get("context_limit") or 131072)
+            self._session_state.stats["tokens_reclaimed"] = int(
+                self._session_state.stats.get("tokens_reclaimed", 0)
+            ) + int(event.tokens_reclaimed)
+            self._session_state.stats["context_tokens"] = event.new_token_count
+            context_limit = int(self._session_state.stats.get("context_limit") or 131072)
             if context_limit > 0:
-                self._session_stats["context_pct"] = round((event.new_token_count / context_limit) * 100.0, 1)
+                self._session_state.stats["context_pct"] = round((event.new_token_count / context_limit) * 100.0, 1)
             stats_snapshot = self._stats_snapshot()
-            self._tool_executions.append(
+            self._session_state.tool_executions.append(
                 {
-                    "id": f"compact-{self._session_stats['compactions_count']}",
+                    "id": f"compact-{self._session_state.stats['compactions_count']}",
                     "name": "compact_context",
                     "kind": "compaction",
                     "status": "success",
@@ -3033,7 +2739,7 @@ class EventBridge:
                     "started_at": datetime.now(UTC).isoformat(),
                 }
             )
-            executions_snapshot = [dict(execution_item) for execution_item in self._tool_executions]
+            executions_snapshot = [dict(execution_item) for execution_item in self._session_state.tool_executions]
         self.broadcast("SESSION_STATS", stats_snapshot)
         self.broadcast(
             "TOOL_TIMELINE",
@@ -3066,18 +2772,18 @@ class EventBridge:
 
     def _handle_todo_updated(self, event: TodoUpdatedEvent | TodoChangedEvent) -> None:
         with self._state_lock:
-            self._session_stats["todos"] = list(event.todos)
+            self._session_state.stats["todos"] = list(event.todos)
             stats_snapshot = self._stats_snapshot()
         self.broadcast("SESSION_STATS", stats_snapshot)
 
     def _update_agent_status(self, agent_id: str, status: str, task: str = "") -> None:
         with self._state_lock:
-            if agent_id not in self._subagents:
+            if agent_id not in self._session_state.subagents:
                 return
-            self._subagents[agent_id]["status"] = status
+            self._session_state.subagents[agent_id]["status"] = status
             if task:
-                self._subagents[agent_id]["task"] = task
-            agents_snapshot = [dict(agent_info) for agent_info in self._subagents.values()]
+                self._session_state.subagents[agent_id]["task"] = task
+            agents_snapshot = [dict(agent_info) for agent_info in self._session_state.subagents.values()]
         self.broadcast(
             "SUBAGENT_STATE",
             {
