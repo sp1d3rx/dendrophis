@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 
 from dendrophis.events import (
@@ -15,9 +16,14 @@ from dendrophis.events import (
 from dendrophis.headless import HeadlessStatusListener
 from dendrophis.ui.program_status import (
     ProgramStatusEmitter,
+    ProgramStatusKind,
     ProgramStatusState,
     encode_program_status,
 )
+
+
+def _msg(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 class _FakeTTY:
@@ -53,17 +59,33 @@ class _FakePipe:
 def test_encode_basic() -> None:
     assert (
         encode_program_status(ProgramStatusState.WORKING, "thinking")
-        == "\x1b]7501;state=working:message=thinking\x1b\\"
+        == f"\x1b]7501;state=working:app=dendrophis:msg={_msg('thinking')}\x1b\\"
     )
 
 
 def test_encode_without_message() -> None:
-    assert encode_program_status(ProgramStatusState.DONE) == "\x1b]7501;state=done\x1b\\"
+    assert encode_program_status(ProgramStatusState.DONE) == "\x1b]7501;state=done:app=dendrophis\x1b\\"
 
 
-def test_encode_sanitizes_message() -> None:
-    encoded = encode_program_status(ProgramStatusState.BLOCKED, "edit a:b\nc")
-    assert encoded == "\x1b]7501;state=blocked:message=edit a b c\x1b\\"
+def test_encode_blocked_with_kind_and_progress() -> None:
+    encoded = encode_program_status(
+        ProgramStatusState.BLOCKED, "approve bash", kind=ProgramStatusKind.PERMISSION, progress=40
+    )
+    assert (
+        encoded
+        == f"\x1b]7501;state=blocked:kind=permission:progress=40:app=dendrophis:msg={_msg('approve bash')}\x1b\\"
+    )
+
+
+def test_encode_kind_dropped_when_not_blocked() -> None:
+    encoded = encode_program_status(ProgramStatusState.WORKING, kind=ProgramStatusKind.PERMISSION)
+    assert "kind=" not in encoded
+
+
+def test_encode_truncates_long_message() -> None:
+    encoded = encode_program_status(ProgramStatusState.WORKING, "x" * 5000)
+    decoded = base64.b64decode(encoded.split("msg=")[1].removesuffix("\x1b\\")).decode("utf-8")
+    assert len(decoded.encode("utf-8")) == 2048
 
 
 def test_emitter_writes_and_dedupes() -> None:
@@ -73,8 +95,8 @@ def test_emitter_writes_and_dedupes() -> None:
     emitter.set_state(ProgramStatusState.WORKING, "thinking")
     emitter.set_state(ProgramStatusState.DONE)
     assert stream.written == [
-        "\x1b]7501;state=working:message=thinking\x1b\\",
-        "\x1b]7501;state=done\x1b\\",
+        f"\x1b]7501;state=working:app=dendrophis:msg={_msg('thinking')}\x1b\\",
+        "\x1b]7501;state=done:app=dendrophis\x1b\\",
     ]
 
 
@@ -100,17 +122,32 @@ def test_listener_maps_lifecycle_events() -> None:
     listener = HeadlessStatusListener(event_bus, emitter)
     try:
         _publish_and_wait(
-            event_bus, StreamingStartedEvent(user_message="hi"), emitter, "state=working:message=thinking"
+            event_bus,
+            StreamingStartedEvent(user_message="hi"),
+            emitter,
+            f"\x1b]7501;state=working:app=dendrophis:msg={_msg('thinking')}\x1b\\",
         )
-        _publish_and_wait(event_bus, ToolExecutionStartedEvent(tool_name="bash"), emitter, "state=working:message=bash")
+        _publish_and_wait(
+            event_bus,
+            ToolExecutionStartedEvent(tool_name="bash"),
+            emitter,
+            f"\x1b]7501;state=working:app=dendrophis:msg={_msg('bash')}\x1b\\",
+        )
         _publish_and_wait(
             event_bus,
             MultipleChoiceRequestEvent(request_id="r1", question="Pick one?", options=["a"]),
             emitter,
-            "state=blocked:message=Pick one?",
+            f"\x1b]7501;state=blocked:kind=question:app=dendrophis:msg={_msg('Pick one?')}\x1b\\",
         )
-        _publish_and_wait(event_bus, DoneEvent(finish_reason="stop"), emitter, "state=done")
-        _publish_and_wait(event_bus, ErrorEvent(message="boom"), emitter, "state=error:message=boom")
+        _publish_and_wait(
+            event_bus, DoneEvent(finish_reason="stop"), emitter, "\x1b]7501;state=done:app=dendrophis\x1b\\"
+        )
+        _publish_and_wait(
+            event_bus,
+            ErrorEvent(message="boom"),
+            emitter,
+            f"\x1b]7501;state=error:app=dendrophis:msg={_msg('boom')}\x1b\\",
+        )
     finally:
         listener.close()
         event_bus.shutdown(wait=False)
@@ -121,9 +158,19 @@ def test_listener_close_stops_updates() -> None:
     stream = _FakeTTY()
     emitter = ProgramStatusEmitter(stream)
     listener = HeadlessStatusListener(event_bus, emitter)
-    _publish_and_wait(event_bus, StreamingStartedEvent(user_message="hi"), emitter, "state=working:message=thinking")
+    _publish_and_wait(
+        event_bus,
+        StreamingStartedEvent(user_message="hi"),
+        emitter,
+        f"\x1b]7501;state=working:app=dendrophis:msg={_msg('thinking')}\x1b\\",
+    )
     listener.close()
     write_count = len(stream.written)
-    _publish_and_wait(event_bus, DoneEvent(finish_reason="stop"), emitter, "state=working:message=thinking")
+    _publish_and_wait(
+        event_bus,
+        DoneEvent(finish_reason="stop"),
+        emitter,
+        f"\x1b]7501;state=working:app=dendrophis:msg={_msg('thinking')}\x1b\\",
+    )
     assert len(stream.written) == write_count
     event_bus.shutdown(wait=False)

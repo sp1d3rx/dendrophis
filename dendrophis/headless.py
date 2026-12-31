@@ -51,7 +51,11 @@ from dendrophis.session.factory import SessionFactory
 from dendrophis.ui.ansi.app import tool_confirmation_preview
 from dendrophis.ui.ansi.styles import BOLD, CYAN, DIM, RESET, YELLOW, render_syntax_block
 from dendrophis.ui.common import lexer_for_path
-from dendrophis.ui.program_status import ProgramStatusEmitter, ProgramStatusState
+from dendrophis.ui.program_status import (
+    ProgramStatusEmitter,
+    ProgramStatusKind,
+    ProgramStatusState,
+)
 from dendrophis.web import EventBridge, WebObservabilityServer, llm_settings_snapshot
 
 if TYPE_CHECKING:
@@ -418,25 +422,39 @@ class HeadlessStatusListener:
             ),
             event_bus.subscribe(
                 ToolConfirmationRequestEvent,
-                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"approve {event.tool_name}"),
+                lambda event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, f"approve {event.tool_name}", kind=ProgramStatusKind.PERMISSION
+                ),
             ),
             event_bus.subscribe(
                 EditProposalEvent,
-                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"edit {event.file_path}"),
+                lambda event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, f"edit {event.file_path}", kind=ProgramStatusKind.PERMISSION
+                ),
             ),
             event_bus.subscribe(
                 WriteProposalEvent,
-                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"write {event.file_path}"),
+                lambda event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, f"write {event.file_path}", kind=ProgramStatusKind.PERMISSION
+                ),
             ),
             event_bus.subscribe(
                 AppendProposalEvent,
-                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"append {event.file_path}"),
+                lambda event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, f"append {event.file_path}", kind=ProgramStatusKind.PERMISSION
+                ),
             ),
             event_bus.subscribe(
-                PythonExecProposalEvent, lambda _event: emitter.set_state(ProgramStatusState.BLOCKED, "execute python")
+                PythonExecProposalEvent,
+                lambda _event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, "execute python", kind=ProgramStatusKind.PERMISSION
+                ),
             ),
             event_bus.subscribe(
-                MultipleChoiceRequestEvent, lambda event: emitter.set_state(ProgramStatusState.BLOCKED, event.question)
+                MultipleChoiceRequestEvent,
+                lambda event: emitter.set_state(
+                    ProgramStatusState.BLOCKED, event.question, kind=ProgramStatusKind.QUESTION
+                ),
             ),
             event_bus.subscribe(DoneEvent, lambda _event: emitter.set_state(ProgramStatusState.DONE)),
             event_bus.subscribe(ErrorEvent, lambda event: emitter.set_state(ProgramStatusState.ERROR, event.message)),
