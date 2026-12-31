@@ -544,6 +544,18 @@ class EventBridge:
         # builder copies each entry so later in-place coalescing cannot mutate
         # a snapshot already handed to a connecting client.
         tail_history = self._chat_history.snapshot_tail()
+        if chat_history_payload is not None:
+            # Chat-level thought logs (user/assistant/thought) are fully
+            # represented by the CHAT_HISTORY replay; re-sending them would
+            # render every message twice on reconnect.
+            _chat_level_thoughts = {"user", "assistant", "thought"}
+            tail_history = [
+                entry
+                for entry in tail_history
+                if not (
+                    entry.get("type") == "THOUGHT_LOG" and entry.get("payload", {}).get("level") in _chat_level_thoughts
+                )
+            ]
         return initial_states + tail_history
 
     def get_snapshot(self) -> list[dict[str, Any]]:
