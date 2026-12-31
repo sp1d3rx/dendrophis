@@ -47,7 +47,7 @@ from dendrophis.tools.registry import ToolRegistry
 from dendrophis.ui.screens.settings.widgets import Slider
 
 pytestmark = [
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_llm,

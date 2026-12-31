@@ -7,7 +7,7 @@ import pytest
 from dendrophis.cli import _cmd_doctor, _print_doctor_results
 
 pytestmark = [
-        pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_cli,
 ]
 
 

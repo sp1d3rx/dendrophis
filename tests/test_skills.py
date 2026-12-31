@@ -12,7 +12,7 @@ from dendrophis.skills.manager import (
 )
 
 pytestmark = [
-        pytest.mark.subsystem_skills,
+    pytest.mark.subsystem_skills,
 ]
 
 

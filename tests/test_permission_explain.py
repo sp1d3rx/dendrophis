@@ -23,7 +23,7 @@ from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.tools.bash_sandbox import BashSandbox
 
 pytestmark = [
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_permissions,
     pytest.mark.subsystem_tools,

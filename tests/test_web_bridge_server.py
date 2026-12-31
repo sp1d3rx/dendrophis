@@ -25,7 +25,7 @@ from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import WebObservabilityServer
 
 pytestmark = [
-        pytest.mark.subsystem_events,
+    pytest.mark.subsystem_events,
     pytest.mark.subsystem_web,
 ]
 

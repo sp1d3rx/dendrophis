@@ -31,7 +31,7 @@ from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
 
 pytestmark = [
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_ui,
 ]

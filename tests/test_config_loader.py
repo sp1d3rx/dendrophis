@@ -10,7 +10,7 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
 
 pytestmark = [
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
 ]
 
 

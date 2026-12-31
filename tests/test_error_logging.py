@@ -34,7 +34,7 @@ from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.handlers.researcher import ResearcherHandler
 
 pytestmark = [
-        pytest.mark.subsystem_cli,
+    pytest.mark.subsystem_cli,
     pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,

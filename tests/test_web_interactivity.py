@@ -40,7 +40,7 @@ from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import create_app
 
 pytestmark = [
-        pytest.mark.subsystem_events,
+    pytest.mark.subsystem_events,
     pytest.mark.subsystem_web,
 ]
 

@@ -35,7 +35,7 @@ from dendrophis.ui.screens.main import MainScreen
 from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
 
 pytestmark = [
-        pytest.mark.subsystem_memory,
+    pytest.mark.subsystem_memory,
     pytest.mark.subsystem_ui,
 ]
 

@@ -20,7 +20,7 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.session.session import Session
 
 pytestmark = [
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_primer,
     pytest.mark.subsystem_session,

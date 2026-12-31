@@ -15,7 +15,7 @@ from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest
 
 pytestmark = [
-        pytest.mark.subsystem_subagents,
+    pytest.mark.subsystem_subagents,
 ]
 
 

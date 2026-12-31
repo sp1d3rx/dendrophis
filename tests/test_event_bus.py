@@ -12,7 +12,7 @@ import pytest
 from dendrophis.events import EventBus
 
 pytestmark = [
-        pytest.mark.subsystem_events,
+    pytest.mark.subsystem_events,
 ]
 
 

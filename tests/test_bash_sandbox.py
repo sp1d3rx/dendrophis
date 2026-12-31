@@ -12,7 +12,7 @@ import pytest
 from dendrophis.tools.bash_sandbox import BashSandbox, CommandCategory, is_heredoc_write_pattern
 
 pytestmark = [
-        pytest.mark.subsystem_tools,
+    pytest.mark.subsystem_tools,
 ]
 
 

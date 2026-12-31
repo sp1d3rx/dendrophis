@@ -18,7 +18,7 @@ from dendrophis.context.manager import ContextManager
 from dendrophis.llm.client import LLMClient
 
 pytestmark = [
-        pytest.mark.subsystem_caching,
+    pytest.mark.subsystem_caching,
     pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,

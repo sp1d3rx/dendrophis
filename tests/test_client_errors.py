@@ -11,7 +11,7 @@ except ImportError:
 
 pytestmark = [
     pytest.mark.skipif(respx is None, reason="respx is required for mock http client error tests"),
-        pytest.mark.subsystem_config,
+    pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_llm,
 ]
