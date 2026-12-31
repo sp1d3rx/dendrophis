@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable
 from typing import Any
 
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.llm.client import LLMClient
 from dendrophis.memory.memory import MemoryStore
 from dendrophis.subagents import SubagentExecutor, get_registry, get_session_executor, set_session_executor
+from dendrophis.subagents.background import BackgroundRegistry, set_background_registry
 from dendrophis.subagents.handlers import (
     CodeReviewerHandler,
     CodeWriterHandler,
@@ -28,10 +30,13 @@ class SubagentBootstrapper:
         llm_client: LLMClient,
         memory_store: MemoryStore | None,
         config: DendrophisConfig,
+        on_result: Callable[[str], None] | None = None,
     ) -> None:
         self._llm_client = llm_client
         self._memory_store = memory_store
         self._config = config
+        self._on_result = on_result
+        self._background: BackgroundRegistry | None = None
         self._executor = SubagentExecutor()
         self._handlers: list[Any] = []
         self._registered_agent_handlers: dict[str, Any] = {}
@@ -111,7 +116,20 @@ class SubagentBootstrapper:
 
         # Register executor globally for tools to access
         set_session_executor(self._executor)
+        if self._config.subagents.background:
+            self._background = BackgroundRegistry(self._deliver_result)
+            set_background_registry(self._background)
         self._initialized = True
+
+    def set_result_handler(self, handler: Callable[[str], None]) -> None:
+        """Point background result delivery at the parent session's context."""
+        self._on_result = handler
+        if self._background is not None:
+            self._background._on_result = handler
+
+    def _deliver_result(self, message: str) -> None:
+        if self._on_result is not None:
+            self._on_result(message)
 
     def update_runtime(self, llm_client: LLMClient, config: DendrophisConfig) -> None:
         """Refresh the shared LLM client and config across all registered subagent handlers."""
@@ -147,6 +165,10 @@ class SubagentBootstrapper:
         self._registered_agent_handlers.clear()
         if get_session_executor() is self._executor:
             set_session_executor(None)
+        if self._background is not None:
+            await self._background.aclose()
+            set_background_registry(None)
+            self._background = None
 
     @property
     def executor(self) -> SubagentExecutor:

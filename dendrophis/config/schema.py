@@ -432,6 +432,15 @@ class SessionsConfig(ConfigModel):
 
 
 @dataclass
+class SubagentsConfig(ConfigModel):
+    """Background subagent settings."""
+
+    # When true, invoke_subagent returns immediately with a run id and the
+    # finished result is injected into the parent as a system message.
+    background: bool = False
+
+
+@dataclass
 class MCPServerConfig(ConfigModel):
     """Configuration for an individual MCP server."""
 
@@ -458,6 +467,7 @@ class DendrophisConfig(ConfigModel):
     caching: CachingConfig = field(default_factory=CachingConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     sessions: SessionsConfig = field(default_factory=SessionsConfig)
+    subagents: SubagentsConfig = field(default_factory=SubagentsConfig)
     memory_db: str = "~/.config/dendrophis/memory.db"
     debug_log: str = "~/.config/dendrophis/debug.log"
     system_prompt: str = (

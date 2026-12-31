@@ -199,6 +199,7 @@ class Session:
                 config=self.config,
             )
             self._subagent_bootstrapper.initialize()
+        self._subagent_bootstrapper.set_result_handler(lambda message: self.context.append_system(message))
 
     @property
     def memory_store(self) -> MemoryStore | None:

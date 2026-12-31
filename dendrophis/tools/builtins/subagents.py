@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from dendrophis.subagents import get_session_executor
+from dendrophis.subagents.background import get_background_registry
 from dendrophis.tools.base import BaseTool
 
 
@@ -73,6 +74,17 @@ class InvokeSubagentTool(BaseTool):
 
         payload = self._build_payload(agent, task, context or {})
 
+        background = get_background_registry()
+        if background is not None:
+            run_id = background.spawn(agent, task, payload, context, executor.execute)
+            return {
+                "success": True,
+                "agent": agent,
+                "run_id": run_id,
+                "status": "spawned",
+                "note": "Result will arrive as a system message when the subagent finishes.",
+            }
+
         result = await executor.execute(
             agent=agent,
             payload=payload,
@@ -121,6 +133,63 @@ class InvokeSubagentTool(BaseTool):
                 "context": context,
             }
         return {"task": task, **context}
+
+
+class ListSubagentsTool(BaseTool):
+    """List background subagent runs and their state."""
+
+    _declared_name = "subagents"
+
+    @property
+    def name(self) -> str:
+        return "subagents"
+
+    @property
+    def description(self) -> str:
+        return "List background subagent runs with id, agent, task, state, and elapsed time."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    async def execute(self) -> dict[str, Any]:
+        """Return a snapshot of every background run."""
+        registry = get_background_registry()
+        if registry is None:
+            return {"success": False, "error": "Background subagents are disabled (subagents.background)."}
+        return {"success": True, "runs": registry.list_runs()}
+
+
+class KillSubagentTool(BaseTool):
+    """Cancel a running background subagent."""
+
+    _declared_name = "kill_subagent"
+
+    @property
+    def name(self) -> str:
+        return "kill_subagent"
+
+    @property
+    def description(self) -> str:
+        return "Cancel a running background subagent by run id."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "Run id from invoke_subagent"},
+            },
+            "required": ["run_id"],
+        }
+
+    async def execute(self, run_id: str) -> dict[str, Any]:
+        """Cancel the run; reports failure when unknown or already finished."""
+        registry = get_background_registry()
+        if registry is None:
+            return {"success": False, "error": "Background subagents are disabled (subagents.background)."}
+        cancelled = registry.cancel(run_id)
+        return {"success": cancelled, "run_id": run_id, "cancelled": cancelled}
 
 
 class ClarifyTool(BaseTool):
