@@ -525,11 +525,12 @@ class EventBridge:
                     "timestamp": now_iso,
                 }
             )
-        chat_history_payload = self._chat_history.snapshot_payload
-        if chat_history_payload is None and not self._chat_history.has_thought_log():
-            candidate_payload = self._chat_history.build_replay_payload()
-            if candidate_payload and candidate_payload.get("messages"):
-                chat_history_payload = candidate_payload
+        # Rebuild from the live transcript on every connection: the cached
+        # snapshot is only fresh as of session load/fork, and the client clears
+        # the panel before replaying, so a stale snapshot would wipe live messages.
+        chat_history_payload = self._chat_history.build_replay_payload()
+        if not chat_history_payload or not chat_history_payload.get("messages"):
+            chat_history_payload = self._chat_history.snapshot_payload
         if chat_history_payload is not None:
             initial_states.append(
                 {
