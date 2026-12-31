@@ -8,6 +8,7 @@ session as a system message via the registered result handler.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import Callable
@@ -26,6 +27,25 @@ class BackgroundRun:
     finished: bool = False
     result: str = ""
     error: str | None = None
+
+
+_SUMMARY_KEYS = ("synthesis", "summary", "result", "text", "message")
+_MAX_RESULT_CHARS = 2048
+
+
+def _summarize_result(raw_result: Any) -> str:
+    """Pick the prose summary from a handler's schema'd result dict.
+
+    Handlers return structured dicts (researcher: query/findings/synthesis/...);
+    the injected message wants the human-readable field, not the whole dict.
+    """
+    if isinstance(raw_result, dict):
+        for summary_key in _SUMMARY_KEYS:
+            summary_value = raw_result.get(summary_key)
+            if isinstance(summary_value, str) and summary_value.strip():
+                return summary_value[:_MAX_RESULT_CHARS]
+        return json.dumps(raw_result)[:_MAX_RESULT_CHARS]
+    return str(raw_result)[:_MAX_RESULT_CHARS]
 
 
 class BackgroundRegistry:
@@ -60,7 +80,7 @@ class BackgroundRegistry:
             try:
                 result = await execute(agent=agent, payload=payload, context=context or {})
                 if result.success and result.response:
-                    run.result = str(result.response.result)
+                    run.result = _summarize_result(result.response.result)
                 else:
                     run.error = (
                         result.error

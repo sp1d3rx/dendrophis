@@ -34,7 +34,32 @@ def test_registry_injects_result_via_handler() -> None:
         return run_id
 
     run_id = asyncio.run(scenario())
-    assert delivered == [f"[Subagent {run_id} (researcher) finished: {{'text': 'all good'}}]"]
+    assert delivered == [f"[Subagent {run_id} (researcher) finished: all good]"]
+
+
+def test_registry_extracts_synthesis_from_schema_result() -> None:
+    delivered: list[str] = []
+
+    async def scenario() -> str:
+        registry = BackgroundRegistry(delivered.append)
+
+        async def schema_execute(**_kwargs) -> ExecutionResult:
+            return ExecutionResult(
+                success=True,
+                response=SubagentResponse(
+                    agent="researcher",
+                    task_id="t",
+                    status="success",
+                    result={"query": "q", "findings": [], "synthesis": "The module does X."},
+                ),
+            )
+
+        run_id = registry.spawn("researcher", "research", {}, None, schema_execute)
+        await asyncio.sleep(0.05)
+        return run_id
+
+    run_id = asyncio.run(scenario())
+    assert delivered == [f"[Subagent {run_id} (researcher) finished: The module does X.]"]
 
 
 def test_registry_reports_errors() -> None:
