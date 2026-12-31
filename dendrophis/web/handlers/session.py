@@ -54,6 +54,13 @@ def handle_models_updated(context: HandlerContext, event: ModelsUpdatedEvent) ->
 
 def handle_message_sent(context: HandlerContext, event: MessageSentEvent) -> None:
     message_content = getattr(event, "message_text", "") or getattr(event, "message", "")
+    # Multimodal messages carry a list of content blocks; echo their text parts.
+    if isinstance(message_content, list):
+        message_content = " ".join(
+            block.get("text", "")
+            for block in message_content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
     # Context user messages carry a "[YYYY-MM-DD HH:MM TZ]" prefix from
     # make_user_message; strip it so the echo matches the client's
     # optimistic render and its duplicate-message dedup fires.
