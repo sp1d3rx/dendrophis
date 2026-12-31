@@ -478,7 +478,7 @@ async def run_headless(
 
     if not session.config.llm.api_key:
         print("Error: no llm.api_key configured — headless mode cannot prompt for one.", file=sys.stderr)
-        print("Set llm.api_key in the config file (or DENDROPHIS_LLM_API_KEY) and retry.", file=sys.stderr)
+        print("Set llm.api_key in the config file (or DENDROPHIS_API_KEY) and retry.", file=sys.stderr)
         await session.aclose()
         event_bus.shutdown(wait=False)
         shutdown_global_event_bus()
