@@ -350,6 +350,18 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 ],
             ),
             GroupSpec(
+                title="Subagents",
+                columns=2,
+                fields=[
+                    FieldSpec(
+                        ("subagents", "background"),
+                        "Background Concurrency (0 = synchronous)",
+                        WidgetKind.INPUT,
+                        parse=parse_int,
+                    ),
+                ],
+            ),
+            GroupSpec(
                 title="Memory Embeddings (OpenAI-compatible)",
                 columns=2,
                 fields=[
