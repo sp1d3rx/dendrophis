@@ -22,6 +22,7 @@ class WidgetKind(Enum):
     """Widget type for a configuration field."""
 
     INPUT = "input"  # Text input (string)
+    PASSWORD = "password"  # Masked text input (secrets like API keys)
     SELECT = "select"  # Dropdown select (string value)
     SWITCH = "switch"  # Toggle switch (bool value)
     SLIDER = "slider"  # Numeric slider (int value)
@@ -107,7 +108,7 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 columns=2,
                 fields=[
                     FieldSpec(("llm", "base_url"), "Base URL", WidgetKind.INPUT),
-                    FieldSpec(("llm", "api_key"), "API Key", WidgetKind.INPUT),
+                    FieldSpec(("llm", "api_key"), "API Key", WidgetKind.PASSWORD),
                     FieldSpec(("llm", "model"), "Model", WidgetKind.INPUT),
                     FieldSpec(("llm", "code_writer_model"), "Code Writer Model Override", WidgetKind.INPUT),
                     FieldSpec(("llm", "code_reviewer_model"), "Code Reviewer Model Override", WidgetKind.INPUT),
@@ -353,7 +354,7 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 columns=2,
                 fields=[
                     FieldSpec(("memory", "base_url"), "Embeddings Base URL", WidgetKind.INPUT),
-                    FieldSpec(("memory", "api_key"), "Embeddings API Key", WidgetKind.INPUT),
+                    FieldSpec(("memory", "api_key"), "Embeddings API Key", WidgetKind.PASSWORD),
                     FieldSpec(("memory", "model"), "Embedding Model", WidgetKind.INPUT),
                     FieldSpec(("memory", "dimension"), "Embedding Dimension", WidgetKind.INPUT, parse=parse_int),
                     FieldSpec(

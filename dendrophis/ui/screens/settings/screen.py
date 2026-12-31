@@ -376,6 +376,8 @@ class SettingsScreen(Screen):
         """Build a widget for a single field."""
         if field.widget == WidgetKind.INPUT:
             return self._make_input(field)
+        if field.widget == WidgetKind.PASSWORD:
+            return self._make_input(field, password=True)
         if field.widget == WidgetKind.SELECT:
             return self._make_select(field)
         if field.widget == WidgetKind.SWITCH:

@@ -835,6 +835,7 @@
         modelEntry.id === modelPickerActiveModel ? '● current · ' : ''
       }${toolLabel} · ${contextLabel} · ${priceLabel}`;
       rowEl.dataset.modelId = modelEntry.id;
+      rowEl.title = modelEntry.id;
       rowEl.append(starEl, idEl, metaEl);
       rowEl.addEventListener('click', (rowClickEvent) => {
         // Stop propagation and toggle highlight in place so the document
@@ -4525,7 +4526,7 @@
     return (
       '<div class="chat-empty-state">' +
       '<div class="chat-empty-logo-card">' +
-      '<img src="/static/dendrophis-logo.png?v=2.0.27" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
+      '<img src="/static/dendrophis-logo.png?v=2.0.28" alt="Dendrophis AI Harness" class="chat-empty-logo-img" />' +
       '</div>' +
       '<div class="chat-empty-subtitle">No messages yet — send a prompt below or type <code>/</code> for commands.</div>' +
       '</div>'
@@ -5826,6 +5827,7 @@
       rowEl.className = 'model-picker-row';
       if (modelEntry.id === settingsModelHighlightedId) rowEl.classList.add('highlighted');
       rowEl.dataset.modelId = modelEntry.id;
+      rowEl.title = modelEntry.id;
 
       const starEl = document.createElement('span');
       starEl.className = 'model-picker-star';
@@ -6198,8 +6200,9 @@
       controlEl.checked = effectiveValue === 'True' || effectiveValue === 'true';
     } else {
       controlEl = document.createElement('input');
-      controlEl.type = 'text';
+      controlEl.type = fieldSpec.widget === 'password' ? 'password' : 'text';
       controlEl.value = effectiveValue;
+      if (fieldSpec.widget === 'password') controlEl.autocomplete = 'off';
     }
     controlEl.dataset.widgetId = fieldSpec.widget_id;
     controlEl.dataset.keyPath = JSON.stringify(fieldSpec.key_path);
@@ -8285,7 +8288,7 @@
       themeStylesheetEl.setAttribute('href', '');
       return;
     }
-    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.27`;
+    const cacheBustedHref = hrefValue.includes('?') ? hrefValue : `${hrefValue}?v=2.0.28`;
     if (themeStylesheetEl.getAttribute('href') !== cacheBustedHref) {
       themeStylesheetEl.setAttribute('href', cacheBustedHref);
     }
