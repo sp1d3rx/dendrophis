@@ -27,16 +27,20 @@ from dendrophis.events import (
     AppendProposalEvent,
     AuthFailedEvent,
     ContextUpdatedEvent,
+    DoneEvent,
     EditApprovalEvent,
     EditProposalEvent,
+    ErrorEvent,
     EventBus,
     MultipleChoiceRequestEvent,
     MultipleChoiceResponseEvent,
     PythonExecApprovalEvent,
     PythonExecProposalEvent,
+    StreamingStartedEvent,
     ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
     ToolConfirmationResponseEvent,
+    ToolExecutionStartedEvent,
     WriteApprovalEvent,
     WriteProposalEvent,
     set_event_bus,
@@ -47,6 +51,7 @@ from dendrophis.session.factory import SessionFactory
 from dendrophis.ui.ansi.app import tool_confirmation_preview
 from dendrophis.ui.ansi.styles import BOLD, CYAN, DIM, RESET, YELLOW, render_syntax_block
 from dendrophis.ui.common import lexer_for_path
+from dendrophis.ui.program_status import ProgramStatusEmitter, ProgramStatusState
 from dendrophis.web import EventBridge, WebObservabilityServer, llm_settings_snapshot
 
 if TYPE_CHECKING:
@@ -394,12 +399,65 @@ class HeadlessApprovalListener:
         print(f"{YELLOW}Authentication failed for {event.url}{RESET}", file=sys.stderr)
 
 
+class HeadlessStatusListener:
+    """Maps session lifecycle events onto OSC 7501 program status states.
+
+    Subscribes to the event bus and pushes working/blocked/done/error updates
+    to a ``ProgramStatusEmitter``. Only active when headless mode runs with
+    ``--osc`` and stdout is a TTY.
+    """
+
+    def __init__(self, event_bus: EventBus, emitter: ProgramStatusEmitter) -> None:
+        self._emitter = emitter
+        self._subscriptions = [
+            event_bus.subscribe(
+                StreamingStartedEvent, lambda _event: emitter.set_state(ProgramStatusState.WORKING, "thinking")
+            ),
+            event_bus.subscribe(
+                ToolExecutionStartedEvent, lambda event: emitter.set_state(ProgramStatusState.WORKING, event.tool_name)
+            ),
+            event_bus.subscribe(
+                ToolConfirmationRequestEvent,
+                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"approve {event.tool_name}"),
+            ),
+            event_bus.subscribe(
+                EditProposalEvent,
+                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"edit {event.file_path}"),
+            ),
+            event_bus.subscribe(
+                WriteProposalEvent,
+                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"write {event.file_path}"),
+            ),
+            event_bus.subscribe(
+                AppendProposalEvent,
+                lambda event: emitter.set_state(ProgramStatusState.BLOCKED, f"append {event.file_path}"),
+            ),
+            event_bus.subscribe(
+                PythonExecProposalEvent, lambda _event: emitter.set_state(ProgramStatusState.BLOCKED, "execute python")
+            ),
+            event_bus.subscribe(
+                MultipleChoiceRequestEvent, lambda event: emitter.set_state(ProgramStatusState.BLOCKED, event.question)
+            ),
+            event_bus.subscribe(DoneEvent, lambda _event: emitter.set_state(ProgramStatusState.DONE)),
+            event_bus.subscribe(ErrorEvent, lambda event: emitter.set_state(ProgramStatusState.ERROR, event.message)),
+            event_bus.subscribe(AuthFailedEvent, lambda event: emitter.set_state(ProgramStatusState.ERROR, event.url)),
+        ]
+
+    def close(self) -> None:
+        """Unsubscribe every handler."""
+        for subscription in self._subscriptions:
+            with contextlib.suppress(Exception):
+                subscription.unsubscribe()
+        self._subscriptions.clear()
+
+
 async def run_headless(
     config_loader: ConfigLoader,
     session_path: str | None = None,
     as_fork: bool = False,
     web_port: int = 9320,
     host: str = "127.0.0.1",
+    emit_osc: bool = False,
 ) -> None:
     """Run session + web server until interrupted; approvals happen in the terminal.
 
@@ -468,6 +526,10 @@ async def run_headless(
         event_bus, session.config, web_gate=lambda: bridge.has_connected_clients()
     )
 
+    status_listener: HeadlessStatusListener | None = None
+    if emit_osc:
+        status_listener = HeadlessStatusListener(event_bus, ProgramStatusEmitter())
+
     print(f"\n🐍 Dendrophis headless — session [{session.session_id[:8]}]")
     print(f"🌐 Web UI: http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{web_port}")
     print("🔐 Tool approvals: answer in the web UI (terminal prompt as fallback). Ctrl-C to quit.\n")
@@ -481,6 +543,8 @@ async def run_headless(
         await stop_event.wait()
     finally:
         approval_listener.close()
+        if status_listener is not None:
+            status_listener.close()
         with contextlib.suppress(Exception):
             bridge.detach_event_bus()
         with contextlib.suppress(Exception):

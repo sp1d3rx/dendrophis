@@ -132,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run without a terminal frontend: web UI only, tool approvals prompted in the terminal",
     )
     parser.add_argument(
+        "--osc",
+        action="store_true",
+        help="Emit OSC 7501 program status (working/blocked/done/error) in headless mode",
+    )
+    parser.add_argument(
         "-w",
         "--web",
         action="store_true",
@@ -624,6 +629,9 @@ def main() -> None:
         session_path = _resolve_session(args.fork)
         as_fork = True
 
+    if args.osc and not args.headless:
+        print("--osc only applies to --headless mode; ignoring.", file=sys.stderr)
+
     if args.headless:
         from dendrophis.headless import run_headless
 
@@ -634,6 +642,7 @@ def main() -> None:
                     session_path=session_path,
                     as_fork=as_fork,
                     web_port=args.web_port,
+                    emit_osc=args.osc,
                 )
             )
         sys.exit(0)
