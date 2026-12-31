@@ -20,8 +20,7 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.session.session import Session
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_primer,
     pytest.mark.subsystem_session,
@@ -47,6 +46,7 @@ def _make_session(config_file: Path, mcp_manager: object | None = None) -> Sessi
     return Session(config_loader=load_result.loader, mcp_manager=mcp_manager)
 
 
+@pytest.mark.tier1
 async def test_reload_retires_previous_client_and_aclose_releases_it(config_file: Path) -> None:
     """Retired client stays usable until session close, then is released."""
     session = _make_session(config_file)
@@ -70,6 +70,7 @@ async def test_reload_retires_previous_client_and_aclose_releases_it(config_file
     assert session._retired_llm_clients == []
 
 
+@pytest.mark.tier2
 async def test_multiple_reloads_release_every_retired_client(config_file: Path) -> None:
     """Every reload retires one client; aclose releases them all."""
     session = _make_session(config_file)
@@ -91,6 +92,7 @@ async def test_multiple_reloads_release_every_retired_client(config_file: Path) 
     assert session.llm._http.is_closed is True
 
 
+@pytest.mark.tier2
 async def test_reload_config_failure_keeps_current_client_active(
     config_file: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -146,6 +148,7 @@ class _FakeMCPManager:
         self.events.append("manager_aclose")
 
 
+@pytest.mark.tier2
 async def test_reload_sync_failure_is_logged_not_swallowed(config_file: Path, caplog) -> None:
     """A failing background MCP sync must be observed (logged), not lost."""
     manager = _FakeMCPManager(sync_behavior="fail")
@@ -167,6 +170,7 @@ async def test_reload_sync_failure_is_logged_not_swallowed(config_file: Path, ca
     assert session._retired_llm_clients == [original_client]
 
 
+@pytest.mark.tier2
 async def test_aclose_drains_inflight_sync_before_manager_close(config_file: Path) -> None:
     """aclose must cancel+await an in-flight sync before closing the manager."""
     manager = _FakeMCPManager(sync_behavior="hang")
@@ -189,6 +193,7 @@ async def test_aclose_drains_inflight_sync_before_manager_close(config_file: Pat
     assert manager.events.index("sync_cancelled") < manager.events.index("manager_aclose")
 
 
+@pytest.mark.tier2
 async def test_reload_successful_sync_not_flagged(config_file: Path, caplog) -> None:
     """A healthy sync completes normally and is not logged as a failure."""
     manager = _FakeMCPManager(sync_behavior="ok")
@@ -218,6 +223,7 @@ async def test_reload_successful_sync_not_flagged(config_file: Path, caplog) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.tier1
 def test_check_config_changes_applies_external_yaml_edit(config_file: Path) -> None:
     """An mtime change on the config file applies the new config live."""
     session = _make_session(config_file)
@@ -233,6 +239,7 @@ def test_check_config_changes_applies_external_yaml_edit(config_file: Path) -> N
     assert session.config.llm.model == "model-external"
 
 
+@pytest.mark.tier2
 def test_check_config_changes_noop_without_mtime_change(config_file: Path) -> None:
     """Without an mtime change, no reload happens (no client churn)."""
     session = _make_session(config_file)
@@ -244,6 +251,7 @@ def test_check_config_changes_noop_without_mtime_change(config_file: Path) -> No
     assert session._retired_llm_clients == []
 
 
+@pytest.mark.tier2
 def test_check_config_changes_tolerates_unreadable_config(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A transient read failure (e.g. mid-write) must not raise or reload."""
 
@@ -259,6 +267,7 @@ def test_check_config_changes_tolerates_unreadable_config(config_file: Path, mon
     assert session.llm is original_client
 
 
+@pytest.mark.tier2
 async def test_config_watcher_starts_and_stops_with_session(config_file: Path) -> None:
     """Starting the watcher registers a callback; closing the session removes it."""
     session = _make_session(config_file)
@@ -270,6 +279,7 @@ async def test_config_watcher_starts_and_stops_with_session(config_file: Path) -
     assert session._config_watcher_active is False
 
 
+@pytest.mark.tier2
 async def test_switch_config_updates_event_handler_loader(tmp_path: Path, config_file: Path) -> None:
     """Switching config files must retarget SessionEventHandler._config_loader to the new file."""
     from dendrophis.events import EventBus, TemperatureChangeRequest
@@ -298,6 +308,7 @@ async def test_switch_config_updates_event_handler_loader(tmp_path: Path, config
         bus.shutdown(wait=False)
 
 
+@pytest.mark.tier2
 async def test_aclose_unsubscribes_primer_auto_save(config_file: Path) -> None:
     """Session.aclose() must close PrimerManager so its EventBus subscription does not leak."""
     from dendrophis.events import EventBus, ToolExecutionFinishedEvent
@@ -333,6 +344,7 @@ async def test_aclose_unsubscribes_primer_auto_save(config_file: Path) -> None:
         bus.shutdown(wait=False)
 
 
+@pytest.mark.tier2
 async def test_session_and_chat_share_compaction_lock_and_aclose_is_idempotent(config_file: Path) -> None:
     """Session and ChatOrchestrator share one compaction_lock, and aclose() blocks subsequent reloads."""
     from dendrophis.session.factory import SessionFactory
@@ -361,6 +373,7 @@ async def test_session_and_chat_share_compaction_lock_and_aclose_is_idempotent(c
     assert factory_session.llm is client_after_close
 
 
+@pytest.mark.tier2
 async def test_check_config_changes_defers_while_streaming_and_syncs_transcript(config_file: Path) -> None:
     """External config edits wait until streaming ends, and system prompt reload syncs transcript[0]."""
     session = _make_session(config_file)
@@ -390,6 +403,7 @@ async def test_check_config_changes_defers_while_streaming_and_syncs_transcript(
         await session.aclose()
 
 
+@pytest.mark.tier1
 async def test_event_handler_rejects_reset_and_load_while_streaming_and_preserves_session_file(
     tmp_path: Path,
     config_file: Path,

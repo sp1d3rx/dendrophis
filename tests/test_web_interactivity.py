@@ -40,8 +40,7 @@ from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import create_app
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_events,
+        pytest.mark.subsystem_events,
     pytest.mark.subsystem_web,
 ]
 
@@ -93,6 +92,7 @@ def _wire_types(client: _RecordingWS) -> list[str]:
 # --- WS inbound command routing -------------------------------------------------
 
 
+@pytest.mark.tier1
 async def test_ws_chat_message_publishes_send_request() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -108,6 +108,7 @@ async def test_ws_chat_message_publishes_send_request() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_plain_text_is_treated_as_chat() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -123,6 +124,7 @@ async def test_ws_plain_text_is_treated_as_chat() -> None:
     recorder.close()
 
 
+@pytest.mark.tier1
 async def test_ws_ping_still_returns_pong() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -139,6 +141,7 @@ async def test_ws_ping_still_returns_pong() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_slash_command_dispatches_compact_and_model() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -156,6 +159,7 @@ async def test_ws_slash_command_dispatches_compact_and_model() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_unknown_slash_command_returns_error_to_client() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -170,6 +174,7 @@ async def test_ws_unknown_slash_command_returns_error_to_client() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_interrupt_publishes_cancel_streaming() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -183,6 +188,7 @@ async def test_ws_interrupt_publishes_cancel_streaming() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_clear_screen_wipes_history_and_broadcasts() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -200,6 +206,7 @@ async def test_ws_clear_screen_wipes_history_and_broadcasts() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_session_switch_publishes_load_request() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -215,6 +222,7 @@ async def test_ws_session_switch_publishes_load_request() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_ws_unknown_message_type_returns_error() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -231,6 +239,7 @@ async def test_ws_unknown_message_type_returns_error() -> None:
 # --- REST /api/chat fallback ----------------------------------------------------
 
 
+@pytest.mark.tier1
 async def test_rest_chat_endpoint_accepts_message_and_command() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     app = create_app(bridge)
@@ -257,6 +266,7 @@ async def test_rest_chat_endpoint_accepts_message_and_command() -> None:
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_rest_chat_without_event_bus_returns_503() -> None:
     bridge = EventBridge()
     app = create_app(bridge)
@@ -340,6 +350,7 @@ async def test_rest_chat_without_event_bus_returns_503() -> None:
         ),
     ],
 )
+@pytest.mark.tier1
 async def test_bridge_forwards_event_types_to_wire(event, expected_type: str, expected_payload: dict) -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()
@@ -359,6 +370,7 @@ async def test_bridge_forwards_event_types_to_wire(event, expected_type: str, ex
     recorder.close()
 
 
+@pytest.mark.tier2
 async def test_auth_failed_also_logs_thought() -> None:
     bridge, event_bus, recorder = _bridge_with_bus()
     client = _RecordingWS()

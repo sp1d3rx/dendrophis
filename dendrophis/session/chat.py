@@ -242,6 +242,12 @@ class ChatOrchestrator:
     # Strong refs to in-flight post-turn verdict tasks (fire-and-forget; a done
     # callback discards each so the set never grows unbounded).
     _memory_verdict_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
+    # Strong refs to in-flight background-result completion tasks (fire-and-forget;
+    # a done callback discards each so the set never grows unbounded).
+    _background_completion_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
+    # Count of background results delivered but not yet consumed by a loop
+    # iteration; a positive count at turn end fires a completion turn.
+    _background_results_pending: int = field(default=0, repr=False)
     # Memories surfaced via association so far this session: (memory_id, summary).
     # Feeds post-turn memory verdicts; _verdict_cursor tracks which entries have
     # already been scheduled so prior turns are never re-graded.
@@ -815,6 +821,101 @@ class ChatOrchestrator:
                 if self._turn_state != TurnState.CLOSED:
                     self.cancel_flag.clear()
                     self._turn_state = TurnState.IDLE
+            self._schedule_pending_background_completion()
+
+    def deliver_background_result(self, message: str) -> None:
+        """Inject a background subagent result and fire a completion turn when idle.
+
+        The result lands in context as a system message. If a turn is already
+        streaming, the running loop picks it up on its next iteration; otherwise
+        a lightweight completion turn is scheduled immediately so the agent
+        reacts without waiting for the next user message.
+        """
+        self.context.append_system(message)
+        self._background_results_pending += 1
+        if self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING, TurnState.CLOSED):
+            return
+        # Idle path: fire the completion turn immediately.
+        self._schedule_pending_background_completion()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._log("Background result delivered with no running loop; queued for next turn")
+            return
+        completion_task = running_loop.create_task(self._run_background_completion())
+        self._background_completion_tasks.add(completion_task)
+        completion_task.add_done_callback(self._background_completion_tasks.discard)
+
+    def _consume_background_results(self) -> None:
+        """Mark every injected background result as seen by the running loop."""
+        self._background_results_pending = 0
+
+    def _schedule_pending_background_completion(self) -> None:
+        """Fire a completion turn when background results arrived after the last consume."""
+        if self._background_results_pending <= 0:
+            return
+        self._background_results_pending = 0
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._log("Background result delivered with no running loop; queued for next turn")
+            return
+        completion_task = running_loop.create_task(self._run_background_completion())
+        self._background_completion_tasks.add(completion_task)
+        completion_task.add_done_callback(self._background_completion_tasks.discard)
+
+    async def _run_background_completion(self) -> None:
+        """Run the completion loop over an already-injected background result."""
+        with self.stream_lock:
+            if self._turn_state != TurnState.IDLE:
+                return
+            self._turn_state = TurnState.STREAMING
+            self.cancel_flag.clear()
+        try:
+            self.stats.start_turn()
+            self._last_midturn_stats_emit = 0.0
+            self._emit(StreamingStartedEvent(user_message="[background subagent result]"))
+            stats_task = None
+            try:
+                stats_task = asyncio.create_task(self._emit_stats_periodically())
+                await self._run_completion_loop()
+            finally:
+                if stats_task:
+                    stats_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stats_task
+            try:
+                self.stats.finish_turn()
+                self._emit(
+                    StatsUpdatedEvent(
+                        prompt_tokens=self.stats.prompt_tokens,
+                        completion_tokens=self.stats.completion_tokens,
+                        total_cost_usd=self.stats.total_cost_usd,
+                        tokens_per_sec=self.stats.tokens_per_sec,
+                        time_to_first_token=self.stats.time_to_first_token,
+                        cached_tokens=self.stats.cached_tokens,
+                    )
+                )
+                self._emit(StreamingFinishedEvent())
+                self._emit(WaitingForInputEvent())
+            except Exception as finalise_error:
+                self._emit(ErrorEvent(message=f"Failed to finalize background turn: {finalise_error!s}"))
+        except asyncio.CancelledError:
+            self._emit(ErrorEvent(message="Streaming cancelled"))
+            self._emit(StreamingFinishedEvent())
+            self._emit(WaitingForInputEvent())
+            raise
+        except Exception as exception:
+            self._log(f"Background completion failed: {exception}\n{traceback.format_exc()}")
+            self._emit(ErrorEvent(message=f"Background completion failed: {exception}"))
+            self._emit(StreamingFinishedEvent())
+            self._emit(WaitingForInputEvent())
+        finally:
+            with self.stream_lock:
+                if self._turn_state != TurnState.CLOSED:
+                    self.cancel_flag.clear()
+                    self._turn_state = TurnState.IDLE
+            self._schedule_pending_background_completion()
 
     async def _run_completion_loop(self) -> None:
         """Orchestrate the turn loop: stream -> record -> execute tools -> repeat."""
@@ -832,6 +933,7 @@ class ChatOrchestrator:
             self._emit(MessageSentEvent(message_text=user_messages[-1]))
         while not self.cancel_flag.is_set():
             loop_state.iteration += 1
+            self._consume_background_results()
             if loop_state.iteration > max_loop_iterations:
                 self._log(f"ERROR: Exceeded max loop iterations ({max_loop_iterations})")
                 self._emit(ErrorEvent(message=f"Exceeded maximum tool-loop iterations ({max_loop_iterations})"))

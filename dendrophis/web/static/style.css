@@ -2321,6 +2321,23 @@ body {
   cursor: pointer;
 }
 
+.chat-msg-status {
+  margin-left: 6px;
+  font-size: 10px;
+  letter-spacing: -1px;
+  color: #64748b;
+  vertical-align: baseline;
+  user-select: none;
+}
+
+.chat-msg-status.received {
+  color: #94a3b8;
+}
+
+.chat-msg-status.responded {
+  color: #60a5fa;
+}
+
 .chat-user-images {
   margin-top: 4px;
   font-size: 0.85em;

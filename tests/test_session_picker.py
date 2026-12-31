@@ -135,33 +135,17 @@ async def test_session_picker_deletion(tmp_path: Path):
         screen.notify = MagicMock()
 
         await screen._load_sessions()
-        assert len(screen._all_sessions) == 2
 
-        # Verify which one is which in screen._all_sessions
-        # Sorted reverse-chronologically by mtime (which is basically write order)
-        # 1. Try deleting the non-empty session
-        # Mock highlight and selected option
+        # Zero-message sessions are hidden from the picker entirely.
+        assert len(screen._all_sessions) == 1
+        assert screen._all_sessions[0]["session_id"] == "xyz6789012345"
+
+        # Try deleting the non-empty session: warning, file stays.
         mock_option_list.highlighted = 0
         mock_option_list.get_option_at_index = MagicMock(return_value=MagicMock(id=str(non_empty_path)))
 
         screen.action_delete_session()
 
-        # Should show a warning and NOT delete the file
         screen.notify.assert_called_once_with("Only sessions with 0 messages can be deleted", severity="warning")
         assert non_empty_path.exists()
-        assert len(screen._all_sessions) == 2
-
-        # Reset notify mock
-        screen.notify.reset_mock()
-
-        # 2. Delete the empty session
-        mock_option_list.highlighted = 1
-        mock_option_list.get_option_at_index = MagicMock(return_value=MagicMock(id=str(empty_path)))
-
-        screen.action_delete_session()
-
-        # Should delete the file and remove from all_sessions
-        assert not empty_path.exists()
         assert len(screen._all_sessions) == 1
-        assert screen._all_sessions[0]["session_id"] == "xyz6789012345"
-        assert screen.notify.call_count == 0

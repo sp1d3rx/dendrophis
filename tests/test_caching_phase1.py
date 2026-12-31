@@ -18,8 +18,7 @@ from dendrophis.context.manager import ContextManager
 from dendrophis.llm.client import LLMClient
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_caching,
+        pytest.mark.subsystem_caching,
     pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,
@@ -27,6 +26,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.tier1
 def test_caching_config():
     """Test that CachingConfig can be created and has correct defaults."""
     config = CachingConfig()
@@ -36,6 +36,7 @@ def test_caching_config():
     print("✓ CachingConfig defaults are correct")
 
 
+@pytest.mark.tier2
 def test_dendrophis_config_with_caching():
     """Test that DendrophisConfig includes caching."""
     config = DendrophisConfig()
@@ -44,6 +45,7 @@ def test_dendrophis_config_with_caching():
     print("✓ DendrophisConfig includes caching")
 
 
+@pytest.mark.tier1
 def test_system_prompt_cache_control():
     """Test that system prompt gets cache_control when enabled."""
     config = DendrophisConfig(
@@ -62,6 +64,7 @@ def test_system_prompt_cache_control():
     print("✓ System prompt gets cache_control when enabled")
 
 
+@pytest.mark.tier2
 def test_system_prompt_no_cache_control_when_disabled():
     """Test that system prompt doesn't get cache_control when disabled."""
     config = DendrophisConfig(system_prompt="Test system prompt", caching=CachingConfig(enabled=False))
@@ -73,6 +76,7 @@ def test_system_prompt_no_cache_control_when_disabled():
     print("✓ System prompt has no cache_control when disabled")
 
 
+@pytest.mark.tier2
 def test_tool_cache_control():
     """Test that tools get cache_control in stream_chat."""
     config = DendrophisConfig()
@@ -95,12 +99,14 @@ def _assert_no_none_sentinel_defaults(cls):
         assert f.default is not None, f"{cls.__name__}.{f.name}: None sentinel default (use field(default_factory=...))"
 
 
+@pytest.mark.tier2
 def test_tracker_and_detector_have_no_none_sentinel_defaults():
     """FileBlockTracker and UnderstandingPhaseDetector must not default container fields to None."""
     _assert_no_none_sentinel_defaults(FileBlockTracker)
     _assert_no_none_sentinel_defaults(UnderstandingPhaseDetector)
 
 
+@pytest.mark.tier2
 def test_file_block_tracker_instances_are_independent():
     """Each FileBlockTracker gets its own _files dict; one instance's state never leaks to another."""
     t1 = FileBlockTracker()
@@ -114,6 +120,7 @@ def test_file_block_tracker_instances_are_independent():
     assert seeded.get_stats()["total_files_tracked"] == 1
 
 
+@pytest.mark.tier2
 def test_understanding_detector_instances_are_independent():
     """Each UnderstandingPhaseDetector gets its own message-type list; no cross-instance leakage."""
     d1 = UnderstandingPhaseDetector()
@@ -124,6 +131,7 @@ def test_understanding_detector_instances_are_independent():
     assert d2._last_user_message_types == []
 
 
+@pytest.mark.tier2
 def test_should_cache_understanding_block_false_when_not_established():
     """Unestablished understanding (checkpoint_turn == -1) must never report cacheable."""
     from dendrophis.caching.understanding import should_cache_understanding_block
@@ -133,6 +141,7 @@ def test_should_cache_understanding_block_false_when_not_established():
     assert should_cache_understanding_block([], checkpoint_turn=5, message_count=8) is True
 
 
+@pytest.mark.tier2
 def test_shift_message_indexes_invalidates_blocks_shifted_below_zero():
     """Shifting a tracked file block below index 0 must mark it untracked (-1) and uncached."""
     tracker = FileBlockTracker()

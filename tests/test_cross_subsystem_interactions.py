@@ -47,8 +47,7 @@ from dendrophis.tools.registry import ToolRegistry
 from dendrophis.ui.screens.settings.widgets import Slider
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_llm,
@@ -59,6 +58,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.tier1
 def test_config_loader_save_suppresses_spurious_external_reload(tmp_path: Path) -> None:
     """Internal ConfigLoader.save() must not trigger external reload on check_config_changes()."""
     config_file = tmp_path / "dendrophis.yaml"
@@ -82,6 +82,7 @@ def test_config_loader_save_suppresses_spurious_external_reload(tmp_path: Path) 
     assert reloaded_flags == []
 
 
+@pytest.mark.tier1
 def test_slider_accepts_non_detent_calibrated_context_limits() -> None:
     """Slider must render and step cleanly when given a non-detent calibrated context_limit."""
     slider = Slider(value=32768, min_value=8192, max_value=131072)
@@ -97,6 +98,7 @@ def test_slider_accepts_non_detent_calibrated_context_limits() -> None:
     assert slider.value == 196608
 
 
+@pytest.mark.tier1
 def test_is_vlm_model_prefers_calibration_override_over_keywords(tmp_path: Path) -> None:
     """Explicit calibrated supports_vlm=False must override keyword heuristics like 'vision'."""
     override_store = ModelOverrideStore(path=tmp_path / "overrides.yaml")
@@ -107,6 +109,7 @@ def test_is_vlm_model_prefers_calibration_override_over_keywords(tmp_path: Path)
         assert is_vlm_model("custom/super-vision-model") is False
 
 
+@pytest.mark.tier1
 def test_current_model_supports_tools_respects_native_mode_and_calibration(tmp_path: Path) -> None:
     """Explicit tool_mode='native' or calibrated supports_tools=True must enable tools on unknown models."""
     override_store = ModelOverrideStore(path=tmp_path / "overrides.yaml")
@@ -141,6 +144,7 @@ def test_current_model_supports_tools_respects_native_mode_and_calibration(tmp_p
         assert orchestrator.current_model_supports_tools() is True
 
 
+@pytest.mark.tier1
 def test_compactor_does_not_pin_prior_summary_and_strips_timestamped_skill_msg() -> None:
     """Second compaction must not pin a prior [Context summary] and skill refresh must strip timestamps."""
     messages_after_first_compaction = [
@@ -163,6 +167,7 @@ def test_compactor_does_not_pin_prior_summary_and_strips_timestamped_skill_msg()
     assert ChatOrchestrator._is_stale_skill_activation(reanchored_skill_message, {"refactor"}) is True
 
 
+@pytest.mark.tier1
 def test_session_persister_load_resets_transient_stats(tmp_path: Path) -> None:
     """Loading a session must reset transient stats fields before restoring saved totals."""
     stats = SessionStats()
@@ -191,6 +196,7 @@ def test_session_persister_load_resets_transient_stats(tmp_path: Path) -> None:
     assert stats.time_to_first_token == 0.0
 
 
+@pytest.mark.tier1
 def test_session_load_resets_understanding_skills_and_memory_verdict_state(tmp_path: Path) -> None:
     """Session.load_session() must clear active skills, understanding state, and surfaced memory tracking."""
     config_file = tmp_path / "dendrophis.yaml"
@@ -378,6 +384,7 @@ async def test_mcp_sync_servers_cancels_inflight_connect_and_publishes_completio
     await manager.aclose()
 
 
+@pytest.mark.tier1
 def test_subagent_bootstrapper_update_runtime_refreshes_reviewer_and_dedicated_clients() -> None:
     """update_runtime() must update CodeReviewerHandler.llm and clear cached _dedicated_llm_client."""
     old_config = DendrophisConfig()
@@ -449,6 +456,7 @@ def _wait_for_dispatched(condition: Callable[[], bool], timeout: float = 5.0) ->
         time.sleep(0.001)
 
 
+@pytest.mark.tier1
 def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_path: Path) -> None:
     """Switching models snapshots outgoing LLM settings and restores the incoming model's saved profile."""
     config_file = tmp_path / "dendrophis.yaml"
@@ -528,6 +536,7 @@ def test_per_model_llm_settings_preserved_across_model_switches_and_reloads(tmp_
     assert reloaded_session.config.llm.context_limit == 65536
 
 
+@pytest.mark.tier1
 def test_switch_model_uses_calibration_fallback_when_unseen(tmp_path: Path) -> None:
     """Switching to a calibrated model without a saved profile applies its calibrated settings."""
     config_file = tmp_path / "dendrophis.yaml"

@@ -18,8 +18,7 @@ from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest, SubagentResponse
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_memory,
@@ -104,6 +103,7 @@ def make_manager(project_root: Path, executor=None) -> tuple[PrimerManager, Fake
 # ── Structure evidence ──────────────────────────────────────────────────────
 
 
+@pytest.mark.tier2
 def test_python_structure_evidence_captures_classes_and_signatures():
     source = (
         "'''Module doc.'''\n"
@@ -124,10 +124,12 @@ def test_python_structure_evidence_captures_classes_and_signatures():
     assert "Top doc." in evidence
 
 
+@pytest.mark.tier2
 def test_python_structure_evidence_handles_syntax_error():
     assert _python_structure_evidence("def broken(:") == ""
 
 
+@pytest.mark.tier2
 def test_rust_structure_evidence_captures_items():
     source = (
         "//! Module doc.\n"
@@ -196,6 +198,7 @@ def test_rust_structure_evidence_captures_items():
     assert "fn main(): L39-41" in evidence
 
 
+@pytest.mark.tier2
 def test_rust_structure_evidence_handles_multiline_signatures_and_comments():
     source = (
         "fn wrapped(\n"
@@ -216,12 +219,14 @@ def test_rust_structure_evidence_handles_multiline_signatures_and_comments():
     assert "use std::io::{Read, Write}: L9" in evidence
 
 
+@pytest.mark.tier2
 def test_rust_structure_evidence_never_raises_on_broken_input():
     assert isinstance(_rust_structure_evidence("fn broken( {{{"), str)
     assert isinstance(_rust_structure_evidence("struct"), str)
     assert isinstance(_rust_structure_evidence(""), str)
 
 
+@pytest.mark.tier2
 def test_structure_evidence_dispatches_by_extension():
     from dendrophis.session.primer import _structure_evidence_for_file
 
@@ -232,6 +237,7 @@ def test_structure_evidence_dispatches_by_extension():
     assert _structure_evidence_for_file("script.js", "function f() {}") == ""
 
 
+@pytest.mark.tier2
 def test_rust_file_gets_structure_evidence_in_primer(primer_dir, project_root):
     """A tracked .rs file carries structure evidence through save/reload."""
     from dendrophis.memory.project import load_primer
@@ -251,6 +257,7 @@ def test_rust_file_gets_structure_evidence_in_primer(primer_dir, project_root):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_save_schedules_scout_refresh_and_merges_summaries(primer_dir, project_root):
     """save_project_primer fires a background scout task; results merge by path."""
 
@@ -297,6 +304,7 @@ async def test_save_schedules_scout_refresh_and_merges_summaries(primer_dir, pro
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_save_without_executor_is_safe(primer_dir, project_root):
     """No executor wired → save still succeeds, no scout task scheduled."""
     manager, _ = make_manager(project_root, executor=None)
@@ -307,6 +315,7 @@ async def test_save_without_executor_is_safe(primer_dir, project_root):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_is_hash_gated(primer_dir, project_root):
     """Only files without summaries or with changed hashes are re-scouted."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -347,6 +356,7 @@ async def test_refresh_is_hash_gated(primer_dir, project_root):
     assert refreshed.key_files[1].summary == "Fresh summary."
 
 
+@pytest.mark.tier2
 def test_resave_does_not_duplicate_key_directories(primer_dir, project_root):
     """Re-saving must not accumulate duplicate top-level directory entries."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -361,6 +371,7 @@ def test_resave_does_not_duplicate_key_directories(primer_dir, project_root):
     assert "subdir" in reloaded.key_directories
 
 
+@pytest.mark.tier2
 def test_save_project_primer_tracks_extra_files(primer_dir, project_root):
     """extra_files (root-relative) are tracked even with an empty conversation."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -371,6 +382,7 @@ def test_save_project_primer_tracks_extra_files(primer_dir, project_root):
     assert sorted(entry.path for entry in reloaded.key_files) == ["alpha.py", "beta.py"]
 
 
+@pytest.mark.tier2
 def test_file_marker_with_timestamp_prefix_is_tracked(primer_dir, project_root):
     """make_user_message prefixes '[timestamp] ' — the [File: ...] marker must still be found."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -388,6 +400,7 @@ def test_file_marker_with_timestamp_prefix_is_tracked(primer_dir, project_root):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_resave_unchanged_files_preserves_summaries(primer_dir, project_root):
     """Re-saving unchanged files must not wipe scout summaries — hash gate stays green."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -435,6 +448,7 @@ async def test_resave_unchanged_files_preserves_summaries(primer_dir, project_ro
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_resave_changed_file_rescouts_only_that_file(primer_dir, project_root):
     """A changed file loses its summary and is re-scouted; unchanged siblings are skipped."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -483,6 +497,7 @@ async def test_resave_changed_file_rescouts_only_that_file(primer_dir, project_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_handles_scout_failure(primer_dir, project_root):
     """Scout invocation failure returns an error result without corrupting the primer."""
     from dendrophis.memory.project import _project_id
@@ -503,6 +518,7 @@ async def test_refresh_handles_scout_failure(primer_dir, project_root):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_chunks_large_stale_sets(primer_dir, project_root, monkeypatch):
     """Stale files are sent in bounded batches; each chunk is a separate scout call."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -552,6 +568,7 @@ async def test_refresh_chunks_large_stale_sets(primer_dir, project_root, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_publishes_progress_per_file(primer_dir, project_root):
     """ScoutProgressEvent fires after every file, advancing the UI counter live."""
     from dendrophis.events import ScoutProgressEvent
@@ -606,6 +623,7 @@ async def test_refresh_publishes_progress_per_file(primer_dir, project_root):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_skipped_files_stay_stale_and_are_retried(primer_dir, project_root):
     """Files the scout silently omits keep their old hash/summary and get retried."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -661,6 +679,7 @@ async def test_refresh_skipped_files_stay_stale_and_are_retried(primer_dir, proj
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_chunk_failure_keeps_other_chunk_progress(primer_dir, project_root, monkeypatch):
     """A failed chunk does not discard summaries produced by other chunks."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -716,6 +735,7 @@ async def test_refresh_chunk_failure_keeps_other_chunk_progress(primer_dir, proj
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_cancel_scout_refresh(primer_dir, project_root):
     """cancel_scout_refresh cancels an in-flight task and is safe when idle."""
     manager, _ = make_manager(project_root, executor=None)
@@ -732,6 +752,7 @@ async def test_cancel_scout_refresh(primer_dir, project_root):
 # ── Scout-directive injection ───────────────────────────────────────────────
 
 
+@pytest.mark.tier1
 def test_inject_primer_files_emits_directive_not_manifest(primer_dir, project_root):
     from dendrophis.memory.project import _project_id
 
@@ -762,6 +783,7 @@ def test_inject_primer_files_emits_directive_not_manifest(primer_dir, project_ro
     assert result["structure_refreshed"] == 2
 
 
+@pytest.mark.tier2
 def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root):
     """Re-injection (e.g. after /clear) replaces the directive instead of stacking."""
     from dendrophis.memory.project import _project_id
@@ -789,6 +811,7 @@ def test_inject_primer_files_replaces_existing_manifest(primer_dir, project_root
     assert primer_messages[0]["content"].startswith("[Scout directive")
 
 
+@pytest.mark.tier2
 def test_manifest_text_budget_omits_overflow(primer_dir, project_root, monkeypatch):
     """Large primers stay within the manifest budget; overflow is path-only.
 
@@ -823,6 +846,7 @@ def test_manifest_text_budget_omits_overflow(primer_dir, project_root, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_truncates_oversized_summaries_to_cap(primer_dir, project_root):
     """A verbose scout summary is stored capped at _SUMMARY_CAP, not verbatim."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -859,6 +883,7 @@ async def test_refresh_truncates_oversized_summaries_to_cap(primer_dir, project_
     assert verbose_summary.startswith(stored_summary)
 
 
+@pytest.mark.tier1
 def test_enforce_primer_token_budget_shrinks_oversized_primer(primer_dir, project_root):
     """Oversized summaries are proportionally trimmed; superseded structure goes first."""
     from dendrophis.session.primer import (
@@ -890,6 +915,7 @@ def test_enforce_primer_token_budget_shrinks_oversized_primer(primer_dir, projec
         assert len(file_entry.summary) >= _SUMMARY_FLOOR_CHARS
 
 
+@pytest.mark.tier2
 def test_enforce_primer_token_budget_drops_least_informative_entries(primer_dir, project_root):
     """When even floor-sized summaries overflow, empty entries are dropped first."""
     from dendrophis.session.primer import (
@@ -917,6 +943,7 @@ def test_enforce_primer_token_budget_drops_least_informative_entries(primer_dir,
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_persists_primer_within_token_budget(primer_dir, project_root):
     """Scout refresh of a large stale set persists a primer under the token budget."""
     from dendrophis.memory.project import _project_id, load_primer
@@ -958,6 +985,7 @@ async def test_refresh_persists_primer_within_token_budget(primer_dir, project_r
     assert len(refreshed.key_files) == file_count  # proportional shrink keeps every file
 
 
+@pytest.mark.tier2
 def test_inject_primer_files_no_primer(primer_dir, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     manager, context = make_manager(tmp_path)
@@ -988,6 +1016,7 @@ class FakeStreamClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_scout_handler_parses_json_result():
     handler = ScoutHandler(
         llm_client=FakeStreamClient('{"understanding": "Narrative.", "files": [{"path": "a.py", "summary": "Sum."}]}')
@@ -1004,6 +1033,7 @@ async def test_scout_handler_parses_json_result():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_scout_handler_rejects_missing_files():
     handler = ScoutHandler(llm_client=FakeStreamClient("{}"))
     request = SubagentRequest(agent="scout", task_id="t1", payload={"files": []})
@@ -1013,6 +1043,7 @@ async def test_scout_handler_rejects_missing_files():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_scout_handler_invalid_json_is_failure():
     handler = ScoutHandler(llm_client=FakeStreamClient("not json at all"))
     request = SubagentRequest(
@@ -1025,6 +1056,7 @@ async def test_scout_handler_invalid_json_is_failure():
     assert "JSON" in response.result["error"]
 
 
+@pytest.mark.tier2
 def test_scout_registered_in_registry():
     from dendrophis.subagents.registry import get_registry
 
@@ -1035,6 +1067,7 @@ def test_scout_registered_in_registry():
     assert definition.modifies_files is False
 
 
+@pytest.mark.tier2
 def test_system_prompt_has_no_primer_tool_instruction():
     """Primer saving is code-enforced; no save_primer tool instruction in the system prompt."""
     from dendrophis.config.schema import DendrophisConfig
@@ -1048,6 +1081,7 @@ def test_system_prompt_has_no_primer_tool_instruction():
     assert "save_primer" not in system_content
 
 
+@pytest.mark.tier2
 def test_temp_files_never_enter_primer(primer_dir, project_root):
     """Temp-named files are excluded at track/save time and never linger.
 
@@ -1076,6 +1110,7 @@ def test_temp_files_never_enter_primer(primer_dir, project_root):
     assert "alpha.py" in tracked
 
 
+@pytest.mark.tier2
 def test_is_excluded_from_primer_patterns():
     """Exclusion matches temp names, editor/OS noise, and cache directories."""
     from dendrophis.memory.project import is_excluded_from_primer
@@ -1096,6 +1131,7 @@ def test_is_excluded_from_primer_patterns():
     assert not is_excluded_from_primer("tmp.py.bak")  # pattern is name-prefix on basename; .bak suffix stays real
 
 
+@pytest.mark.tier2
 def test_is_excluded_from_primer_extra_patterns():
     """Config-driven fnmatch filters layer on top of the built-in noise list."""
     from dendrophis.config.schema import DEFAULT_PRIMER_EXCLUDE_PATTERNS
@@ -1129,6 +1165,7 @@ def test_is_excluded_from_primer_extra_patterns():
     assert not is_excluded_from_primer("tests/test_memory.py")
 
 
+@pytest.mark.tier2
 def test_load_primer_prunes_with_extra_exclude_patterns(tmp_path, monkeypatch):
     """Configured exclusion patterns prune test entries from primers on load."""
     import dendrophis.memory.project as project_module
@@ -1167,6 +1204,7 @@ def test_load_primer_prunes_with_extra_exclude_patterns(tmp_path, monkeypatch):
     assert [entry["path"] for entry in raw_data["key_files"]] == ["alpha.py"]
 
 
+@pytest.mark.tier2
 def test_load_primer_prunes_excluded_entries(tmp_path, monkeypatch):
     """A primer on disk containing excluded entries is cleaned on load."""
 
@@ -1201,6 +1239,7 @@ def test_load_primer_prunes_excluded_entries(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_load_primer_reschedules_refresh_for_unsummarised_files(primer_dir, project_root):
     """Loading a primer with un-summarised files re-schedules the background refresh.
 
@@ -1247,6 +1286,7 @@ async def test_load_primer_reschedules_refresh_for_unsummarised_files(primer_dir
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_load_primer_does_not_reschedule_when_all_summarised(primer_dir, project_root):
     """A fully summarised, unchanged primer loads without scheduling a refresh."""
     from dendrophis.memory.project import _project_id
@@ -1263,6 +1303,7 @@ async def test_load_primer_does_not_reschedule_when_all_summarised(primer_dir, p
     assert manager._scout_refresh_task is None, "no refresh needed when every file is summarised"
 
 
+@pytest.mark.tier2
 def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
     """A tracked file that exists but cannot be read must stay stale.
 
@@ -1296,6 +1337,7 @@ def test_unreadable_present_file_stays_stale_not_untracked(tmp_path):
     assert any(entry.path == "a_directory" for entry in primer.key_files)
 
 
+@pytest.mark.tier2
 def test_build_manifest_budget_counts_unsummarized_structure_entries(primer_dir, project_root, monkeypatch):
     """Unsummarized entries with structure blocks must decrement _MANIFEST_BUDGET_CHARS."""
     from dendrophis.memory.project import _project_id
@@ -1320,6 +1362,7 @@ def test_build_manifest_budget_counts_unsummarized_structure_entries(primer_dir,
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_refresh_chunk_failure_keeps_changed_summarized_files_stale(primer_dir, project_root, monkeypatch):
     """When chunk 1 succeeds and chunk 2 fails on previously summarized changed files,
     chunk 2's files must retain their old hashes on disk so they get re-scouted."""
@@ -1375,6 +1418,7 @@ async def test_refresh_chunk_failure_keeps_changed_summarized_files_stale(primer
     assert sorted(still_stale) == ["mod_02.py", "mod_03.py"]
 
 
+@pytest.mark.tier2
 def test_save_project_primer_extra_files_rejects_traversal_and_normalizes(primer_dir, project_root):
     """extra_files must reject paths escaping the project root and normalize './' prefixes."""
     from dendrophis.memory.project import load_primer
@@ -1395,6 +1439,7 @@ def test_save_project_primer_extra_files_rejects_traversal_and_normalizes(primer
     assert "outside_secret.py" not in tracked_paths
 
 
+@pytest.mark.tier2
 def test_refresh_structure_evidence_keeps_mtime_zero_on_stale_summarized_file(primer_dir, project_root):
     """_refresh_structure_evidence must keep mtime_ns == 0 on changed summarized files."""
     from dendrophis.memory.project import _project_id, load_primer

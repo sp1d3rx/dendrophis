@@ -10,11 +10,11 @@ from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
 ]
 
 
+@pytest.mark.tier1
 def test_config_loader_default_system_prompt(tmp_path: Path) -> None:
     config_file_path = tmp_path / "config.yaml"
     config_file_path.write_text("llm:\n  model: test-model\n", encoding="utf-8")
@@ -34,6 +34,7 @@ def test_config_loader_default_system_prompt(tmp_path: Path) -> None:
         assert load_result.config.system_prompt == default_prompt
 
 
+@pytest.mark.tier2
 def test_config_loader_system_md_override_not_persisted_on_save(tmp_path: Path) -> None:
     config_file_path = tmp_path / "config.yaml"
     config_file_path.write_text("llm:\n  model: test-model\n", encoding="utf-8")
@@ -55,6 +56,7 @@ def test_config_loader_system_md_override_not_persisted_on_save(tmp_path: Path) 
         os.chdir(previous_directory)
 
 
+@pytest.mark.tier2
 def test_env_api_key_override_not_leaked_on_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_file_path = tmp_path / "config.yaml"
     config_file_path.write_text('llm:\n  model: test-model\n  api_key: ""\n', encoding="utf-8")
@@ -71,6 +73,7 @@ def test_env_api_key_override_not_leaked_on_save(tmp_path: Path, monkeypatch: py
     assert load_result.config.llm.api_key == "sk-secret-env-token"
 
 
+@pytest.mark.tier2
 def test_null_non_optional_fields_preserve_defaults() -> None:
     parsed = DendrophisConfig.from_dict(
         {
@@ -87,6 +90,7 @@ def test_null_non_optional_fields_preserve_defaults() -> None:
     assert parsed.tools.max_consecutive_failures == 3
 
 
+@pytest.mark.tier2
 def test_permissions_auto_approve_tools_roundtrip() -> None:
     """The explicit allow list survives config parsing (old configs without it default to [])."""
     parsed = DendrophisConfig.from_dict(
@@ -97,6 +101,7 @@ def test_permissions_auto_approve_tools_roundtrip() -> None:
     assert DendrophisConfig().permissions.auto_approve_tools == []
 
 
+@pytest.mark.tier1
 def test_set_config_value_writes_nested_key_and_roundtrips(tmp_path: Path) -> None:
     """set_config_value updates a nested key in raw YAML, saves, and re-validates."""
     config_file_path = tmp_path / "config.yaml"
@@ -119,6 +124,7 @@ def test_set_config_value_writes_nested_key_and_roundtrips(tmp_path: Path) -> No
         loader.set_config_value([], "nope")
 
 
+@pytest.mark.tier1
 def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) -> None:
     """Invalid YAML on save() or reload() must not overwrite the file on disk or corrupt loader state."""
     config_file_path = tmp_path / "config.yaml"
@@ -144,6 +150,7 @@ def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) 
     assert loader.config.llm.model == "original-model"
 
 
+@pytest.mark.tier2
 def test_set_llm_value_handles_null_llm_section(tmp_path: Path) -> None:
     """set_llm_value must succeed even when the YAML file has an empty `llm:` section."""
     config_file_path = tmp_path / "config.yaml"
@@ -156,6 +163,7 @@ def test_set_llm_value_handles_null_llm_section(tmp_path: Path) -> None:
     assert ConfigLoader.load(str(config_file_path)).config.llm.model == "new-model"
 
 
+@pytest.mark.tier2
 def test_empty_dendrophis_config_env_falls_back_to_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty DENDROPHIS_CONFIG env var must be treated as unset, not as a missing explicit path."""
     monkeypatch.setenv("DENDROPHIS_CONFIG", "")

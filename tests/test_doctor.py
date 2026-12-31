@@ -7,8 +7,7 @@ import pytest
 from dendrophis.cli import _cmd_doctor, _print_doctor_results
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_cli,
+        pytest.mark.subsystem_cli,
 ]
 
 
@@ -25,6 +24,7 @@ class _FakeResponse:
         return self._payload
 
 
+@pytest.mark.tier2
 def test_print_doctor_results_all_pass(capsys) -> None:
     results = [
         ("Config file", True, "~/.config/dendrophis/config.yaml"),
@@ -36,6 +36,7 @@ def test_print_doctor_results_all_pass(capsys) -> None:
     assert "\u2713" in output
 
 
+@pytest.mark.tier2
 def test_print_doctor_results_with_failures(capsys) -> None:
     results = [
         ("Config file", True, "ok"),
@@ -47,6 +48,7 @@ def test_print_doctor_results_with_failures(capsys) -> None:
     assert "\u2717" in output
 
 
+@pytest.mark.tier1
 def test_doctor_exits_on_bad_config(tmp_path, monkeypatch) -> None:
     """Doctor should exit(1) when config file is missing."""
     with pytest.raises(SystemExit) as exc_info:
@@ -54,6 +56,7 @@ def test_doctor_exits_on_bad_config(tmp_path, monkeypatch) -> None:
     assert exc_info.value.code == 1
 
 
+@pytest.mark.tier1
 def test_doctor_checks_run(tmp_path, monkeypatch) -> None:
     """Doctor runs all checks and exits 0 when everything passes."""
     import dendrophis.cli as cli_module
@@ -90,6 +93,7 @@ def test_doctor_checks_run(tmp_path, monkeypatch) -> None:
     assert len(calls) == 3  # LLM models probe + embeddings models probe + embeddings probe
 
 
+@pytest.mark.tier2
 def test_doctor_fails_when_embedding_probe_fails(tmp_path, monkeypatch) -> None:
     """A reachable /models list is not enough - a failing POST /embeddings must fail doctor."""
     config_file = tmp_path / "test.yaml"

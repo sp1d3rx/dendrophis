@@ -15,8 +15,7 @@ from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_events,
+        pytest.mark.subsystem_events,
     pytest.mark.subsystem_subagents,
 ]
 
@@ -50,33 +49,40 @@ def _query_request() -> SubagentRequest:
 # ── extract_json_dict: repairs ───────────────────────────────────────────────
 
 
+@pytest.mark.tier1
 def test_valid_json_object_passes_through():
     assert extract_json_dict('{"understanding": "N.", "files": []}') == {"understanding": "N.", "files": []}
 
 
+@pytest.mark.tier1
 def test_trailing_commas_are_repaired():
     text = '{"understanding": "N.", "files": [{"path": "a.py", "summary": "S."},]}'
     assert extract_json_dict(text) == {"understanding": "N.", "files": [{"path": "a.py", "summary": "S."}]}
 
 
+@pytest.mark.tier2
 def test_nested_trailing_commas_are_repaired():
     text = '{"files": [{"path": "a.py",},],}'
     assert extract_json_dict(text) == {"files": [{"path": "a.py"}]}
 
 
+@pytest.mark.tier2
 def test_single_quoted_keys_and_values_are_repaired():
     text = "{'understanding': 'N.', 'files': [{'path': 'a.py'}]}"
     assert extract_json_dict(text) == {"understanding": "N.", "files": [{"path": "a.py"}]}
 
 
+@pytest.mark.tier2
 def test_unquoted_keys_are_repaired():
     assert extract_json_dict('{understanding: "N.", files: []}') == {"understanding": "N.", "files": []}
 
 
+@pytest.mark.tier2
 def test_truncated_output_is_repaired():
     assert extract_json_dict('{"understanding": "Narrative about the') == {"understanding": "Narrative about the"}
 
 
+@pytest.mark.tier2
 def test_truncated_mid_array_is_repaired():
     text = '{"understanding": "N.", "files": [{"path": "a.py", "summary": "S"}, {"path": "b.py"'
     assert extract_json_dict(text) == {
@@ -85,11 +91,13 @@ def test_truncated_mid_array_is_repaired():
     }
 
 
+@pytest.mark.tier2
 def test_code_fenced_json_is_extracted():
     text = '```json\n{"understanding": "N.", "files": []}\n```'
     assert extract_json_dict(text) == {"understanding": "N.", "files": []}
 
 
+@pytest.mark.tier2
 def test_prose_around_json_is_extracted():
     text = 'Here is the result:\n{"understanding": "N.", "files": []}\nHope that helps.'
     assert extract_json_dict(text) == {"understanding": "N.", "files": []}
@@ -98,18 +106,22 @@ def test_prose_around_json_is_extracted():
 # ── extract_json_dict: None contract ─────────────────────────────────────────
 
 
+@pytest.mark.tier2
 def test_empty_text_returns_none():
     assert extract_json_dict("") is None
 
 
+@pytest.mark.tier2
 def test_whitespace_only_returns_none():
     assert extract_json_dict("   \n\t ") is None
 
 
+@pytest.mark.tier2
 def test_plain_prose_returns_none():
     assert extract_json_dict("not json at all") is None
 
 
+@pytest.mark.tier2
 def test_non_object_json_returns_none():
     assert extract_json_dict("[1, 2, 3]") is None
     assert extract_json_dict('"just a string"') is None
@@ -120,6 +132,7 @@ def test_non_object_json_returns_none():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_snapshot_mode_repairs_trailing_comma_response():
     handler = ScoutHandler(
         llm_client=FakeStreamClient('{"understanding": "N.", "files": [{"path": "a.py", "summary": "S."},]}')
@@ -131,6 +144,7 @@ async def test_snapshot_mode_repairs_trailing_comma_response():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_snapshot_mode_repairs_truncated_response():
     handler = ScoutHandler(llm_client=FakeStreamClient('{"understanding": "Narrative about the'))
     response = await handler.execute(_snapshot_request())
@@ -139,6 +153,7 @@ async def test_snapshot_mode_repairs_truncated_response():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_snapshot_mode_empty_response_is_failure():
     handler = ScoutHandler(llm_client=FakeStreamClient("   \n "))
     response = await handler.execute(_snapshot_request())
@@ -147,6 +162,7 @@ async def test_snapshot_mode_empty_response_is_failure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_snapshot_mode_plain_prose_is_failure():
     handler = ScoutHandler(llm_client=FakeStreamClient("not json at all"))
     response = await handler.execute(_snapshot_request())
@@ -158,6 +174,7 @@ async def test_snapshot_mode_plain_prose_is_failure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_query_mode_repairs_single_quoted_response():
     handler = ScoutHandler(llm_client=FakeStreamClient("{'files': [{'path': 'a.py', 'reason': 'Core logic.'}]}"))
     response = await handler.execute(_query_request())
@@ -166,6 +183,7 @@ async def test_query_mode_repairs_single_quoted_response():
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_query_mode_whitespace_response_is_failure():
     handler = ScoutHandler(llm_client=FakeStreamClient(""))
     response = await handler.execute(_query_request())

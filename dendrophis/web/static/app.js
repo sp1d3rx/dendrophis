@@ -343,6 +343,86 @@
     };
   }
 
+  // Browser console-error reporting: window errors and unhandled rejections
+  // are shipped to the bridge as client_error messages so the agent can read
+  // them via the get_console_errors tool. Queued while the socket is down and
+  // flushed on (re)connect.
+  const CLIENT_ERROR_QUEUE_MAX = 20;
+  const clientErrorQueue = [];
+
+  function sendClientError(entry) {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'client_error', ...entry }));
+      return;
+    }
+    clientErrorQueue.push(entry);
+    if (clientErrorQueue.length > CLIENT_ERROR_QUEUE_MAX) {
+      clientErrorQueue.shift();
+    }
+  }
+
+  function flushQueuedClientErrors() {
+    while (clientErrorQueue.length && socket && socket.readyState === WebSocket.OPEN) {
+      const queuedEntry = clientErrorQueue.shift();
+      socket.send(JSON.stringify({ type: 'client_error', ...queuedEntry }));
+    }
+  }
+
+  window.addEventListener('error', (errorEvent) => {
+    const errorObject = errorEvent.error || null;
+    sendClientError({
+      kind: 'error',
+      message: String(errorEvent.message || 'Unknown error'),
+      source: errorEvent.filename || '',
+      line: errorEvent.lineno || 0,
+      column: errorEvent.colno || 0,
+      stack: (errorObject && errorObject.stack) || '',
+    });
+  });
+
+  window.addEventListener('unhandledrejection', (rejectionEvent) => {
+    const rejectionReason = rejectionEvent.reason;
+    sendClientError({
+      kind: 'rejection',
+      message: (rejectionReason && rejectionReason.message) || String(rejectionReason),
+      source: '',
+      line: 0,
+      column: 0,
+      stack: (rejectionReason && rejectionReason.stack) || '',
+    });
+  });
+
+  // Fetch failures (network errors and non-2xx responses) never reach
+  // window.onerror, so wrap fetch to report them too.
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = async function trackedFetch(input, init) {
+    const requestUrl = typeof input === 'string' ? input : (input && input.url) || '';
+    try {
+      const response = await originalFetch(input, init);
+      if (!response.ok) {
+        sendClientError({
+          kind: 'fetch',
+          message: `HTTP ${response.status} on ${requestUrl}`,
+          source: requestUrl,
+          line: 0,
+          column: 0,
+          stack: '',
+        });
+      }
+      return response;
+    } catch (fetchError) {
+      sendClientError({
+        kind: 'fetch',
+        message: `Fetch failed: ${fetchError.message} on ${requestUrl}`,
+        source: requestUrl,
+        line: 0,
+        column: 0,
+        stack: (fetchError && fetchError.stack) || '',
+      });
+      throw fetchError;
+    }
+  };
+
   function connectWebSocket() {
     clearTransportTimers();
     if (socket) {
@@ -371,6 +451,7 @@
       setTransportState('ws_open');
       resetStreamBeforeSnapshot();
       updateStatus('CONNECTED', true);
+      flushQueuedClientErrors();
     };
 
     activeSocket.onmessage = (messageEvent) => {
@@ -441,6 +522,7 @@
         appendOrUpdateThoughtLog(payload, timestamp);
         handleChatThoughtLog(payload);
         trackSidebarActivityFromThoughtLog(payload);
+        trackUserMessageStatusFromThoughtLog(payload);
         break;
       case 'SUBAGENT_STATE':
         updateSubagentGraph(payload);
@@ -1180,6 +1262,9 @@
 
   async function pollSysInfo() {
     if (!sysinfoEndpointSupported || sysinfoPollInFlight || document.visibilityState === 'hidden') return;
+    // Skip polling entirely when the SysInfo panel is hidden/disabled.
+    const sysinfoPanelEl = document.querySelector('#sidebar > .sidebar-panel[data-panel="sysinfo"]');
+    if (sysinfoPanelEl && sysinfoPanelEl.classList.contains('hidden')) return;
     if (!sidebarSysinfoCpuEl && !sidebarSysinfoMemEl) return;
     sysinfoPollInFlight = true;
     try {
@@ -3735,7 +3820,7 @@
       .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*(?=\S)([^*\n]*?\S)\*/g, '$1<em>$2</em>')
       .replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+      .replace(/\[([^\]]+)\]\(((?:https?:|file:)\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
     for (let codeIndex = codeStore.length - 1; codeIndex >= 0; codeIndex -= 1) {
       inlineHtml = inlineHtml.replace(`\u0000c${codeIndex}\u0000`, codeStore[codeIndex]);
     }
@@ -4108,6 +4193,11 @@
         if (dirtyEl.isConnected) dirtyEl.innerHTML = renderMarkdown(dirtyEl.dataset.raw || '');
       }
       streamMarkdownDirtyEls.clear();
+      // The re-render can grow the bubble after the synchronous auto-scroll
+      // already ran; re-pin to the bottom when the user is still following.
+      if (chatFollowing && chatMessagesEl) {
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
     });
   }
 
@@ -4184,6 +4274,38 @@
     applyChatScrollbackLimit();
     chatScrollToBottom();
     return { msgEl, textEl };
+  }
+
+  // WhatsApp-style delivery status on the latest user bubble: single tick when
+  // sent, double tick when the server starts the turn, blue double tick once
+  // the assistant responds. Only tracked for bubbles this browser created live;
+  // replayed history shows no status.
+  let pendingUserStatusEl = null;
+
+  function setUserMessageStatus(state) {
+    if (!pendingUserStatusEl) return;
+    if (state === 'sent') {
+      pendingUserStatusEl.textContent = '\u2713';
+      pendingUserStatusEl.className = 'chat-msg-status sent';
+    } else if (state === 'received') {
+      pendingUserStatusEl.textContent = '\u2713\u2713';
+      pendingUserStatusEl.className = 'chat-msg-status received';
+    } else if (state === 'responded') {
+      pendingUserStatusEl.textContent = '\u2713\u2713';
+      pendingUserStatusEl.className = 'chat-msg-status responded';
+    }
+  }
+
+  function trackUserMessageStatusFromThoughtLog(payload) {
+    if (!pendingUserStatusEl || !payload) return;
+    const levelName = payload.level || 'info';
+    if (payload.phase === 'turn_start') {
+      setUserMessageStatus('received');
+      return;
+    }
+    if (levelName === 'assistant' || payload.phase === 'turn_complete') {
+      setUserMessageStatus('responded');
+    }
   }
 
   function createChatReasoning() {
@@ -5019,6 +5141,12 @@
     const imagesToSend = isCommand ? [] : pendingChatImages.slice();
     const userBubble = createChatMessage('user');
     userBubble.textEl.textContent = rawText;
+    const statusEl = document.createElement('span');
+    statusEl.className = 'chat-msg-status sent';
+    statusEl.textContent = '\u2713';
+    const authorRowEl = userBubble.msgEl.querySelector('.chat-msg-author');
+    if (authorRowEl) authorRowEl.appendChild(statusEl);
+    pendingUserStatusEl = statusEl;
     if (imagesToSend.length) {
       const imageNoteEl = document.createElement('div');
       imageNoteEl.className = 'chat-user-images';

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,10 @@ from dendrophis.llm.client import LLMClient
 if TYPE_CHECKING:
     from dendrophis.session.session import Session, SessionStats
 
+# Exact-repeat suppression window for inbound messages: identical text within
+# this many seconds is treated as a duplicate delivery and skipped.
+_MESSAGE_DEDUPE_WINDOW_S = 5.0
+
 
 class SessionEventHandler:
     """Handles event bus subscriptions and request handling for Session."""
@@ -72,6 +77,10 @@ class SessionEventHandler:
         self._cancel_flag = cancel_flag
         self._pending_confirmations = pending_confirmations
         self._confirmation_results = confirmation_results
+        # Last accepted message text + monotonic receive time for duplicate
+        # suppression: identical text within the window is a re-delivery.
+        self._last_message_text = ""
+        self._last_message_at = 0.0
 
         self._subscribe_to_events()
 
@@ -155,7 +164,17 @@ class SessionEventHandler:
     @listen
     async def _on_send_message_request(self, event: SendMessageRequest) -> None:
         """Handle send message request from UI."""
-        await self._session.send_message(event.text, images=event.images)
+        message_text = event.text
+        now_monotonic = time.monotonic()
+        if (
+            message_text
+            and message_text == self._last_message_text
+            and now_monotonic - self._last_message_at < _MESSAGE_DEDUPE_WINDOW_S
+        ):
+            return
+        self._last_message_text = message_text
+        self._last_message_at = now_monotonic
+        await self._session.send_message(message_text, images=event.images)
 
     @listen
     def _on_session_save_request(self, event: SessionSaveRequest) -> None:

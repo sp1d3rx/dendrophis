@@ -34,8 +34,7 @@ from dendrophis.subagents.handlers.planner import PlannerHandler
 from dendrophis.subagents.handlers.researcher import ResearcherHandler
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_cli,
+        pytest.mark.subsystem_cli,
     pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
     pytest.mark.subsystem_events,
@@ -65,6 +64,7 @@ def _persister(tmp_path: Path, log_lines: list[str]) -> SessionPersister:
     return persister
 
 
+@pytest.mark.tier1
 def test_save_failure_logs(tmp_path: Path) -> None:
     log_lines: list[str] = []
     persister = _persister(tmp_path, log_lines)
@@ -77,6 +77,7 @@ def test_save_failure_logs(tmp_path: Path) -> None:
     assert any("save_session failed" in line for line in log_lines)
 
 
+@pytest.mark.tier2
 def test_load_failure_logs(tmp_path: Path) -> None:
     log_lines: list[str] = []
     persister = _persister(tmp_path, log_lines)
@@ -97,6 +98,7 @@ def store(tmp_path: Path) -> MemoryStore:
     return MemoryStore(str(tmp_path / "test.db"), nlp=None)
 
 
+@pytest.mark.tier2
 def test_tag_failure_logs_and_still_saves(store: MemoryStore, caplog: pytest.LogCaptureFixture) -> None:
     # Drop the tag tables so per-tag upserts/links raise sqlite3.OperationalError.
     conn = sqlite3.connect(str(store._db_path))
@@ -139,6 +141,7 @@ def _patch_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestCLISessionListing:
+    @pytest.mark.tier2
     def test_list_sessions_warns_on_unreadable_file(self, tmp_path, capsys, monkeypatch) -> None:
         sessions_dir = _make_sessions_dir(tmp_path)
         (sessions_dir / "session-good1234.json").write_text(
@@ -154,6 +157,7 @@ class TestCLISessionListing:
         assert "good1234" in out.out  # valid session still listed
         assert "session-bad9999.json" in out.err  # corrupt file named in a warning
 
+    @pytest.mark.tier2
     def test_list_forks_warns_on_unreadable_file(self, tmp_path, capsys, monkeypatch) -> None:
         sessions_dir = _make_sessions_dir(tmp_path)
         (sessions_dir / "session-good1234.json").write_text(
@@ -169,6 +173,7 @@ class TestCLISessionListing:
         assert "myfork" in out.out
         assert "session-bad9999.json" in out.err
 
+    @pytest.mark.tier2
     def test_resolve_session_warns_on_unreadable_file(self, tmp_path, capsys, monkeypatch) -> None:
         sessions_dir = _make_sessions_dir(tmp_path)
         good = sessions_dir / "session-bbb22222.json"
@@ -197,6 +202,7 @@ class _FailingGetClient:
         return None
 
 
+@pytest.mark.tier2
 async def test_fetch_models_fallback_logs(caplog: pytest.LogCaptureFixture) -> None:
     config = LLMConfig(base_url="http://127.0.0.1:9/v1", api_key="k", model="gpt-4o")
     client = LLMClient(config=config, http_client=_FailingGetClient())
@@ -218,6 +224,7 @@ class _FailingOpenAIClient:
     embeddings = _FailingEmbeddingsAPI()
 
 
+@pytest.mark.tier2
 def test_embedder_failure_logs(caplog: pytest.LogCaptureFixture) -> None:
     embedder = OpenAIEmbedder(client=_FailingOpenAIClient(), model="text-embedding-3-small")
 
@@ -229,6 +236,7 @@ def test_embedder_failure_logs(caplog: pytest.LogCaptureFixture) -> None:
     assert any("embedding" in message.lower() for message in messages)
 
 
+@pytest.mark.tier2
 def test_tokenizer_tiktoken_failure_logs_once(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -252,6 +260,7 @@ def _config_loader_boom(*args, **kwargs):
     raise RuntimeError("no config available")
 
 
+@pytest.mark.tier2
 def test_researcher_llm_fallback_logs(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     import dendrophis.config.loader as loader_module
 
@@ -265,6 +274,7 @@ def test_researcher_llm_fallback_logs(monkeypatch: pytest.MonkeyPatch, caplog: p
     assert any("llm client" in message.lower() for message in messages)
 
 
+@pytest.mark.tier2
 def test_planner_llm_fallback_logs(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     import dendrophis.config.loader as loader_module
 
@@ -278,6 +288,7 @@ def test_planner_llm_fallback_logs(monkeypatch: pytest.MonkeyPatch, caplog: pyte
     assert any("llm client" in message.lower() for message in messages)
 
 
+@pytest.mark.tier2
 def test_load_primer_corrupt_logs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -291,6 +302,7 @@ def test_load_primer_corrupt_logs(
     assert any("projX" in message for message in messages)
 
 
+@pytest.mark.tier2
 def test_list_primers_skips_corrupt_with_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -306,6 +318,7 @@ def test_list_primers_skips_corrupt_with_log(
     assert any("bad.primer.json" in message for message in messages)
 
 
+@pytest.mark.tier2
 def test_file_log_exception_uses_logging(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -330,6 +343,7 @@ def test_file_log_exception_uses_logging(
     assert any("Failed to write debug log" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.tier1
 def test_tool_log_exception_uses_logging(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -355,6 +369,7 @@ def test_tool_log_exception_uses_logging(
 
 
 @pytest.mark.anyio
+@pytest.mark.tier1
 async def test_write_tool_backup_failure_aborts_write(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,

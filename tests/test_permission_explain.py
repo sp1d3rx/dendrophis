@@ -23,8 +23,7 @@ from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.tools.bash_sandbox import BashSandbox
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_permissions,
     pytest.mark.subsystem_tools,
@@ -36,6 +35,7 @@ def _bash_args(command: str) -> str:
     return json.dumps({"command": command})
 
 
+@pytest.mark.tier1
 def test_bash_package_manager_reason() -> None:
     reason = explain_confirmation(DendrophisConfig(), "bash", _bash_args("pip install requests"))
     assert "package_manager" in reason
@@ -44,12 +44,14 @@ def test_bash_package_manager_reason() -> None:
     assert "filesystem_read" in reason
 
 
+@pytest.mark.tier2
 def test_bash_multiple_categories_listed() -> None:
     reason = explain_confirmation(DendrophisConfig(), "bash", _bash_args("curl https://x.com && git status"))
     assert "git" in reason
     assert "network" in reason
 
 
+@pytest.mark.tier2
 def test_bash_auto_approved_categories_fall_back_to_tool_level() -> None:
     # 'ls' is filesystem_read, which is auto-approved by default — such a
     # command would not prompt at all; the fallback names the tool-level rule.
@@ -59,6 +61,7 @@ def test_bash_auto_approved_categories_fall_back_to_tool_level() -> None:
     assert "requires confirmation" in reason
 
 
+@pytest.mark.tier1
 def test_require_confirmation_tool_reason() -> None:
     # delete_memory now declares requires_confirmation on the tool itself;
     # the config-list-based explanation falls back to the generic reason.
@@ -67,17 +70,20 @@ def test_require_confirmation_tool_reason() -> None:
     assert "requires confirmation" in reason
 
 
+@pytest.mark.tier2
 def test_unknown_tool_generic_reason() -> None:
     reason = explain_confirmation(DendrophisConfig(), "some_tool", "{}")
     assert "some_tool" in reason
     assert "requires confirmation" in reason
 
 
+@pytest.mark.tier2
 def test_malformed_arguments_fall_back_without_raising() -> None:
     assert "requires confirmation" in explain_confirmation(DendrophisConfig(), "bash", "not json")
     assert "requires confirmation" in explain_confirmation(DendrophisConfig(), "bash", "")
 
 
+@pytest.mark.tier2
 def test_custom_auto_approve_categories_change_reason() -> None:
     config = DendrophisConfig()
     config.permissions.bash.auto_approve_categories = ["filesystem_read", "package_manager"]
@@ -87,6 +93,7 @@ def test_custom_auto_approve_categories_change_reason() -> None:
     assert "network" in reason
 
 
+@pytest.mark.tier2
 async def test_screen_renders_reason_label() -> None:
     from textual.app import App
 
@@ -103,6 +110,7 @@ async def test_screen_renders_reason_label() -> None:
         assert "why text" in str(label.render())
 
 
+@pytest.mark.tier2
 async def test_screen_omits_reason_label_when_empty() -> None:
     from textual.app import App
 
@@ -123,11 +131,13 @@ async def test_screen_omits_reason_label_when_empty() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.tier2
 def test_event_reason_defaults_to_empty() -> None:
     event = ToolConfirmationRequestEvent(request_id="r", tool_name="bash", arguments="{}")
     assert event.reason == ""
 
 
+@pytest.mark.tier2
 def test_check_bash_confirm_carries_explanation() -> None:
     policy = PermissionPolicy.from_config(DendrophisConfig())
     decision, reason = policy.check_bash(BashSandbox().simulate("pip install requests"))
@@ -135,6 +145,7 @@ def test_check_bash_confirm_carries_explanation() -> None:
     assert "package_manager" in reason
 
 
+@pytest.mark.tier2
 def test_check_bash_allow_reason_stays_empty() -> None:
     policy = PermissionPolicy.from_config(DendrophisConfig())
     decision, reason = policy.check_bash(BashSandbox().simulate("ls -la"))
@@ -150,6 +161,7 @@ def _config_bash_tool_allowed() -> DendrophisConfig:
     return config
 
 
+@pytest.mark.tier2
 def test_check_bash_non_auto_approved_category_confirms_even_when_bash_allowed() -> None:
     # Regression: 'rm file' (filesystem_delete) must prompt even when bash is
     # removed from require_confirmation — category-level "require confirm"
@@ -160,12 +172,14 @@ def test_check_bash_non_auto_approved_category_confirms_even_when_bash_allowed()
     assert "filesystem_delete" in reason
 
 
+@pytest.mark.tier2
 def test_check_bash_auto_approved_still_allows_when_bash_tool_allowed() -> None:
     policy = PermissionPolicy.from_config(_config_bash_tool_allowed())
     decision, _reason = policy.check_bash(BashSandbox().simulate("ls -la"))
     assert decision == Decision.ALLOW
 
 
+@pytest.mark.tier2
 def test_check_bash_denied_category_still_denies_when_bash_tool_allowed() -> None:
     policy = PermissionPolicy.from_config(_config_bash_tool_allowed())
     decision, reason = policy.check_bash(BashSandbox().simulate("rm -rf /"))
@@ -173,6 +187,7 @@ def test_check_bash_denied_category_still_denies_when_bash_tool_allowed() -> Non
     assert reason
 
 
+@pytest.mark.tier2
 def test_check_bash_tool_level_deny_rules_still_apply() -> None:
     config = _config_bash_tool_allowed()
     config.permissions.denied_tools = ["bash"]
@@ -233,6 +248,7 @@ async def _run_until_confirmation(executor: SessionToolExecutor, events: list[An
     return event
 
 
+@pytest.mark.tier1
 async def test_bash_confirmation_event_carries_category_reason() -> None:
     events: list[Any] = []
     executor = _make_executor(DendrophisConfig(), events)
@@ -241,6 +257,7 @@ async def test_bash_confirmation_event_carries_category_reason() -> None:
     assert "package_manager" in event.reason
 
 
+@pytest.mark.tier2
 async def test_tool_confirmation_event_carries_require_confirmation_reason() -> None:
     events: list[Any] = []
     executor = _make_executor(DendrophisConfig(), events)
@@ -250,6 +267,7 @@ async def test_tool_confirmation_event_carries_require_confirmation_reason() -> 
     assert "requires confirmation" in event.reason
 
 
+@pytest.mark.tier2
 async def test_bash_rm_prompts_when_bash_tool_allowed_but_category_not_auto_approved() -> None:
     # Regression for the reported bug: with require_confirmation=[] the rm
     # call used to be silently approved; it must now raise a confirmation.
@@ -265,6 +283,7 @@ async def test_bash_rm_prompts_when_bash_tool_allowed_but_category_not_auto_appr
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.tier2
 async def test_confirmation_screen_dismissed_on_cancel_event() -> None:
     from types import SimpleNamespace
 
@@ -291,6 +310,7 @@ async def test_confirmation_screen_dismissed_on_cancel_event() -> None:
         assert app.screen is not screen
 
 
+@pytest.mark.tier2
 async def test_confirmation_screen_kept_when_cancel_event_is_for_other_request() -> None:
     from types import SimpleNamespace
 

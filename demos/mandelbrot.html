@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mandelbrot Set Explorer</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #101014;
+    color: #e0e0e0;
+    font-family: system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #controls {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 8px 14px;
+    background: rgba(16, 16, 20, 0.85);
+    backdrop-filter: blur(4px);
+    font-size: 13px;
+    z-index: 10;
+  }
+  #controls label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  #readout {
+    margin-left: auto;
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+    color: #9fd0ff;
+    white-space: nowrap;
+  }
+  #view {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+  }
+  #view.dragging {
+    cursor: grabbing;
+  }
+</style>
+</head>
+<body>
+<div id="controls">
+  <label>
+    Iterations
+    <input id="iterations" type="range" min="32" max="1024" step="8" value="200">
+    <span id="iterationsValue">200</span>
+  </label>
+  <span>Click: zoom in 2&times; &middot; Right-click / Shift-click: zoom out &middot; Drag: pan</span>
+  <span id="readout"></span>
+</div>
+<canvas id="view"></canvas>
+<script>
+"use strict";
+
+const canvas = document.getElementById("view");
+const context = canvas.getContext("2d");
+const iterationsSlider = document.getElementById("iterations");
+const iterationsValueLabel = document.getElementById("iterationsValue");
+const readoutLabel = document.getElementById("readout");
+
+// View state: complex-plane center and the scale (complex units per device pixel).
+const viewState = {
+  centerReal: -0.5,
+  centerImaginary: 0.0,
+  unitsPerPixel: 3.0 / 512,
+};
+
+// A cyclic smooth-color palette built once at startup.
+const paletteSize = 1024;
+const palette = buildPalette();
+
+function buildPalette() {
+  const colorTable = new Uint8ClampedArray(paletteSize * 3);
+  for (let paletteIndex = 0; paletteIndex < paletteSize; paletteIndex++) {
+    const phase = paletteIndex / paletteSize;
+    colorTable[paletteIndex * 3 + 0] =
+      128 + 127 * Math.sin(Math.PI * 2 * (3 * phase + 0.0));
+    colorTable[paletteIndex * 3 + 1] =
+      128 + 127 * Math.sin(Math.PI * 2 * (3 * phase + 0.33));
+    colorTable[paletteIndex * 3 + 2] =
+      128 + 127 * Math.sin(Math.PI * 2 * (3 * phase + 0.67));
+  }
+  return colorTable;
+}
+
+function smoothColorReduction(complexMagnitude, realIterations) {
+  // Smoothed iteration count: nu = n + 1 - log2(log2|z|).
+  const magnitudeLog = Math.log2(Math.max(complexMagnitude, 1e-12));
+  return realIterations + 1 - Math.log2(Math.max(magnitudeLog, 1e-12));
+}
+
+function render() {
+  const width = canvas.width;
+  const height = canvas.height;
+  const maxIterations = Number(iterationsSlider.value);
+  const image = context.createImageData(width, height);
+  const pixels = image.data;
+
+  const leftEdge = viewState.centerReal - (width / 2) * viewState.unitsPerPixel;
+  const topEdge = viewState.centerImaginary + (height / 2) * viewState.unitsPerPixel;
+  const step = viewState.unitsPerPixel;
+
+  for (let rowIndex = 0; rowIndex < height; rowIndex++) {
+    const imaginary = topEdge - rowIndex * step;
+    const rowOffset = rowIndex * width * 4;
+    for (let columnIndex = 0; columnIndex < width; columnIndex++) {
+      const real = leftEdge + columnIndex * step;
+
+      // Iterate z -> z^2 + c, tracking |z|^2 to avoid square roots.
+      let realPart = 0;
+      let imaginaryPart = 0;
+      let realPartSquared = 0;
+      let imaginaryPartSquared = 0;
+      let iteration = 0;
+      let escaped = false;
+      while (iteration < maxIterations) {
+        imaginaryPart = 2 * realPart * imaginaryPart + imaginary;
+        realPart = realPartSquared - imaginaryPartSquared + real;
+        realPartSquared = realPart * realPart;
+        imaginaryPartSquared = imaginaryPart * imaginaryPart;
+        if (realPartSquared + imaginaryPartSquared > 65536) {
+          escaped = true;
+          break;
+        }
+        iteration += 1;
+      }
+
+      const pixelOffset = rowOffset + columnIndex * 4;
+      if (!escaped) {
+        pixels[pixelOffset + 0] = 0;
+        pixels[pixelOffset + 1] = 0;
+        pixels[pixelOffset + 2] = 0;
+        pixels[pixelOffset + 3] = 255;
+      } else {
+        const smoothIteration = smoothColorReduction(
+          Math.sqrt(realPartSquared + imaginaryPartSquared),
+          iteration
+        );
+        const paletteIndex =
+          Math.floor(smoothIteration * 12) % paletteSize;
+        const paletteOffset = paletteIndex * 3;
+        pixels[pixelOffset + 0] = palette[paletteOffset + 0];
+        pixels[pixelOffset + 1] = palette[paletteOffset + 1];
+        pixels[pixelOffset + 2] = palette[paletteOffset + 2];
+        pixels[pixelOffset + 3] = 255;
+      }
+    }
+  }
+
+  context.putImageData(image, 0, 0);
+  updateReadout();
+}
+
+function updateReadout() {
+  const zoomFactor = 3.0 / (viewState.unitsPerPixel * canvas.width);
+  readoutLabel.textContent =
+    `center: ${viewState.centerReal.toFixed(12)} ${viewState.centerImaginary >= 0 ? "+" : "-"} ` +
+    `${Math.abs(viewState.centerImaginary).toFixed(12)}i  ` +
+    `zoom: ${zoomFactor.toExponential(3)}x`;
+}
+
+// Redraws are scheduled through requestAnimationFrame, only on interaction.
+let redrawScheduled = false;
+function scheduleRedraw() {
+  if (redrawScheduled) {
+    return;
+  }
+  redrawScheduled = true;
+  requestAnimationFrame(() => {
+    redrawScheduled = false;
+    render();
+  });
+}
+
+function resizeCanvas() {
+  const devicePixelRatio = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(canvas.clientWidth * devicePixelRatio);
+  canvas.height = Math.floor(canvas.clientHeight * devicePixelRatio);
+  scheduleRedraw();
+}
+
+function canvasPointToComplex(clientX, clientY) {
+  const devicePixelRatio = window.devicePixelRatio || 1;
+  const offsetX = clientX * devicePixelRatio;
+  const offsetY = clientY * devicePixelRatio;
+  return {
+    real: viewState.centerReal + (offsetX - canvas.width / 2) * viewState.unitsPerPixel,
+    imaginary: viewState.centerImaginary - (offsetY - canvas.height / 2) * viewState.unitsPerPixel,
+  };
+}
+
+function zoomAt(clientX, clientY, factor) {
+  const anchor = canvasPointToComplex(clientX, clientY);
+  viewState.unitsPerPixel /= factor;
+  // Keep the anchored complex point under the cursor after scaling.
+  const devicePixelRatio = window.devicePixelRatio || 1;
+  const offsetX = clientX * devicePixelRatio;
+  const offsetY = clientY * devicePixelRatio;
+  viewState.centerReal = anchor.real - (offsetX - canvas.width / 2) * viewState.unitsPerPixel;
+  viewState.centerImaginary = anchor.imaginary + (offsetY - canvas.height / 2) * viewState.unitsPerPixel;
+  scheduleRedraw();
+}
+
+let dragStart = null;
+
+canvas.addEventListener("mousedown", (event) => {
+  if (event.button !== 0) {
+    return;
+  }
+  dragStart = {
+    clientX: event.clientX,
+    clientY: event.clientY,
+    centerReal: viewState.centerReal,
+    centerImaginary: viewState.centerImaginary,
+    moved: false,
+  };
+  canvas.classList.add("dragging");
+});
+
+window.addEventListener("mousemove", (event) => {
+  if (!dragStart) {
+    return;
+  }
+  const devicePixelRatio = window.devicePixelRatio || 1;
+  const deltaXPixels = (event.clientX - dragStart.clientX) * devicePixelRatio;
+  const deltaYPixels = (event.clientY - dragStart.clientY) * devicePixelRatio;
+  if (Math.abs(deltaXPixels) + Math.abs(deltaYPixels) > 2) {
+    dragStart.moved = true;
+  }
+  viewState.centerReal = dragStart.centerReal - deltaXPixels * viewState.unitsPerPixel;
+  viewState.centerImaginary = dragStart.centerImaginary + deltaYPixels * viewState.unitsPerPixel;
+  scheduleRedraw();
+});
+
+window.addEventListener("mouseup", (event) => {
+  if (!dragStart) {
+    return;
+  }
+  const wasDrag = dragStart.moved;
+  const releaseX = event.clientX;
+  const releaseY = event.clientY;
+  dragStart = null;
+  canvas.classList.remove("dragging");
+  if (!wasDrag && event.target === canvas) {
+    const zoomFactor = event.shiftKey ? 0.5 : 2.0;
+    zoomAt(releaseX, releaseY, zoomFactor);
+  }
+});
+
+canvas.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  zoomAt(event.clientX, event.clientY, 0.5);
+});
+
+iterationsSlider.addEventListener("input", () => {
+  iterationsValueLabel.textContent = iterationsSlider.value;
+  scheduleRedraw();
+});
+
+window.addEventListener("resize", resizeCanvas);
+
+resizeCanvas();
+</script>
+</body>
+</html>

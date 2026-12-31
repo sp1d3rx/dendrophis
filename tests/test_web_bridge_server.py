@@ -25,8 +25,7 @@ from dendrophis.web.bridge import EventBridge
 from dendrophis.web.server import WebObservabilityServer
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_events,
+        pytest.mark.subsystem_events,
     pytest.mark.subsystem_web,
 ]
 
@@ -70,6 +69,7 @@ def _bridge_with(*clients: _FakeWS) -> EventBridge:
 # --- F7: broadcast send cleanup ------------------------------------------------
 
 
+@pytest.mark.tier1
 async def test_broadcast_delivers_to_live_client() -> None:
     good = _FakeWS()
     bridge = _bridge_with(good)
@@ -83,6 +83,7 @@ async def test_broadcast_delivers_to_live_client() -> None:
     assert bridge._send_tasks == set(), "no dangling send tasks should remain"
 
 
+@pytest.mark.tier2
 async def test_broadcast_drops_failing_client() -> None:
     good = _FakeWS()
     bad = _FakeWS(fail=True)
@@ -98,6 +99,7 @@ async def test_broadcast_drops_failing_client() -> None:
     assert bridge._send_tasks == set()
 
 
+@pytest.mark.tier2
 async def test_broadcast_only_failing_clients_clears_all() -> None:
     bad1 = _FakeWS(fail=True)
     bad2 = _FakeWS(fail=True)
@@ -110,6 +112,7 @@ async def test_broadcast_only_failing_clients_clears_all() -> None:
     assert bridge._send_tasks == set()
 
 
+@pytest.mark.tier2
 async def test_broadcast_drops_blackholed_client_after_timeout(monkeypatch) -> None:
     """F2: a blackholed peer must not accumulate stuck send tasks forever."""
     import dendrophis.web.bridge as br
@@ -139,12 +142,14 @@ async def test_broadcast_drops_blackholed_client_after_timeout(monkeypatch) -> N
 # --- F8: server task lifecycle -------------------------------------------------
 
 
+@pytest.mark.tier1
 async def test_stop_no_task_is_noop() -> None:
     server = WebObservabilityServer(bridge=MagicMock())
     await server.stop()  # must not raise
     assert server._task is None
 
 
+@pytest.mark.tier2
 async def test_stop_waits_for_graceful_shutdown() -> None:
     server = WebObservabilityServer(bridge=MagicMock())
 
@@ -172,6 +177,7 @@ async def test_stop_waits_for_graceful_shutdown() -> None:
     assert server._task is None
 
 
+@pytest.mark.tier2
 async def test_stop_force_cancels_stalled_server(monkeypatch) -> None:
     import dendrophis.web.server as srv
 
@@ -192,6 +198,7 @@ async def test_stop_force_cancels_stalled_server(monkeypatch) -> None:
     assert server._task is None
 
 
+@pytest.mark.tier2
 async def test_start_failure_is_logged_not_lost(caplog) -> None:
     server = WebObservabilityServer(bridge=MagicMock())
 
@@ -210,6 +217,7 @@ async def test_start_failure_is_logged_not_lost(caplog) -> None:
 # --- Streaming snapshot drops, deferred drain ordering, parallel tool pairing ---
 
 
+@pytest.mark.tier1
 async def test_snapshot_and_new_client_do_not_drop_or_duplicate_stream_deltas() -> None:
     """Polling get_snapshot() or registering a second client must not drop buffered deltas."""
     import json
@@ -255,6 +263,7 @@ async def test_snapshot_and_new_client_do_not_drop_or_duplicate_stream_deltas() 
     assert polled_text == "hello world"
 
 
+@pytest.mark.tier2
 async def test_defer_drain_serializes_snapshot_before_live_broadcasts() -> None:
     """register_client(defer_drain=True) buffers live broadcasts until resume_client()."""
     import json
@@ -277,6 +286,7 @@ async def test_defer_drain_serializes_snapshot_before_live_broadcasts() -> None:
     assert json.loads(client.sent[-1])["payload"]["text"] == "live-event"
 
 
+@pytest.mark.tier2
 async def test_parallel_same_name_tool_calls_match_by_tool_call_id() -> None:
     """Out-of-order completion of parallel same-name tools must update the matching call ID."""
     from dendrophis.events.types import (
@@ -338,3 +348,37 @@ async def test_parallel_same_name_tool_calls_match_by_tool_call_id() -> None:
     assert by_id["call-2"]["arguments"] == '{"file_path": "second.py"}'
     assert by_id["call-2"]["status"] == "running"
     assert by_id["call-2"]["output"] == ""
+
+
+class TestChatDeduplication:
+    class _FakeBus:
+        def __init__(self) -> None:
+            self.published: list = []
+
+        def publish(self, event) -> None:
+            self.published.append(event)
+
+        def subscribe(self, event_cls, handler) -> object:
+            class _Sub:
+                def unsubscribe(self) -> None:
+                    pass
+
+            return _Sub()
+
+    @pytest.mark.tier2
+    def test_duplicate_text_within_window_published_once(self) -> None:
+        bridge = EventBridge()
+        bus = self._FakeBus()
+        bridge.attach_event_bus(bus)  # type: ignore[arg-type]
+        assert bridge.submit_chat("hello world") is True
+        assert bridge.submit_chat("hello world") is True
+        assert len(bus.published) == 1
+
+    @pytest.mark.tier2
+    def test_different_text_not_suppressed(self) -> None:
+        bridge = EventBridge()
+        bus = self._FakeBus()
+        bridge.attach_event_bus(bus)  # type: ignore[arg-type]
+        bridge.submit_chat("first")
+        bridge.submit_chat("second")
+        assert len(bus.published) == 2

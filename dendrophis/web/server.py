@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from dendrophis import client_errors
 from dendrophis.web.bridge import EventBridge
 
 logger = logging.getLogger(__name__)
@@ -415,7 +416,19 @@ def create_app(
     @app.get("/api/debug-log")
     async def get_debug_log(limit: int = 200) -> JSONResponse:
         bounded_limit = max(1, min(limit, 500))
-        return JSONResponse({"events": bridge.get_debug_log(bounded_limit)})
+        events = list(bridge.get_debug_log(bounded_limit))
+        # Merge browser-reported console errors into the same debug stream so
+        # the Debug Log panel shows them alongside server events.
+        events.extend(
+            {
+                "type": "CLIENT_ERROR",
+                "payload": error_entry,
+                "timestamp": error_entry.get("timestamp", ""),
+            }
+            for error_entry in client_errors.recent_client_errors(limit=100)
+        )
+        events.sort(key=lambda event_entry: str(event_entry.get("timestamp", "")))
+        return JSONResponse({"events": events})
 
     def _sample_sysinfo() -> dict[str, Any]:
         import platform

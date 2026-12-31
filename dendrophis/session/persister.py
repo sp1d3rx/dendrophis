@@ -208,7 +208,8 @@ def scan_session_files(sessions_directory: Path | None = None, limit: int = 50) 
         summary, was_parsed = _scan_session_file(session_file, file_stat=entry_stat, disk_index=disk_index)
         if was_parsed:
             index_dirty = True
-        if summary is not None:
+        # Hide zero-message sessions (system-prompt-only saves) from the picker.
+        if summary is not None and summary.get("message_count", 0) > 0:
             loaded_sessions.append(summary)
 
     if index_dirty:
@@ -273,7 +274,9 @@ class SessionPersister:
         fork_name: str | None,
         parent_session_id: str | None,
     ) -> tuple[Path, dict[str, Any], int] | None:
-        if not self._context.messages:
+        # Skip empty sessions: nothing saved yet, or only system-prompt
+        # messages. Both would show up as 0-message rows in the resume picker.
+        if not any(message.get("role") != "system" for message in self._context.messages):
             return None
 
         sessions_dir = self.DEFAULT_SESSIONS_DIR

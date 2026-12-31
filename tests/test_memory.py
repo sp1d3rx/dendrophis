@@ -35,8 +35,7 @@ from dendrophis.ui.screens.main import MainScreen
 from dendrophis.ui.screens.memory_viewer import MemoryViewerScreen
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_memory,
+        pytest.mark.subsystem_memory,
     pytest.mark.subsystem_ui,
 ]
 
@@ -97,6 +96,7 @@ class StaticEmbedder(BaseEmbedder):
 class TestVectorBlobHelpersAndEntry:
     """Tests for vector/blob serialization and MemoryEntry model."""
 
+    @pytest.mark.tier2
     def test_vector_to_blob_and_back(self):
         """Round-trip vector serialization preserves data, and empty blob handles safely."""
         original = np.array([1.0, 2.0, 3.0], dtype=np.float32)
@@ -107,6 +107,7 @@ class TestVectorBlobHelpersAndEntry:
         result_empty = _blob_to_vector(b"")
         assert len(result_empty) == 0
 
+    @pytest.mark.tier1
     def test_entry_serialization_roundtrip(self):
         """Serialization to/from dictionary works and strips raw embedding blob."""
         entry = MemoryEntry(
@@ -137,6 +138,7 @@ class TestVectorBlobHelpersAndEntry:
 class TestMemoryStoreCRUDAndListing:
     """Consolidated CRUD and listing/filtering tests for MemoryStore."""
 
+    @pytest.mark.tier1
     def test_memory_store_lifecycle_and_crud(self, store):
         """Verify saving, retrieving, updating, and deleting memories."""
         # 1. Save and retrieve
@@ -168,6 +170,7 @@ class TestMemoryStoreCRUDAndListing:
         assert store.get_memory(entry.id) is None
         assert store.delete_memory("nonexistent") is False
 
+    @pytest.mark.tier2
     def test_shortened_id_resolves_uniquely(self, store):
         """get/update/delete accept a unique ID prefix (shortened ID)."""
         entry = store.save_memory(content="prefix target", source="manual", project_id="proj1")
@@ -183,6 +186,7 @@ class TestMemoryStoreCRUDAndListing:
         assert store.delete_memory(prefix) is True
         assert store.get_memory(entry.id) is None
 
+    @pytest.mark.tier2
     def test_ambiguous_prefix_does_not_resolve(self, store):
         """A prefix matching multiple memories resolves to nothing, never a guess."""
         first = store.save_memory(content="first", source="manual", project_id="proj1")
@@ -195,6 +199,7 @@ class TestMemoryStoreCRUDAndListing:
         assert store.delete_memory("aaaa") is False
         assert store.get_memory("aaaa1111") is not None
 
+    @pytest.mark.tier2
     def test_list_memories_and_filtering(self, store):
         """Verify list_memories and its filter parameters."""
         assert store.list_memories() == []
@@ -226,6 +231,7 @@ class TestMemoryStoreCRUDAndListing:
 class TestMemoryStoreStatsTagsAndScoring:
     """Consolidated stats, tags, and scoring tests for MemoryStore."""
 
+    @pytest.mark.tier2
     def test_stats_and_tag_lifecycle(self, store):
         """Verify store stats and tags reflect addition, update, and deletion of memories."""
         # Empty stats
@@ -254,6 +260,7 @@ class TestMemoryStoreStatsTagsAndScoring:
         assert tag_counts_updated.get("tag1") == 2
         assert tag_counts_updated.get("tag2", 0) == 0
 
+    @pytest.mark.tier2
     def test_scoring_increments(self, store):
         """A new memory starts at 0.0; score is a usage counter, not relevance."""
         entry = store.save_memory(content="score test")
@@ -267,6 +274,7 @@ class TestMemoryStoreStatsTagsAndScoring:
 class TestMemoryStoreEmbeddingsAndSearch:
     """Consolidated tests for embeddings, similarity, and search functionality."""
 
+    @pytest.mark.tier1
     def test_embeddings_and_similarity(self, store, store_with_fake_nlp):
         """Verify embedding saving, computation, and similarity metrics."""
         # Save with embedding
@@ -293,6 +301,7 @@ class TestMemoryStoreEmbeddingsAndSearch:
         vector_zero = np.zeros(3)
         assert store.cosine_similarity(vector_zero, vector_one) == 0.0
 
+    @pytest.mark.tier2
     def test_searcher_operations(self, store):
         """Verify MemorySearcher results and filters."""
         searcher = MemorySearcher(store)
@@ -314,6 +323,7 @@ class TestMemoryStoreEmbeddingsAndSearch:
         assert len(results_project) == 1
         assert results_project[0].memory.project_id == "project_one"
 
+    @pytest.mark.tier2
     def test_substring_coverage_matches_morphological_variants(self):
         """ "dogfood" must match "dogfooding" — exact-token ngrams miss this."""
         coverage = MemorySearcher._substring_coverage
@@ -326,6 +336,7 @@ class TestMemoryStoreEmbeddingsAndSearch:
         # reaches here, and an empty set scores 0.
         assert coverage(set(), "anything") == 0.0
 
+    @pytest.mark.tier2
     def test_substring_match_outranks_semantic_noise(self, tmp_path):
         """A literal substring hit must beat a higher-cosine but unrelated memory.
 
@@ -369,6 +380,7 @@ class TestMemoryStoreEmbeddingsAndSearch:
 class TestMemoryEmbedders:
     """Consolidated tests for NullEmbedder, SpacyEmbedder, OpenAIEmbedder, and factory."""
 
+    @pytest.mark.tier2
     def test_null_embedder(self):
         """Verify NullEmbedder properties and return value."""
         embedder = NullEmbedder()
@@ -376,6 +388,7 @@ class TestMemoryEmbedders:
         assert embedder.dimension == 0
         assert embedder.name == "none"
 
+    @pytest.mark.tier2
     def test_spacy_embedder(self):
         """Verify SpacyEmbedder embeds using spaCy NLP and exposes properties."""
 
@@ -398,6 +411,7 @@ class TestMemoryEmbedders:
         assert embedder.dimension == 300
         assert embedder.name == "spacy:fake_model"
 
+    @pytest.mark.tier2
     def test_openai_embedder(self):
         """Verify OpenAIEmbedder client interactions, models, and dimensions."""
 
@@ -443,6 +457,7 @@ class TestMemoryEmbedders:
         embedder_failing = OpenAIEmbedder(FakeFailingClient(), model="text-embedding-3-small")
         assert embedder_failing.embed("test") is None
 
+    @pytest.mark.tier2
     def test_openai_embedder_custom_model_dimension(self):
         """Non-catalog models (e.g. local omlx/LM Studio servers) work with an explicit dimension."""
         embedder = OpenAIEmbedder(model="Qwen3-Embedding-0.6B-8bit", dimension=1024)
@@ -461,6 +476,7 @@ class TestMemoryEmbedders:
         with pytest.raises(ValueError, match="positive"):
             OpenAIEmbedder(model="some-unknown-model", dimension=0)
 
+    @pytest.mark.tier2
     def test_create_embedder_factory(self):
         """Verify create_embedder instantiates correct classes."""
         assert isinstance(create_embedder("none"), NullEmbedder)
@@ -488,6 +504,7 @@ class TestMemoryEmbedders:
 class TestMemoryViewerScreenIntegration:
     """Consolidated test cases for MemoryViewerScreen."""
 
+    @pytest.mark.tier2
     def test_memory_viewer_screen_lifecycle_and_bindings(self):
         """Verify screen instantiation, hotkey bindings, and push screen actions."""
         session_mock = MagicMock()
@@ -525,6 +542,7 @@ class TestMemoryViewerScreenIntegration:
 class TestProjectMemorySystem:
     """Consolidated tests for project ID, hashing, FileEntry, ProjectPrimer, change detection, and IO."""
 
+    @pytest.mark.tier2
     def test_project_id_generation(self, tmp_path):
         """Verify project ID generation for git and non-git projects."""
         # Case 1: Git repo HTTPS
@@ -545,6 +563,7 @@ class TestProjectMemorySystem:
         assert project_id_nongit.startswith("anon:")
         assert len(project_id_nongit) == 17
 
+    @pytest.mark.tier2
     def test_file_hashing_and_entry(self, tmp_path):
         """Verify file hashing and FileEntry initialization."""
         test_file = tmp_path / "test.txt"
@@ -570,6 +589,7 @@ class TestProjectMemorySystem:
         )
         assert entry_fields.language == "python"
 
+    @pytest.mark.tier2
     def test_project_primer_operations(self, tmp_path):
         """Verify ProjectPrimer field serialization and change detection."""
         primer = ProjectPrimer(project_id="test_project", project_root=str(tmp_path))
@@ -609,6 +629,7 @@ class TestProjectMemorySystem:
         primer.remove_file("main.py")
         assert len(primer.key_files) == 1
 
+    @pytest.mark.tier2
     def test_from_dict_does_not_mutate_input(self, tmp_path):
         """from_dict must not mutate the caller's dict (no destructive pop)."""
         data = {
@@ -633,6 +654,7 @@ class TestProjectMemorySystem:
         ProjectPrimer.from_dict(data_with_stale)
         assert data_with_stale == before
 
+    @pytest.mark.tier2
     def test_project_root_detection(self, tmp_path, monkeypatch):
         """Verify project root detection logic."""
         git_dir = tmp_path / "subdir" / ".git"
@@ -642,6 +664,7 @@ class TestProjectMemorySystem:
         monkeypatch.chdir(tmp_path)
         assert detect_project_root() == tmp_path
 
+    @pytest.mark.tier2
     def test_primer_io_lifecycle(self, tmp_path):
         """Verify saving, loading, listing, and deleting primers."""
         import dendrophis.memory.project as project_module
@@ -679,6 +702,7 @@ class TestProjectMemorySystem:
 # arithmetic and silently degrade to the "unknown" defaults.
 
 
+@pytest.mark.tier2
 def test_recency_score_accepts_tz_aware_timestamps():
     from datetime import datetime, timedelta, timezone
 
@@ -693,6 +717,7 @@ def test_recency_score_accepts_tz_aware_timestamps():
     assert MemorySearcher._recency_score("not-a-date") == 0.5
 
 
+@pytest.mark.tier2
 def test_humanize_time_accepts_tz_aware_timestamps():
     from datetime import datetime, timedelta, timezone
 
@@ -709,11 +734,13 @@ def test_humanize_time_accepts_tz_aware_timestamps():
 class TestSearchSemantic:
     """MemorySearcher.search_semantic - pure cosine over stored vectors."""
 
+    @pytest.mark.tier2
     def test_returns_none_without_embedder(self, store):
         """NullEmbedder -> None (signal that embeddings are unavailable, not 'no matches')."""
         store.save_memory(content="anything")
         assert MemorySearcher(store).search_semantic("anything") is None
 
+    @pytest.mark.tier2
     def test_cosine_ranking_method_and_min_score(self, tmp_path):
         embedder = StaticEmbedder(
             {
@@ -741,6 +768,7 @@ class TestSearchSemantic:
         assert all(result.score >= 0.5 for result in filtered)
         assert all(result.memory.content != "quantum entanglement" for result in filtered)
 
+    @pytest.mark.tier2
     def test_skips_entries_without_vectors(self, tmp_path):
         embedder = StaticEmbedder({"query": [1.0, 0.0, 0.0], "vec memory": [1.0, 0.0, 0.0]})
         store = MemoryStore(str(tmp_path / "mixed.db"), embedder=embedder)
@@ -753,6 +781,7 @@ class TestSearchSemantic:
         assert results is not None
         assert [result.memory.content for result in results] == ["vec memory"]
 
+    @pytest.mark.tier2
     def test_project_ids_scoping(self, tmp_path):
         embedder = StaticEmbedder({"query": [1.0, 0.0, 0.0], "a memory": [1.0, 0.0, 0.0], "b memory": [1.0, 0.0, 0.0]})
         store = MemoryStore(str(tmp_path / "scoped.db"), embedder=embedder)
@@ -772,6 +801,7 @@ class TestAssociationSemantic:
         generator._turns_since_last = 0
         generator._next_trigger = 1
 
+    @pytest.mark.tier2
     def test_semantic_match_without_keyword_overlap(self, tmp_path):
         from dendrophis.memory.association import MemoryAssociationGenerator
 
@@ -795,6 +825,7 @@ class TestAssociationSemantic:
         assert event.memory_content == "sailing dinghy purchase decision"
         assert event.relevance_score == pytest.approx(1.0)
 
+    @pytest.mark.tier2
     def test_weak_tier_for_moderate_cosine(self, tmp_path):
         from dendrophis.memory.association import MemoryAssociationGenerator
 
@@ -813,6 +844,7 @@ class TestAssociationSemantic:
         assert event.confidence == "weak"
         assert event.memory_content == "some memory"
 
+    @pytest.mark.tier2
     def test_below_weak_threshold_goes_random(self, tmp_path):
         from dendrophis.memory.association import MemoryAssociationGenerator
 
@@ -827,6 +859,7 @@ class TestAssociationSemantic:
         assert event.confidence == "random"  # cosine 0.0 < weak floor -> mind wanders
         assert event.memory_content == "some memory"
 
+    @pytest.mark.tier2
     def test_keyword_fallback_when_embedder_unavailable(self, tmp_path):
         from dendrophis.memory.association import MemoryAssociationGenerator
 
@@ -844,6 +877,7 @@ class TestAssociationSemantic:
 class TestOpenAIEmbedderFailureSignal:
     """A broken embedder must be visible: one warning per outage, not silent debug."""
 
+    @pytest.mark.tier2
     def test_warns_once_per_outage_and_resets_on_success(self, caplog):
         class FakeFailingClient:
             def embeddings(self):
@@ -887,6 +921,7 @@ class TestOpenAIEmbedderFailureSignal:
 class TestMemoryStoreStabilityRegressions:
     """Regression tests for memory summaries, thread-safe close, prefix score, and search hygiene."""
 
+    @pytest.mark.tier2
     def test_summary_preserved_across_update_get_list_and_search(self, store):
         entry = store.save_memory(content="Detailed architecture note about SQLite WAL locking.", project_id="proj1")
         updated = store.update_memory(entry.id, summary="SQLite WAL locking summary")
@@ -906,6 +941,7 @@ class TestMemoryStoreStabilityRegressions:
         assert len(results) == 1
         assert results[0].memory.summary == "SQLite WAL locking summary"
 
+    @pytest.mark.tier2
     def test_close_invalidates_other_thread_cached_connection(self, tmp_path):
         import threading
 
@@ -937,6 +973,7 @@ class TestMemoryStoreStabilityRegressions:
 
         assert worker_errors == []
 
+    @pytest.mark.tier2
     def test_increment_score_resolves_unique_prefix(self, store):
         entry = store.save_memory(content="prefix score target")
         store.increment_score(entry.id[:8], amount=2.5)
@@ -944,6 +981,7 @@ class TestMemoryStoreStabilityRegressions:
         assert refreshed is not None
         assert refreshed.score == 2.5
 
+    @pytest.mark.tier2
     def test_search_skips_corrupt_and_non_finite_embedding_blobs(self, tmp_path):
         embedder = StaticEmbedder({"alpha": [1.0, 0.0, 0.0], "alpha valid entry": [1.0, 0.0, 0.0]})
         store = MemoryStore(str(tmp_path / "corrupt_blob.db"), embedder=embedder)
@@ -965,6 +1003,7 @@ class TestMemoryStoreStabilityRegressions:
         assert semantic_results is not None
         assert [result.memory.id for result in semantic_results] == [good_entry.id]
 
+    @pytest.mark.tier2
     def test_autocomplete_tags_escapes_like_wildcards(self, store):
         store.save_memory(content="memory one", tags=["foo_bar", "fooXbar", "percent%tag", "plain"])
         searcher = MemorySearcher(store)
@@ -975,6 +1014,7 @@ class TestMemoryStoreStabilityRegressions:
         percent_matches = [tag_name for tag_name, _count in searcher.autocomplete_tags("percent%")]
         assert percent_matches == ["percent%tag"]
 
+    @pytest.mark.tier2
     def test_project_primer_verify_preserves_staleness_across_calls_and_reload(self, tmp_path):
         """Repeated verify_files() calls or reload must keep changed files stale until mark_fresh()."""
         from dendrophis.memory import project as project_module
@@ -1015,6 +1055,7 @@ class TestMemoryStoreStabilityRegressions:
         finally:
             project_module._PRIMER_DIR = original_dir
 
+    @pytest.mark.tier2
     def test_searcher_cache_does_not_thrash_across_threads_and_detects_external_writes(self, tmp_path):
         """Separate thread-local connections must share cache without thrashing and still
         invalidate when an external SQLite connection modifies the database."""

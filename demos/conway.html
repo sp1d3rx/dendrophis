@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Conway's Game of Life</title>
+<style>
+  :root {
+    --bg: #111418;
+    --panel: #1b2027;
+    --accent: #4caf7d;
+    --text: #d7dde4;
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 20px;
+  }
+  h1 { font-size: 1.2rem; margin: 0; font-weight: 600; }
+  canvas {
+    background: #0b0d10;
+    border: 1px solid #2a313a;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    background: var(--panel);
+    padding: 10px 14px;
+    border-radius: 6px;
+  }
+  button {
+    background: #262d36;
+    color: var(--text);
+    border: 1px solid #38414d;
+    border-radius: 4px;
+    padding: 6px 14px;
+    cursor: pointer;
+    font-size: 0.9rem;
+  }
+  button:hover { background: #303945; }
+  button.active { background: var(--accent); color: #0b0d10; border-color: var(--accent); }
+  label { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; }
+  #generation { font-variant-numeric: tabular-nums; min-width: 10ch; }
+</style>
+</head>
+<body>
+<h1>Conway's Game of Life &mdash; B3/S23, toroidal</h1>
+<canvas id="board" width="720" height="360"></canvas>
+<div class="controls">
+  <button id="playPause">Play</button>
+  <button id="step">Step</button>
+  <button id="randomize">Randomize</button>
+  <label>Speed
+    <input type="range" id="speed" min="1" max="60" value="10">
+    <span id="speedLabel">10 gen/s</span>
+  </label>
+  <span id="generation">Gen: 0</span>
+</div>
+<script>
+"use strict";
+
+const COLS = 120;
+const ROWS = 60;
+const CELL = 6; // pixels per cell
+
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+canvas.width = COLS * CELL;
+canvas.height = ROWS * CELL;
+
+const playPauseButton = document.getElementById("playPause");
+const stepButton = document.getElementById("step");
+const randomizeButton = document.getElementById("randomize");
+const speedSlider = document.getElementById("speed");
+const speedLabel = document.getElementById("speedLabel");
+const generationLabel = document.getElementById("generation");
+
+let cells = new Uint8Array(COLS * ROWS);
+let generation = 0;
+let running = false;
+let generationsPerSecond = Number(speedSlider.value);
+let lastStepTime = 0;
+
+function index(column, row) {
+  return row * COLS + column;
+}
+
+function wrapColumn(column) {
+  return (column + COLS) % COLS;
+}
+
+function wrapRow(row) {
+  return (row + ROWS) % ROWS;
+}
+
+function countLiveNeighbors(column, row) {
+  let count = 0;
+  for (let rowOffset = -1; rowOffset <= 1; rowOffset++) {
+    for (let columnOffset = -1; columnOffset <= 1; columnOffset++) {
+      if (rowOffset === 0 && columnOffset === 0) continue;
+      const neighborColumn = wrapColumn(column + columnOffset);
+      const neighborRow = wrapRow(row + rowOffset);
+      count += cells[index(neighborColumn, neighborRow)];
+    }
+  }
+  return count;
+}
+
+function step() {
+  const next = new Uint8Array(COLS * ROWS);
+  for (let row = 0; row < ROWS; row++) {
+    for (let column = 0; column < COLS; column++) {
+      const isAlive = cells[index(column, row)] === 1;
+      const neighborCount = countLiveNeighbors(column, row);
+      next[index(column, row)] = (isAlive && (neighborCount === 2 || neighborCount === 3))
+        || (!isAlive && neighborCount === 3) ? 1 : 0;
+    }
+  }
+  cells = next;
+  generation++;
+  generationLabel.textContent = "Gen: " + generation;
+}
+
+function randomize() {
+  for (let row = 0; row < ROWS; row++) {
+    for (let column = 0; column < COLS; column++) {
+      cells[index(column, row)] = Math.random() < 0.25 ? 1 : 0;
+    }
+  }
+  generation = 0;
+  generationLabel.textContent = "Gen: " + generation;
+}
+
+function setRunning(shouldRun) {
+  running = shouldRun;
+  playPauseButton.textContent = running ? "Pause" : "Play";
+  playPauseButton.classList.toggle("active", running);
+  if (running) lastStepTime = performance.now();
+}
+
+function toggleCellAt(event) {
+  const rect = canvas.getBoundingClientRect();
+  const column = Math.floor((event.clientX - rect.left) / CELL);
+  const row = Math.floor((event.clientY - rect.top) / CELL);
+  if (column < 0 || column >= COLS || row < 0 || row >= ROWS) return;
+  const cellIndex = index(column, row);
+  cells[cellIndex] = cells[cellIndex] === 1 ? 0 : 1;
+  draw();
+}
+
+function draw() {
+  ctx.fillStyle = "#0b0d10";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#4caf7d";
+  for (let row = 0; row < ROWS; row++) {
+    for (let column = 0; column < COLS; column++) {
+      if (cells[index(column, row)] === 1) {
+        ctx.fillRect(column * CELL, row * CELL, CELL - 1, CELL - 1);
+      }
+    }
+  }
+}
+
+function animationFrame(timestamp) {
+  if (running) {
+    const intervalMs = 1000 / generationsPerSecond;
+    if (timestamp - lastStepTime >= intervalMs) {
+      step();
+      draw();
+      lastStepTime = timestamp;
+    }
+  }
+  requestAnimationFrame(animationFrame);
+}
+
+playPauseButton.addEventListener("click", () => setRunning(!running));
+stepButton.addEventListener("click", () => {
+  setRunning(false);
+  step();
+  draw();
+});
+randomizeButton.addEventListener("click", () => {
+  randomize();
+  draw();
+});
+speedSlider.addEventListener("input", () => {
+  generationsPerSecond = Number(speedSlider.value);
+  speedLabel.textContent = generationsPerSecond + " gen/s";
+});
+canvas.addEventListener("click", toggleCellAt);
+
+randomize();
+draw();
+requestAnimationFrame(animationFrame);
+</script>
+</body>
+</html>

@@ -11,8 +11,7 @@ except ImportError:
 
 pytestmark = [
     pytest.mark.skipif(respx is None, reason="respx is required for mock http client error tests"),
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_llm,
 ]
@@ -23,6 +22,7 @@ from dendrophis.llm.client import LLMClient
 
 
 @pytest.mark.anyio
+@pytest.mark.tier1
 async def test_client_handles_openai_error_payload() -> None:
     """Test that LLMClient extracts standard OpenAI error messages on non-200 status codes."""
     config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
@@ -53,6 +53,7 @@ async def test_client_handles_openai_error_payload() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.tier2
 async def test_client_handles_generic_detail_error_payload() -> None:
     """Test that LLMClient extracts detail fields from error responses."""
     config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
@@ -76,6 +77,7 @@ async def test_client_handles_generic_detail_error_payload() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.tier2
 async def test_client_handles_raw_text_error_response() -> None:
     """Test that LLMClient falls back to raw response text when json parsing fails."""
     config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
@@ -97,6 +99,7 @@ async def test_client_handles_raw_text_error_response() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.tier1
 async def test_client_prevents_silent_empty_completion() -> None:
     """Test that LLMClient yields an ErrorEvent when the completion stream returns absolutely nothing."""
     config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
@@ -121,6 +124,7 @@ async def test_client_prevents_silent_empty_completion() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.tier2
 async def test_client_flushes_buffered_tool_call_and_pending_text_on_eof() -> None:
     """SSE streams that close without finish_reason or [DONE] must flush buffered tool calls and pending text."""
     import json
@@ -168,6 +172,7 @@ async def test_client_flushes_buffered_tool_call_and_pending_text_on_eof() -> No
     assert turn_results[0].tool_calls[0].arguments == '{"path": "a.py"}'
 
 
+@pytest.mark.tier2
 def test_coalesce_consecutive_messages_does_not_mutate_caller_tool_calls() -> None:
     """Coalescing consecutive assistant turns must not mutate the input messages' tool_calls lists."""
     config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key")
@@ -186,6 +191,7 @@ def test_coalesce_consecutive_messages_does_not_mutate_caller_tool_calls() -> No
     assert len(first_calls) == 1
 
 
+@pytest.mark.tier2
 def test_build_payload_responses_api_with_xml_tools_injects_into_input() -> None:
     """OpenRouter Responses API with tool_mode='xml' must inject tools into input, not a stray messages key."""
     config = LLMConfig(
@@ -212,6 +218,7 @@ def test_build_payload_responses_api_with_xml_tools_injects_into_input() -> None
     assert "<tools>" in payload["input"][0]["content"][0]["text"]
 
 
+@pytest.mark.tier2
 def test_deepinfra_xml_tool_mode_does_not_leave_orphaned_tool_messages() -> None:
     """When use_xml_tools strips tool_calls on DeepInfra, paired role='tool' messages must not be left orphaned."""
     config = LLMConfig(

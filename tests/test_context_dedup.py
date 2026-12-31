@@ -6,12 +6,12 @@ from dendrophis.config.schema import DendrophisConfig
 from dendrophis.context.manager import ContextManager, _normalized_dedup_path
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_context,
 ]
 
 
+@pytest.mark.tier1
 def test_context_manager_file_deduplication() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -46,6 +46,7 @@ def test_context_manager_file_deduplication() -> None:
     assert "print('hello world')" in context.messages[-1]["content"]
 
 
+@pytest.mark.tier2
 def test_context_manager_invalidates_read_hash_on_file_mutation() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -62,6 +63,7 @@ def test_context_manager_invalidates_read_hash_on_file_mutation() -> None:
     assert "score = 1" in last_message["content"]
 
 
+@pytest.mark.tier1
 def test_context_manager_capping() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -81,6 +83,7 @@ def test_context_manager_capping() -> None:
     assert _normalized_dedup_path("file_501.py") in context._read_file_hashes
 
 
+@pytest.mark.tier2
 def test_read_dedup_path_spelling_variants_share_one_hash() -> None:
     """A read under './x.py' and one under the absolute path of x.py dedup together."""
     import os
@@ -100,6 +103,7 @@ def test_read_dedup_path_spelling_variants_share_one_hash() -> None:
     assert json.loads(context.messages[-1]["content"])["status"] == "unchanged_since_last_read"
 
 
+@pytest.mark.tier2
 def test_mutation_invalidates_read_hash_via_relative_path() -> None:
     """An edit issued as './x.py' invalidates the hash stored under 'x.py'."""
     config = DendrophisConfig()
@@ -113,6 +117,7 @@ def test_mutation_invalidates_read_hash_via_relative_path() -> None:
     assert "score = 1" in context.messages[-1]["content"]
 
 
+@pytest.mark.tier1
 def test_insert_system_after_prompt_rebases_indexes() -> None:
     """Insertion at index 1 must not leave stale positional indexes behind."""
     config = DendrophisConfig()
@@ -127,6 +132,7 @@ def test_insert_system_after_prompt_rebases_indexes() -> None:
     assert context.messages[context._turn_to_index[1]]["role"] == "user"
 
 
+@pytest.mark.tier2
 def test_remove_messages_with_prefix_rebases_indexes() -> None:
     """Prefix removal shifts later positions up and rebuilds the turn map."""
     config = DendrophisConfig()
@@ -144,6 +150,7 @@ def test_remove_messages_with_prefix_rebases_indexes() -> None:
     assert [context._turn_to_index[turn] for turn in (1, 2)] == user_indexes
 
 
+@pytest.mark.tier2
 def test_replace_last_assistant_skips_tool_call_turns() -> None:
     """An assistant turn with tool_calls is never overridden (pairing invariant)."""
     config = DendrophisConfig()
@@ -160,6 +167,7 @@ def test_replace_last_assistant_skips_tool_call_turns() -> None:
     assert context.messages[-1]["tool_calls"] is not None
 
 
+@pytest.mark.tier2
 def test_merge_last_turns_skips_empty_merge() -> None:
     """Two empty assistant turns must not merge into an empty assistant message."""
     config = DendrophisConfig()
@@ -175,6 +183,7 @@ def test_merge_last_turns_skips_empty_merge() -> None:
     assert len(context.messages) == before
 
 
+@pytest.mark.tier2
 def test_merge_last_turns_collapses_nudge() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -200,6 +209,7 @@ def test_merge_last_turns_collapses_nudge() -> None:
     assert "I'll read the file now." in merged["content"]
 
 
+@pytest.mark.tier2
 def test_merge_last_turns_keeps_tool_calls_from_post_nudge_turn() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -222,6 +232,7 @@ def test_merge_last_turns_keeps_tool_calls_from_post_nudge_turn() -> None:
     assert "Let me read the file first." in merged["content"]
 
 
+@pytest.mark.tier2
 def test_merge_last_turns_noop_without_nudge() -> None:
     config = DendrophisConfig()
     context = ContextManager(config=config)
@@ -235,6 +246,7 @@ def test_merge_last_turns_noop_without_nudge() -> None:
     assert len(context.messages) == before
 
 
+@pytest.mark.tier2
 def test_tool_policy_sets_populated_from_base_tool_metadata() -> None:
     """Dedup-policy name sets derive from BaseTool class metadata, not hardcoded tuples."""
     from dendrophis.context import manager as context_manager
@@ -257,6 +269,7 @@ def test_tool_policy_sets_populated_from_base_tool_metadata() -> None:
     )
 
 
+@pytest.mark.tier2
 def test_remove_messages_with_prefix_invalidates_removed_file_block() -> None:
     """Removing a message that owns a tracked FileBlock must unmark it rather than pointing at a neighbor."""
     config = DendrophisConfig()
@@ -275,6 +288,7 @@ def test_remove_messages_with_prefix_invalidates_removed_file_block() -> None:
     assert "target.py" not in context.get_file_tracker().list_cached_files()
 
 
+@pytest.mark.tier2
 def test_context_manager_pop_cache_control_append_turn_and_intervening_system_merge() -> None:
     """pop_last_user ignores cache_control mismatch, append_file records post-increment turn,
     update_file_caches/invalidate_file_cache tolerate None indexes, and merge_last_turns

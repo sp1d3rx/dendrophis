@@ -199,7 +199,18 @@ class Session:
                 config=self.config,
             )
             self._subagent_bootstrapper.initialize()
-        self._subagent_bootstrapper.set_result_handler(lambda message: self.context.append_system(message))
+        self._subagent_bootstrapper.set_result_handler(self._deliver_background_result)
+
+    def _deliver_background_result(self, message: str) -> None:
+        """Route a background subagent result through the orchestrator.
+
+        The orchestrator injects the system message and fires a completion
+        turn when idle; without one, fall back to plain context injection.
+        """
+        if self._chat is not None:
+            self._chat.deliver_background_result(message)
+            return
+        self.context.append_system(message)
 
     @property
     def memory_store(self) -> MemoryStore | None:

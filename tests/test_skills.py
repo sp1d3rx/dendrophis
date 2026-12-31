@@ -12,8 +12,7 @@ from dendrophis.skills.manager import (
 )
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_skills,
+        pytest.mark.subsystem_skills,
 ]
 
 
@@ -26,6 +25,7 @@ def _write_skill(skills_dir: Path, filename: str, content: str) -> None:
     (skills_dir / filename).write_text(content, encoding="utf-8")
 
 
+@pytest.mark.tier1
 def test_load_skill_with_alias(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -43,6 +43,7 @@ def test_load_skill_with_alias(skills_dir: Path) -> None:
     assert manager.is_active("py-style")
 
 
+@pytest.mark.tier2
 def test_activate_by_name_still_works(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -56,6 +57,7 @@ def test_activate_by_name_still_works(skills_dir: Path) -> None:
     assert manager.is_active("caveman")
 
 
+@pytest.mark.tier2
 def test_unknown_command_returns_false(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -69,6 +71,7 @@ def test_unknown_command_returns_false(skills_dir: Path) -> None:
     assert not manager.is_active("caveman")
 
 
+@pytest.mark.tier2
 def test_parse_folded_yaml_description(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -91,6 +94,7 @@ def test_parse_folded_yaml_description(skills_dir: Path) -> None:
     assert "Terse rules." in instructions
 
 
+@pytest.mark.tier2
 def test_deactivate_skill(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -107,6 +111,7 @@ def test_deactivate_skill(skills_dir: Path) -> None:
     assert manager.get_instructions() == ""
 
 
+@pytest.mark.tier2
 def test_scripts_dir_placeholder_expanded(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -120,6 +125,7 @@ def test_scripts_dir_placeholder_expanded(skills_dir: Path) -> None:
     assert f"python3 {expected}/seo/onpage_review.py" in manager.get_instructions()
 
 
+@pytest.mark.tier1
 def test_ensure_user_skills_dir_seeds_bundled_skills(tmp_path: Path) -> None:
     dest = tmp_path / "skills"
     result = ensure_user_skills_dir(dest)
@@ -130,6 +136,7 @@ def test_ensure_user_skills_dir_seeds_bundled_skills(tmp_path: Path) -> None:
     assert {p.name for p in dest.glob("*.md")} == bundled_names
 
 
+@pytest.mark.tier2
 def test_ensure_user_skills_dir_leaves_existing_dir_untouched(tmp_path: Path) -> None:
     dest = tmp_path / "skills"
     dest.mkdir()
@@ -141,6 +148,7 @@ def test_ensure_user_skills_dir_leaves_existing_dir_untouched(tmp_path: Path) ->
     assert [path.name for path in dest.glob("*.md")] == ["my-skill.md"]
 
 
+@pytest.mark.tier2
 def test_reload_clears_deleted_skills_and_skips_unreadable_files(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,
@@ -166,6 +174,7 @@ def test_reload_clears_deleted_skills_and_skips_unreadable_files(skills_dir: Pat
     assert manager.get_skill("remove-alias") is None
 
 
+@pytest.mark.tier2
 def test_get_instructions_preserves_body_when_frontmatter_contains_dashes(skills_dir: Path) -> None:
     _write_skill(
         skills_dir,

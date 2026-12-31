@@ -31,8 +31,7 @@ from dendrophis.ui.widgets.chat_view import ChatView
 from dendrophis.ui.widgets.input_bar import FileAutocomplete, InputBar
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_config,
+        pytest.mark.subsystem_config,
     pytest.mark.subsystem_events,
     pytest.mark.subsystem_ui,
 ]
@@ -101,6 +100,7 @@ def _suppress_startup_hint(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_interrupt_stops_watchdog_and_tool_call_timers() -> None:
     """Pressing Escape (action_interrupt) must stop the silence watchdog and tool timers."""
     event_bus = EventBus()
@@ -132,6 +132,7 @@ async def test_interrupt_stops_watchdog_and_tool_call_timers() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_confirmation_cancelled_before_deferred_push_does_not_open_zombie_modal() -> None:
     """A confirmation cancelled before call_later runs must never push a zombie modal."""
     event_bus = EventBus()
@@ -161,6 +162,7 @@ async def test_confirmation_cancelled_before_deferred_push_does_not_open_zombie_
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_autocomplete_select_with_trailing_newline_does_not_raise_index_error() -> None:
     """Selecting autocomplete when InputBar text ends in a newline must not crash with IndexError."""
     event_bus = EventBus()
@@ -188,6 +190,7 @@ async def test_autocomplete_select_with_trailing_newline_does_not_raise_index_er
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_process_input_handles_unreadable_at_file_gracefully(tmp_path: Path) -> None:
     """Missing/unreadable @file paths must show a chat error instead of crashing _process_input."""
     event_bus = EventBus()
@@ -213,6 +216,7 @@ async def test_process_input_handles_unreadable_at_file_gracefully(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_model_switcher_dismiss_during_fetch_does_not_crash() -> None:
     """Dismissing ModelSwitcherScreen while fetch_models is in flight must not raise NoMatches."""
     fetch_gate = asyncio.Event()
@@ -235,6 +239,7 @@ async def test_model_switcher_dismiss_during_fetch_does_not_crash() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_session_picker_preserves_search_query_after_async_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -294,6 +299,7 @@ async def test_session_picker_preserves_search_query_after_async_scan(
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_memory_viewer_error_after_dismiss_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failing background gather after MemoryViewerScreen dismiss must not raise NoMatches."""
     fail_gate = asyncio.Event()
@@ -318,6 +324,7 @@ async def test_memory_viewer_error_after_dismiss_does_not_crash(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_primer_screen_save_error_keeps_screen_open() -> None:
     """If saving exclude patterns fails, PrimerScreen must stay open so the error is visible."""
     session = _StubSession()
@@ -341,6 +348,7 @@ async def test_primer_screen_save_error_keeps_screen_open() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_retry_status_handles_bracketed_error_messages_without_markup_error() -> None:
     """RetryStatus must render bracketed error strings like '[429]' literally."""
     widget = RetryStatus("HTTP [429] [/red] rate limit [Errno 54]", delay=1.0)
@@ -354,6 +362,7 @@ async def test_retry_status_handles_bracketed_error_messages_without_markup_erro
         assert "[/red]" in rendered
 
 
+@pytest.mark.tier1
 def test_app_defers_session_load_until_push_main_screen() -> None:
     """--resume with missing API key must defer session load until MainScreen is pushed."""
     from dendrophis.ui.app import DendrophisApp

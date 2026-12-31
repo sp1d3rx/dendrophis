@@ -15,8 +15,7 @@ from dendrophis.subagents.handlers.scout import ScoutHandler
 from dendrophis.subagents.messages import SubagentRequest
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_subagents,
+        pytest.mark.subsystem_subagents,
 ]
 
 
@@ -96,6 +95,7 @@ def _make_query_request(manifest: str, project_root: Path, query: str = "fix par
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_colgrep_absent_keeps_prompt_byte_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     which_calls: list[str] = []
 
@@ -118,6 +118,7 @@ async def test_colgrep_absent_keeps_prompt_byte_identical(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier1
 async def test_colgrep_narrows_large_manifest_and_injects_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -178,6 +179,7 @@ async def test_colgrep_narrows_large_manifest_and_injects_evidence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_colgrep_keeps_full_manifest_when_small_or_zero_overlap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -212,6 +214,7 @@ async def test_colgrep_keeps_full_manifest_when_small_or_zero_overlap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_colgrep_timeout_kills_process_falls_back_and_spawns_single_flight_init(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -255,6 +258,7 @@ async def test_colgrep_timeout_kills_process_falls_back_and_spawns_single_flight
     "fake_mode",
     ["nonzero_exit", "malformed_json", "empty_list", "os_error"],
 )
+@pytest.mark.tier2
 async def test_colgrep_failures_fall_back_silently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_mode: str
 ) -> None:
@@ -282,6 +286,7 @@ async def test_colgrep_failures_fall_back_silently(
 
 
 @pytest.mark.asyncio
+@pytest.mark.tier2
 async def test_colgrep_query_starting_with_dash_uses_double_dash_separator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

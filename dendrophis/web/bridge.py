@@ -7,11 +7,13 @@ import contextlib
 import json
 import logging
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from dendrophis import client_errors
 from dendrophis.events.bus import EventBus
 from dendrophis.events.types import (
     AppendApprovalEvent,
@@ -128,6 +130,10 @@ logger = logging.getLogger(__name__)
 # the web tests monkeypatch on this module — keep them here.
 _SEND_TIMEOUT_S = 10.0
 _CLIENT_QUEUE_MAX = 512
+# Exact-repeat suppression window for inbound chat messages: the same text
+# arriving twice within this many seconds is treated as a duplicate delivery
+# and not re-published to the session.
+_CHAT_DEDUPE_WINDOW_S = 5.0
 
 
 class EventBridge:
@@ -184,6 +190,9 @@ class EventBridge:
             resolve_target_loop_locked=self._resolve_target_loop_locked,
         )
         self._approvals = ApprovalRegistry(self._state_lock)
+        # Last inbound chat text + monotonic receive time for duplicate suppression.
+        self._last_chat_text = ""
+        self._last_chat_at = 0.0
         self._filesystem = FilesystemTracker(self._state_lock)
         # One frozen bundle of the services the extracted handler functions
         # need (bridge.py split, Phase A steps 3-4); handlers never touch the
@@ -547,12 +556,15 @@ class EventBridge:
         if chat_history_payload is not None:
             # Chat-level thought logs (user/assistant/thought) are fully
             # represented by the CHAT_HISTORY replay; re-sending them would
-            # render every message twice on reconnect.
+            # render every message twice on reconnect. APPROVAL entries are
+            # likewise dropped: the replay has no position info for them, so
+            # replaying them would pile every approval card at the bottom.
             _chat_level_thoughts = {"user", "assistant", "thought"}
             tail_history = [
                 entry
                 for entry in tail_history
-                if not (
+                if entry.get("type") != "APPROVAL"
+                and not (
                     entry.get("type") == "THOUGHT_LOG" and entry.get("payload", {}).get("level") in _chat_level_thoughts
                 )
             ]
@@ -606,6 +618,16 @@ class EventBridge:
         cleaned_images = tuple(image_uri for image_uri in (images or ()) if isinstance(image_uri, str) and image_uri)
         if self.event_bus is None or (not stripped_text and not cleaned_images):
             return False
+        now_monotonic = time.monotonic()
+        if (
+            stripped_text
+            and stripped_text == self._last_chat_text
+            and now_monotonic - self._last_chat_at < _CHAT_DEDUPE_WINDOW_S
+        ):
+            logger.debug("Suppressed duplicate chat message within %.1fs window", _CHAT_DEDUPE_WINDOW_S)
+            return True
+        self._last_chat_text = stripped_text
+        self._last_chat_at = now_monotonic
         self.event_bus.publish(SendMessageRequest(text=stripped_text, images=cleaned_images))
         return True
 
@@ -815,6 +837,15 @@ class EventBridge:
                 self._send_error(websocket, approval_error)
         elif message_type == "clear":
             self.clear_screen()
+        elif message_type == "client_error":
+            client_errors.record_client_error(
+                str(payload.get("message", "")),
+                source=str(payload.get("source", "")),
+                line=int(payload.get("line", 0) or 0),
+                column=int(payload.get("column", 0) or 0),
+                stack=str(payload.get("stack", "")),
+                kind=str(payload.get("kind", "error")),
+            )
         elif message_type == "session_switch":
             if not self.switch_session(str(payload.get("path", ""))):
                 self._send_error(websocket, "Session switch unavailable or path missing.")
@@ -1151,6 +1182,9 @@ class EventBridge:
 
     def _handle_compaction_completed(self, event: CompactionCompletedEvent) -> None:
         session_handlers.handle_compaction_completed(self._handler_context, event)
+        # Advance the pending user message's delivery ticks (compaction emits
+        # no assistant thought log, so the blue "responded" check never fires).
+        self.broadcast("THOUGHT_LOG", {"text": "", "level": "info", "phase": "turn_complete"})
 
     def _handle_compaction_failed(self, event: CompactionFailedEvent) -> None:
         session_handlers.handle_compaction_failed(self._handler_context, event)

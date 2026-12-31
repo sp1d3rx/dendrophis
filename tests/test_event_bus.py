@@ -12,8 +12,7 @@ import pytest
 from dendrophis.events import EventBus
 
 pytestmark = [
-    pytest.mark.tier1,
-    pytest.mark.subsystem_events,
+        pytest.mark.subsystem_events,
 ]
 
 
@@ -24,6 +23,7 @@ class DummyEvent:
     value: int
 
 
+@pytest.mark.tier1
 def test_basic_publish_subscribe():
     """Test basic publish/subscribe functionality."""
     bus = EventBus()
@@ -47,6 +47,7 @@ def test_basic_publish_subscribe():
     print("✓ Basic publish/subscribe test passed")
 
 
+@pytest.mark.tier2
 def test_multiple_subscribers():
     """Test multiple subscribers to same event."""
     bus = EventBus()
@@ -71,6 +72,7 @@ def test_multiple_subscribers():
     print("✓ Multiple subscribers test passed")
 
 
+@pytest.mark.tier1
 async def test_async_handler():
     """Test async event handlers."""
     bus = EventBus()
@@ -93,6 +95,7 @@ async def test_async_handler():
     print("✓ Async handler test passed")
 
 
+@pytest.mark.tier2
 def test_inheritance():
     """Test that base class subscribers receive derived events."""
     bus = EventBus()
@@ -128,6 +131,7 @@ def test_inheritance():
     print("✓ Inheritance test passed")
 
 
+@pytest.mark.tier1
 def test_thread_safety():
     """Test thread-safe publishing."""
     import threading
@@ -160,6 +164,7 @@ def test_thread_safety():
     print("✓ Thread safety test passed")
 
 
+@pytest.mark.tier2
 def test_on_decorator_type_inference():
     """Test that @on decorator correctly infers event types from signature annotations."""
     from dendrophis.events import EventBus
@@ -175,6 +180,7 @@ def test_on_decorator_type_inference():
     assert handlers == [handle_dummy]
 
 
+@pytest.mark.tier2
 def test_on_decorator_with_priority():
     """Test that @on decorator respects priority when registered."""
     from dendrophis.events import EventBus
@@ -194,6 +200,7 @@ def test_on_decorator_with_priority():
     assert handlers == [handle_dummy_high_priority, handle_dummy_low_priority]
 
 
+@pytest.mark.tier2
 def test_subscription_context_manager():
     """Test using subscribe as a context manager for automatic cleanup."""
     from dendrophis.events import EventBus
@@ -209,6 +216,7 @@ def test_subscription_context_manager():
     assert len(bus._sorted_handlers(DummyEvent)) == 0
 
 
+@pytest.mark.tier2
 def test_subscription_group():
     """Test that SubscriptionGroup aggregates subscriptions and cleans up correctly."""
     from dendrophis.events import EventBus
@@ -229,6 +237,7 @@ def test_subscription_group():
     assert len(bus._sorted_handlers(DummyEvent)) == 0
 
 
+@pytest.mark.tier2
 def test_class_binding():
     """Test that @listen and bind() automatically register and unregister instance methods."""
     from dendrophis.events import EventBus, listen
@@ -253,6 +262,7 @@ def test_class_binding():
     assert len(bus._sorted_handlers(DummyEvent)) == 0
 
 
+@pytest.mark.tier2
 def test_subclass_cache_invalidated_when_base_class_subscribed() -> None:
     """Subscribing to a base event after publishing a derived event must invalidate the derived cache."""
     bus = EventBus()
@@ -280,6 +290,7 @@ def test_subclass_cache_invalidated_when_base_class_subscribed() -> None:
     bus.shutdown()
 
 
+@pytest.mark.tier2
 async def test_dispatch_cache_mode_transitions_under_churn() -> None:
     """Subscribe/unsubscribe churn across all dispatch modes (0 -> 1 sync -> N sync -> mixed -> 1 async -> 0)."""
     bus = EventBus()
@@ -340,6 +351,7 @@ async def test_dispatch_cache_mode_transitions_under_churn() -> None:
     bus.shutdown()
 
 
+@pytest.mark.tier2
 async def test_mro_base_class_churn_invalidates_dispatch_cache() -> None:
     """Subscribing/unsubscribing a base event must bust cached dispatch plans for already-published subclasses."""
     bus = EventBus()
@@ -387,6 +399,7 @@ async def test_mro_base_class_churn_invalidates_dispatch_cache() -> None:
     bus.shutdown()
 
 
+@pytest.mark.tier2
 async def test_reentrant_unsubscribe_inside_handler_during_batch() -> None:
     """A handler unsubscribing itself mid-batch must not break sibling handlers or leak into future publishes."""
     bus = EventBus()
@@ -425,6 +438,7 @@ async def test_reentrant_unsubscribe_inside_handler_during_batch() -> None:
     bus.shutdown()
 
 
+@pytest.mark.tier2
 async def test_concurrent_multithreaded_churn_and_publish() -> None:
     """Concurrent background subscribe/unsubscribe churn during publishing leaves zero stale handlers."""
     bus = EventBus()
