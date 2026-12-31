@@ -5035,6 +5035,7 @@
     pendingChatImages = [];
     renderChatImageTray();
     autoResizeChatInput();
+    chatScrollToBottom();
     dispatchChatMessage(rawText, isCommand, imagesToSend);
     chatInputEl.focus();
   }
