@@ -1309,3 +1309,46 @@ def test_parallel_tool_calls_do_not_cross_wire_in_bridge_or_chat_js() -> None:
     assert "matchPlaceholder: !toolCallId," in app_js
     assert "chatToolArgLinesByIndex.set(callIndex, toolEntry);" in app_js
     assert "(!argEntry.toolCallId || argEntry.toolCallId === payload.id)" in app_js
+
+
+def test_run_slash_command_dispatches_all_bundled_skills_aliases_and_normal() -> None:
+    """Every bundled skill, its aliases, args, and /normal|/stop dispatch cleanly via SendMessageRequest."""
+    from types import SimpleNamespace
+
+    from dendrophis.events.types import SendMessageRequest
+    from dendrophis.skills.manager import BUNDLED_SKILLS_DIR, SkillManager
+
+    skill_manager = SkillManager(BUNDLED_SKILLS_DIR)
+    skill_manager.load_skills()
+    bundled_names = skill_manager.list_skills()
+    assert "caveman" in bundled_names
+
+    published_requests: list[SendMessageRequest] = []
+
+    class _FakeBus:
+        def publish(self, event: object) -> None:
+            assert isinstance(event, SendMessageRequest)
+            published_requests.append(event)
+
+    bridge = EventBridge()
+    bridge.event_bus = _FakeBus()
+    bridge.set_config_session(SimpleNamespace(_skill_manager=skill_manager))
+
+    for skill_name in bundled_names:
+        assert bridge.run_slash_command(f"/{skill_name}") is None
+        assert published_requests[-1].text == f"/{skill_name}"
+
+        skill_entry = skill_manager.get_skill(skill_name)
+        assert skill_entry is not None
+        for alias_name in skill_entry.aliases:
+            assert bridge.run_slash_command(f"/{alias_name}") is None
+            assert published_requests[-1].text == f"/{skill_name}"
+
+    assert bridge.run_slash_command("/caveman lite") is None
+    assert published_requests[-1].text == "/caveman lite"
+
+    for reset_command in ("/normal", "/stop"):
+        assert bridge.run_slash_command(reset_command) is None
+        assert published_requests[-1].text == reset_command
+
+    assert bridge.run_slash_command("/does-not-exist") == "Unknown command: /does-not-exist"

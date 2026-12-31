@@ -729,14 +729,15 @@ class EventBridge:
             self.broadcast("OPEN_MODAL", {"modal": "export"})
         elif command_name == "theme":
             self.broadcast("OPEN_MODAL", {"modal": "theme"})
+        elif command_name in ("normal", "stop"):
+            self.event_bus.publish(SendMessageRequest(text=f"/{command_name}"))
         else:
             skill_manager = getattr(self._config_session, "_skill_manager", None)
-            if skill_manager is not None and command_name in skill_manager.list_skills():
-                skill_instance = skill_manager.get_skill(command_name)
-                if skill_instance is not None:
-                    self.event_bus.publish(
-                        SendMessageRequest(text=f"[Activated skill /{command_name}]\n\n{skill_instance.instructions}")
-                    )
+            if skill_manager is not None:
+                resolved_skill = skill_manager.get_skill(command_name)
+                if resolved_skill is not None:
+                    normalized_command = f"/{resolved_skill.name}" + (f" {argument}" if argument else "")
+                    self.event_bus.publish(SendMessageRequest(text=normalized_command))
                     return None
             return f"Unknown command: /{command_name}"
         return None
