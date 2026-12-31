@@ -1,12 +1,22 @@
 # dendrophis
 
-A Python-native terminal coding agent with a TUI built on [Textual](https://textual.textualize.io/). Works with any OpenAI-compatible API endpoint.
+A Python-native coding agent with a [Textual](https://textual.textualize.io/) TUI, scrollback-native ANSI REPL, and full browser-based Web Interface. Works with any OpenAI-compatible API endpoint.
 
 ![Python](https://img.shields.io/badge/python-3.13%2B-blue) [![License: MPL 2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 
-![Dendrophis TUI Interface](screenshots/main_chat.png)
+### Web Interface
 
-### Settings & Permissions Management
+![Dendrophis Web Chat Interface](screenshots/web_chat.png)
+
+### Observability Dashboard & Web Settings
+
+![Dendrophis Web Observability Dashboard](screenshots/web_dashboard.png)
+
+![Dendrophis Web Settings & Permissions](screenshots/web_settings.png)
+
+### Terminal UI (Textual TUI)
+
+![Dendrophis TUI Interface](screenshots/main_chat.png)
 
 ![Dendrophis Settings & Permissions](screenshots/settings_permissions.png)
 
@@ -47,8 +57,8 @@ Step into the canopy. Let Dendrophis help you code with clarity, speed, and a to
 - **Configurable sidebar**: live panels for model, status, primer, tokens, speed, context, temperature, cache, cost, sysinfo, reasoning effort, MCP server state, memory associations, skills, todos, and debug diagnostics — toggle panels and layout under **Settings (`Ctrl+T`) → UI & Panels**
 - **Reasoning effort**: click the panel to cycle through reasoning levels for supported models; control whether thoughts persist in context under **Settings (`Ctrl+T`) → LLM → Preserve Reasoning in Context**
 - **Built-in skills & themes**: activate prompt skills via slash commands (`/review`, `/py-style`, `/textual`, `/caveman`, `/seo-audit`, `/normal` to clear) and switch Textual color themes live with `/theme`
-- **Two terminal interfaces**: full-screen Textual TUI (default) or a lightweight, scrollback-native ANSI mode (`--ansi`, or **Settings (`Ctrl+T`) → UI & Panels → Interface Mode**) with native terminal selection, history, and zero alt-screen flicker
-- **Web observability**: optional `--web` mode exposes a FastAPI dashboard on localhost (install with the `web` extra)
+- **Three interface modes**: full-screen Textual TUI (default), lightweight scrollback-native ANSI mode (`--ansi`, or **Settings (`Ctrl+T`) → UI & Panels → Interface Mode**) with native terminal selection and zero alt-screen flicker, or browser-only headless mode (`--headless`)
+- **Web interface & observability dashboard**: launch alongside any terminal mode (`--web`) or standalone (`--headless`) for live chat with slash commands, clipboard image paste & browser-native tool approvals, real-time activity telemetry, execution waterfall & subagent graph, semantic memory insights & tag nebula, workspace file/diff & todo inspector, live model/theme/session/primer pickers, and schema-driven settings (install with the `web` extra)
 - **Visual VLM mode** (opt-in): render the system prompt, compacted history, large tool outputs, or user prompts as 8-bit grayscale PNG images for vision-language models (enable under **Settings (`Ctrl+T`) → LLM → Visual VLM Optimizations**)
 - **Event-driven architecture**: decoupled event bus with Subscription classes for clean lifecycle management
 - **Custom system prompt**: drop a `system.md` in your project root to override the default agent instructions
@@ -61,7 +71,13 @@ Step into the canopy. Let Dendrophis help you code with clarity, speed, and a to
 uv tool install git+https://github.com/sp1d3rx/dendrophis
 ```
 
-Add the web observability interface (FastAPI + Uvicorn):
+With the web interface (`web` extra — FastAPI, Uvicorn, WebSockets):
+
+```bash
+uv tool install "dendrophis[web] @ git+https://github.com/sp1d3rx/dendrophis"
+```
+
+Or pass the dependencies explicitly:
 
 ```bash
 uv tool install --with fastapi --with uvicorn --with websockets git+https://github.com/sp1d3rx/dendrophis
@@ -73,6 +89,8 @@ uv tool install --with fastapi --with uvicorn --with websockets git+https://gith
 git clone https://github.com/sp1d3rx/dendrophis ~/.dendrophis
 cd ~/.dendrophis
 uv venv && uv pip install .
+# or with the web interface:
+uv pip install ".[web]"
 # add ~/.dendrophis/.venv/bin to PATH, or symlink:
 ln -s ~/.dendrophis/.venv/bin/dendrophis ~/.local/bin/dendrophis
 ```
@@ -198,10 +216,11 @@ dendrophis --calibrate MODEL --force  # re-calibrate
 dendrophis --doctor                   # check config, LLM, embeddings, and memory DB
 dendrophis --ansi                     # lightweight scrollback-native ANSI REPL
 dendrophis --tui                      # force full-screen Textual TUI
+dendrophis --headless                 # browser-only web UI (no terminal frontend; needs web extra)
 dendrophis --debug                    # debug mode + verbose tool execution logging
 dendrophis --log                      # verbose tool execution logging
 dendrophis --no-parallel-tools        # run tools sequentially
-dendrophis --web --web-port 9320      # launch with web observability (needs web extra)
+dendrophis --web --web-port 9320      # attach web UI alongside TUI/ANSI (needs web extra)
 dendrophis --version
 ```
 
