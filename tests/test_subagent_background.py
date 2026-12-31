@@ -86,7 +86,28 @@ def test_tool_returns_spawned_when_background_enabled() -> None:
 
 def test_list_tool_disabled_by_default() -> None:
     config = DendrophisConfig()
-    assert config.subagents.background is False
-    assert SubagentsConfig(background=True).background is True
+    assert config.subagents.background == 0
+    assert SubagentsConfig(background=3).background == 3
     outcome = asyncio.run(ListSubagentsTool().execute())
     assert outcome["success"] is False
+
+
+def test_registry_enforces_concurrency_limit() -> None:
+    async def scenario() -> None:
+        registry = BackgroundRegistry(lambda _message: None, max_concurrent=2)
+
+        async def slow_execute(**_kwargs) -> ExecutionResult:
+            await asyncio.sleep(5)
+            return _success_result("late")
+
+        first = registry.spawn("planner", "one", {}, None, slow_execute)
+        second = registry.spawn("planner", "two", {}, None, slow_execute)
+        assert registry.can_spawn is False
+        registry.cancel(first)
+        await asyncio.sleep(0.05)
+        assert registry.can_spawn is True
+        third = registry.spawn("planner", "three", {}, None, slow_execute)
+        assert third != first
+        assert third != second
+
+    asyncio.run(scenario())

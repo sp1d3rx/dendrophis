@@ -116,8 +116,10 @@ class SubagentBootstrapper:
 
         # Register executor globally for tools to access
         set_session_executor(self._executor)
-        if self._config.subagents.background:
-            self._background = BackgroundRegistry(self._deliver_result)
+        if self._config.subagents.background > 0:
+            self._background = BackgroundRegistry(
+                self._deliver_result, max_concurrent=self._config.subagents.background
+            )
             set_background_registry(self._background)
         self._initialized = True
 

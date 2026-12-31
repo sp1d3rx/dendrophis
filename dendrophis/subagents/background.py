@@ -31,11 +31,17 @@ class BackgroundRun:
 class BackgroundRegistry:
     """Tracks spawned runs and injects finished results into the parent."""
 
-    def __init__(self, on_result: Callable[[str], None]) -> None:
+    def __init__(self, on_result: Callable[[str], None], max_concurrent: int = 1) -> None:
         self._on_result = on_result
+        self._max_concurrent = max(1, max_concurrent)
         self._runs: dict[str, BackgroundRun] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled: set[str] = set()
+
+    @property
+    def can_spawn(self) -> bool:
+        """True while fewer than max_concurrent runs are still in flight."""
+        return len(self._tasks) < self._max_concurrent
 
     def spawn(
         self,
@@ -64,13 +70,17 @@ class BackgroundRegistry:
                 run.error = "cancelled"
             except Exception as run_error:
                 run.error = str(run_error)
-            finally:
-                run.finished = True
-                self._tasks.pop(run_id, None)
-                summary = run.error or run.result
-                self._on_result(f"[Subagent {run_id} ({agent}) finished: {summary}]")
 
-        self._tasks[run_id] = asyncio.create_task(_run())
+        def _finish(_task: asyncio.Task[None]) -> None:
+            # Runs for every exit path, including cancel-before-start where the
+            # coroutine body never executes.
+            self._tasks.pop(run_id, None)
+            run.finished = True
+            self._on_result(f"[Subagent {run_id} ({agent}) finished: {run.error or run.result}]")
+
+        task = asyncio.create_task(_run())
+        task.add_done_callback(_finish)
+        self._tasks[run_id] = task
         return run_id
 
     def list_runs(self) -> list[dict[str, Any]]:
@@ -95,6 +105,9 @@ class BackgroundRegistry:
             return False
         task.cancel()
         self._cancelled.add(run_id)
+        run = self._runs.get(run_id)
+        if run is not None and not run.finished:
+            run.error = "cancelled"
         return True
 
     async def aclose(self) -> None:

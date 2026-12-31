@@ -435,9 +435,10 @@ class SessionsConfig(ConfigModel):
 class SubagentsConfig(ConfigModel):
     """Background subagent settings."""
 
-    # When true, invoke_subagent returns immediately with a run id and the
-    # finished result is injected into the parent as a system message.
-    background: bool = False
+    # Maximum concurrent background subagent runs. 0 runs every invocation
+    # synchronously; N allows up to N in-flight background runs, extra
+    # invocations fall back to synchronous.
+    background: int = 0
 
 
 @dataclass

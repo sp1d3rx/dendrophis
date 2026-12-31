@@ -75,7 +75,7 @@ class InvokeSubagentTool(BaseTool):
         payload = self._build_payload(agent, task, context or {})
 
         background = get_background_registry()
-        if background is not None:
+        if background is not None and background.can_spawn:
             run_id = background.spawn(agent, task, payload, context, executor.execute)
             return {
                 "success": True,
