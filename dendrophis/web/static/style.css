@@ -381,7 +381,7 @@ body {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 480px;
+  width: 640px;
   max-width: calc(100vw - 40px);
   display: flex;
   flex-direction: column;
@@ -446,9 +446,12 @@ body {
 
 .model-picker-row {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
+  /* Two-line rows: star + full model ID on top, tools/ctx/price meta below.
+     The ID gets the entire width so long names never ellipsize. */
+  grid-template-columns: 16px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  column-gap: 8px;
+  row-gap: 1px;
   padding: 5px 8px;
   background: transparent;
   border: 1px solid transparent;
@@ -480,6 +483,7 @@ body {
 }
 
 .model-picker-meta {
+  grid-column: 2;
   color: var(--text-dim);
   font-size: 0.64rem;
   white-space: nowrap;
