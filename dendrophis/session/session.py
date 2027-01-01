@@ -347,6 +347,18 @@ class Session:
         self.config.llm.api_key = api_key
         self.llm._config.api_key = api_key
 
+    def set_endpoint(self, base_url: str, api_key: str = "") -> None:
+        """Update and persist the LLM endpoint URL and optional API key."""
+        normalized_url = base_url.strip()
+        normalized_key = api_key.strip()
+        self.config_loader.set_llm_value("base_url", normalized_url)
+        self.config_loader.set_llm_value("api_key", normalized_key)
+        self._config_mtime = self._current_config_mtime()
+        self.config.llm.base_url = normalized_url
+        self.config.llm.api_key = normalized_key
+        self.llm._config.base_url = normalized_url
+        self.llm._config.api_key = normalized_key
+
     def _calibrated_fallback_profile(self, model_id: str) -> dict[str, Any] | None:
         """Return calibrated LLM defaults for ``model_id`` if it has no saved profile yet."""
         try:

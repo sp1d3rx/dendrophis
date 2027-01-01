@@ -115,6 +115,7 @@ class SubagentBootstrapper:
         }
 
         # Register executor globally for tools to access
+        self._executor.timeout_seconds = self._config.subagents.timeout
         set_session_executor(self._executor)
         if self._config.subagents.background > 0:
             self._background = BackgroundRegistry(

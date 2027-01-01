@@ -359,6 +359,12 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         WidgetKind.INPUT,
                         parse=parse_int,
                     ),
+                    FieldSpec(
+                        ("subagents", "timeout"),
+                        "Synchronous Timeout (seconds, 0 = none)",
+                        WidgetKind.INPUT,
+                        parse=parse_float,
+                    ),
                 ],
             ),
             GroupSpec(

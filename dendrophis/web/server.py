@@ -130,7 +130,7 @@ def _is_allowed_origin(origin: str | None, allowed_origins: set[str] | None = No
     if origin is None:
         # Non-browser clients (tests, CLI tools) typically omit the Origin header
         return True
-    if allowed_origins and origin in allowed_origins:
+    if allowed_origins and ("*" in allowed_origins or origin in allowed_origins):
         return True
 
     parsed_origin = urlparse(origin)

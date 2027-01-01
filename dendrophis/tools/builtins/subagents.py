@@ -17,7 +17,11 @@ class InvokeSubagentTool(BaseTool):
     _declared_name = "invoke_subagent"
 
     def execution_timeout(self, arguments: dict[str, Any]) -> float | None:
-        return self.SUBAGENT_TIMEOUT_SECONDS
+        executor = self._get_executor()
+        configured_timeout = getattr(executor, "timeout_seconds", self.SUBAGENT_TIMEOUT_SECONDS)
+        if configured_timeout is None or configured_timeout <= 0:
+            return None
+        return float(configured_timeout)
 
     def _get_executor(self):
         """Get the session's subagent executor."""

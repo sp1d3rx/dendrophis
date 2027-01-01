@@ -383,10 +383,14 @@ class AnsiApp(AnsiCommands):
             except Exception as web_error:
                 self._error(f"Failed to start web observability server: {web_error}")
 
-        if not self._session.config.llm.api_key:
-            await self._prompt_api_key()
+        if not self._session.config.llm.base_url:
+            await self._prompt_endpoint()
 
-        self._spawn_task(self._safe_fetch_models())
+        if not self._session.config.llm.model:
+            await self._safe_fetch_models()
+            await self._handle_slash_command("/model")
+        else:
+            self._spawn_task(self._safe_fetch_models())
         if getattr(self._session, "mcp_manager", None):
             self._spawn_task(self._session.mcp_manager.initialize_servers())
 
@@ -464,6 +468,24 @@ class AnsiApp(AnsiCommands):
             await self._session.fetch_models()
         except Exception as fetch_error:
             self._on_debug_log(f"model list reconciliation failed: {fetch_error}")
+
+    async def _prompt_endpoint(self) -> None:
+        async with self._approval_lock:
+            self._writeln(f"{YELLOW}No LLM endpoint configured.{RESET}")
+            entered_url = (
+                await self._reader.read_line("Enter OpenAI-compatible base URL (e.g. http://localhost:11434/v1): ")
+            ).strip()
+            if not entered_url:
+                return
+            is_stdin_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+            if is_stdin_tty and self._reader._input_fn is input:
+                entered_key = (
+                    await asyncio.to_thread(getpass.getpass, "Enter API key (blank for local servers): ")
+                ).strip()
+            else:
+                entered_key = (await self._reader.read_line("Enter API key (blank for local servers): ")).strip()
+            self._session.set_endpoint(entered_url, entered_key)
+            self._info("Endpoint saved to config.")
 
     async def _prompt_api_key(self) -> None:
         async with self._approval_lock:

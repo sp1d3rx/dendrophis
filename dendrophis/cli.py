@@ -131,6 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run without a terminal frontend: web UI only, tool approvals prompted in the terminal",
     )
+    ui_mode_group.add_argument(
+        "--web-host",
+        action="store_true",
+        help="Same as --headless, but bind the web UI to 0.0.0.0 (all interfaces; use on trusted networks only)",
+    )
     parser.add_argument(
         "--osc",
         action="store_true",
@@ -629,12 +634,13 @@ def main() -> None:
         session_path = _resolve_session(args.fork)
         as_fork = True
 
-    if args.osc and not args.headless:
-        print("--osc only applies to --headless mode; ignoring.", file=sys.stderr)
+    if args.osc and not (args.headless or args.web_host):
+        print("--osc only applies to --headless / --web-host mode; ignoring.", file=sys.stderr)
 
-    if args.headless:
+    if args.headless or args.web_host:
         from dendrophis.headless import run_headless
 
+        bind_host = "0.0.0.0" if args.web_host else "127.0.0.1"
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(
                 run_headless(
@@ -642,6 +648,7 @@ def main() -> None:
                     session_path=session_path,
                     as_fork=as_fork,
                     web_port=args.web_port,
+                    host=bind_host,
                     emit_osc=args.osc,
                 )
             )

@@ -43,9 +43,10 @@ class ExecutionResult:
 class SubagentExecutor:
     """Executes subagent requests and manages their lifecycle."""
 
-    def __init__(self, event_bus: Any | None = None) -> None:
+    def __init__(self, event_bus: Any | None = None, timeout_seconds: float = 300.0) -> None:
         self.registry = get_registry()
         self._event_bus = event_bus or get_event_bus()
+        self.timeout_seconds = timeout_seconds
         self._active_tasks: dict[str, SubagentRequest] = {}
         self._task_status: dict[str, str] = {}
 

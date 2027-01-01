@@ -36,6 +36,7 @@ from dendrophis.events import (
     MultipleChoiceResponseEvent,
     PythonExecApprovalEvent,
     PythonExecProposalEvent,
+    SendMessageRequest,
     StreamingStartedEvent,
     ToolConfirmationCancelledEvent,
     ToolConfirmationRequestEvent,
@@ -99,6 +100,91 @@ class _PromptResult:
     value: Any = None
 
 
+class HeadlessStdinRouter:
+    """Single-reader stdin dispatcher shared between approvals and chat input.
+
+    Reads lines from ``input_stream`` on one daemon thread so approval prompts
+    and incoming work (e.g. ``hc send`` in Herdr) never compete for stdin.
+    When an approval listener is waiting for a terminal answer, the next line
+    resolves that prompt; otherwise non-empty lines are published as
+    ``SendMessageRequest`` events on the bus.
+    """
+
+    def __init__(
+        self,
+        event_bus: EventBus,
+        input_stream: Any | None = None,
+        *,
+        running_loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        self._event_bus = event_bus
+        self._input_stream = input_stream if input_stream is not None else sys.stdin
+        self._loop = running_loop if running_loop is not None else asyncio.get_running_loop()
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._prompt_consumer: Callable[[str | None], bool] | None = None
+        self._reader_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background stdin reader thread if not already running."""
+        with self._lock:
+            if self._reader_thread is not None or self._stopped:
+                return
+            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader_thread.start()
+
+    def close(self) -> None:
+        """Stop accepting further stdin lines and release any prompt consumer."""
+        with self._lock:
+            self._stopped = True
+            self._prompt_consumer = None
+
+    def register_prompt_consumer(self, consumer: Callable[[str | None], bool]) -> None:
+        """Route the next stdin line to ``consumer`` instead of chat."""
+        with self._lock:
+            self._prompt_consumer = consumer
+
+    def clear_prompt_consumer(self, consumer: Callable[[str | None], bool]) -> None:
+        """Unregister ``consumer`` if it is still the active prompt waiter."""
+        with self._lock:
+            if self._prompt_consumer is consumer:
+                self._prompt_consumer = None
+
+    def dispatch_line(self, raw_line: str | None) -> bool:
+        """Route one stdin line (or ``None`` on EOF). Returns False on EOF/stop."""
+        with self._lock:
+            if self._stopped:
+                return False
+            consumer = self._prompt_consumer
+            if consumer is not None:
+                self._prompt_consumer = None
+        if consumer is not None:
+            consumed = consumer(raw_line)
+            if consumed:
+                return raw_line is not None
+        if raw_line is None:
+            return False
+        message_text = raw_line.strip()
+        if message_text:
+            self._event_bus.publish(SendMessageRequest(text=message_text))
+        return True
+
+    def _read_loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._stopped:
+                    return
+            try:
+                raw_line = self._input_stream.readline()
+            except (EOFError, KeyboardInterrupt, OSError, ValueError):
+                raw_line = ""
+            if raw_line == "":
+                self.dispatch_line(None)
+                return
+            if not self.dispatch_line(raw_line.rstrip("\r\n")):
+                return
+
+
 class HeadlessApprovalListener:
     """Terminal-side approval gate for headless mode.
 
@@ -110,13 +196,20 @@ class HeadlessApprovalListener:
     linger in the pending map.
     """
 
-    def __init__(self, event_bus: EventBus, config: Any, web_gate: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        event_bus: EventBus,
+        config: Any,
+        web_gate: Callable[[], bool] | None = None,
+        stdin_router: HeadlessStdinRouter | None = None,
+    ) -> None:
         self._event_bus = event_bus
         self._config = config
         # Optional predicate: when True (a browser client is attached),
         # approvals wait for the web UI answer only — no terminal prompt.
         # Falls back to stdin when no client is connected so nothing hangs.
         self._web_gate = web_gate
+        self._stdin_router = stdin_router
         self._approval_lock = asyncio.Lock()
         self._loop = asyncio.get_running_loop()
         self._cancelled_confirmation_ids: collections.deque[str] = collections.deque(maxlen=128)
@@ -198,11 +291,28 @@ class HeadlessApprovalListener:
             future.set_result(value)
 
     async def _read_stdin_line(self, prompt_label: str, running_loop: asyncio.AbstractEventLoop) -> str | None:
-        """Read one stdin line on a daemon thread; None on EOF/interrupt.
+        """Read one stdin line via the shared router (or a daemon thread).
 
-        A daemon thread (not the default executor) so an abandoned prompt
+        Uses a daemon thread when no router is wired so an abandoned prompt
         never holds the process open at exit.
         """
+        if self._stdin_router is not None:
+            print(prompt_label, end="", flush=True)
+            line_future: asyncio.Future[str | None] = running_loop.create_future()
+
+            def consume_line(answer_line: str | None) -> bool:
+                if line_future.done() or running_loop.is_closed():
+                    return False
+                with contextlib.suppress(RuntimeError):
+                    running_loop.call_soon_threadsafe(self._set_future_result, line_future, answer_line)
+                return True
+
+            self._stdin_router.register_prompt_consumer(consume_line)
+            try:
+                return await line_future
+            finally:
+                self._stdin_router.clear_prompt_consumer(consume_line)
+
         line_future = running_loop.create_future()
 
         def stdin_reader() -> None:
@@ -494,9 +604,12 @@ async def run_headless(
         debug_logger=_debug_line,
     )
 
-    if not session.config.llm.api_key:
-        print("Error: no llm.api_key configured — headless mode cannot prompt for one.", file=sys.stderr)
-        print("Set llm.api_key in the config file (or DENDROPHIS_API_KEY) and retry.", file=sys.stderr)
+    if not session.config.llm.base_url:
+        print("Error: no llm.base_url configured — headless mode cannot prompt for one.", file=sys.stderr)
+        print(
+            "Set llm.base_url (and llm.api_key / DENDROPHIS_API_KEY if required) in the config file and retry.",
+            file=sys.stderr,
+        )
         await session.aclose()
         event_bus.shutdown(wait=False)
         shutdown_global_event_bus()
@@ -537,20 +650,39 @@ async def run_headless(
     bridge.set_settings_provider(lambda: llm_settings_snapshot(session.config.llm))
     bridge.set_config_session(session)
     stop_event = asyncio.Event()
-    server = WebObservabilityServer(bridge=bridge, host=host, port=web_port, on_quit=stop_event.set)
+    allowed_origins = ["*"] if host in ("0.0.0.0", "::") else None
+    server = WebObservabilityServer(
+        bridge=bridge,
+        host=host,
+        port=web_port,
+        allowed_origins=allowed_origins,
+        on_quit=stop_event.set,
+    )
     server.start_background()
 
+    stdin_router = HeadlessStdinRouter(event_bus)
     approval_listener = HeadlessApprovalListener(
-        event_bus, session.config, web_gate=lambda: bridge.has_connected_clients()
+        event_bus,
+        session.config,
+        web_gate=lambda: bridge.has_connected_clients(),
+        stdin_router=stdin_router,
     )
 
     status_listener: HeadlessStatusListener | None = None
     if emit_osc:
-        status_listener = HeadlessStatusListener(event_bus, ProgramStatusEmitter())
+        status_emitter = ProgramStatusEmitter()
+        status_listener = HeadlessStatusListener(event_bus, status_emitter)
+        status_emitter.set_state(ProgramStatusState.IDLE)
 
+    stdin_router.start()
+
+    display_host = "localhost" if host in ("127.0.0.1", "::1") else host
     print(f"\n🐍 Dendrophis headless — session [{session.session_id[:8]}]")
-    print(f"🌐 Web UI: http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{web_port}")
-    print("🔐 Tool approvals: answer in the web UI (terminal prompt as fallback). Ctrl-C to quit.\n")
+    print(f"🌐 Web UI: http://{display_host}:{web_port}")
+    if host in ("0.0.0.0", "::"):
+        print("⚠️  Bound to all interfaces with no auth — use on a trusted LAN/Tailscale only.")
+    print("💬 Stdin: send prompts directly (e.g. via hc send). Ctrl-C to quit.")
+    print("🔐 Tool approvals: answer in the web UI (terminal prompt as fallback).\n")
 
     running_loop = asyncio.get_running_loop()
     for signal_name in (signal.SIGINT, signal.SIGTERM):
@@ -560,6 +692,7 @@ async def run_headless(
     try:
         await stop_event.wait()
     finally:
+        stdin_router.close()
         approval_listener.close()
         if status_listener is not None:
             status_listener.close()

@@ -6,15 +6,16 @@ DEFAULT_CONFIG_YAML = """\
 llm:
   # --- Connection Settings ---
   # Base URL of the OpenAI-compatible API endpoint
-  base_url: "https://api.deepinfra.com/v1/openai"
-  # API key used for authentication (or set DENDROPHIS_API_KEY env var)
+  # (e.g., http://localhost:11434/v1, http://localhost:1234/v1, https://api.openai.com/v1)
+  base_url: ""
+  # API key used for authentication (optional for local servers; or set DENDROPHIS_API_KEY)
   api_key: ""
   # Maximum network request timeout in seconds
   timeout: 120.0
 
   # --- Model Selection ---
-  # The primary LLM used for standard chat and agentic reasoning
-  model: "meta-llama/Meta-Llama-3.1-70B-Instruct"
+  # The primary LLM used for standard chat and agentic reasoning (picked on first run)
+  model: ""
   # The model dedicated to the code-writer subagent for executing code changes (null = fallback to default)
   code_writer_model: null
   # The model dedicated to the code-reviewer subagent for reviewing diffs (null = fallback to default)

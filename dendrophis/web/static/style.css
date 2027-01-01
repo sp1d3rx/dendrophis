@@ -3226,46 +3226,66 @@ body {
 
 @media (max-width: 1120px) {
   body {
-    height: auto;
-    min-height: 100vh;
-    overflow-y: auto;
-    overflow-x: hidden;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
   }
 
   .app-container {
-    height: auto;
-    min-height: 100vh;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .navbar {
+    flex-shrink: 0;
   }
 
   .dashboard-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-rows: auto;
+    align-content: start;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    padding-bottom: 12px;
   }
 
   .panel {
-    min-height: 300px;
-    max-height: 460px;
+    min-height: 280px;
+    max-height: 440px;
   }
 
   .chat-panel {
     grid-column: 1 / -1;
     grid-row: auto;
-    min-height: 420px;
-    max-height: 560px;
+    min-height: 360px;
+    max-height: 62dvh;
   }
 
   .sidebar {
     grid-column: 1 / -1;
     grid-row: auto;
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-    overflow-y: visible;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-auto-rows: max-content;
+    align-items: start;
+    gap: 8px;
+    min-height: auto;
+    height: auto;
+    overflow: visible;
+  }
+
+  .sidebar-panel {
+    min-width: 0;
+    height: auto;
+    overflow: visible;
   }
 
   .panel.panel-fullscreen {
     grid-column: 1 / -1;
     grid-row: auto;
-    min-height: calc(100vh - 110px);
+    min-height: calc(100dvh - 110px);
     max-height: none;
   }
 }
@@ -3289,7 +3309,7 @@ body {
   }
 
   .sidebar {
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

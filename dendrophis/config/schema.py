@@ -139,9 +139,9 @@ PER_MODEL_LLM_KEYS: tuple[str, ...] = (
 class LLMConfig(ConfigModel):
     """LLM provider connection and generation settings."""
 
-    base_url: str = "https://api.deepinfra.com/v1/openai"
+    base_url: str = ""
     api_key: str = ""
-    model: str = "meta-llama/Meta-Llama-3.1-70B-Instruct"
+    model: str = ""
     # Favorite model IDs: pinned to the top of model pickers (TUI and /model)
     favorite_models: list[str] = field(default_factory=list)
     # Override model specifically for code-writer subagent
@@ -433,12 +433,14 @@ class SessionsConfig(ConfigModel):
 
 @dataclass
 class SubagentsConfig(ConfigModel):
-    """Background subagent settings."""
+    """Subagent settings."""
 
     # Maximum concurrent background subagent runs. 0 runs every invocation
     # synchronously; N allows up to N in-flight background runs, extra
     # invocations fall back to synchronous.
     background: int = 0
+    # Timeout in seconds for synchronous invoke_subagent calls (0 = no timeout).
+    timeout: float = 300.0
 
 
 @dataclass

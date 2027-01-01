@@ -134,7 +134,9 @@ class MainScreenCommands:
                 ("  /origin      ", "Switch to the parent (origin) session of a fork"),
                 ("  /export      ", "Export conversation to markdown file"),
                 ("  /theme       ", "Pick a UI theme with live preview"),
+                ("  /settings    ", "Open settings screen"),
                 ("  /recall      ", "Surface a memory association right now (/recall [hint])"),
+                ("  /exit        ", "Save session and exit"),
             ]
         )
 
@@ -332,7 +334,10 @@ class MainScreenCommands:
             "origin": lambda _argument: self._go_to_origin(),
             "export": lambda _argument: self._export_session(),
             "theme": lambda _argument: self._open_theme_picker(),
+            "settings": lambda _argument: self.action_open_settings(),
             "recall": self._recall_command,
+            "exit": lambda _argument: self.app.exit(),
+            "quit": lambda _argument: self.app.exit(),
         }
 
         if command_name in builtin_commands:

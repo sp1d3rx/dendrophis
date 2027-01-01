@@ -170,14 +170,17 @@ class DendrophisApp(App):
         if getattr(self._session, "mcp_manager", None):
             self.run_worker(self._session.mcp_manager.initialize_servers())
 
-        if not self._session.config.llm.api_key:
+        if not self._session.config.llm.base_url:
             from dendrophis.ui.screens.api_key_prompt import ApiKeyPromptScreen
 
             self._auth_prompt_open = True
             self.push_screen(ApiKeyPromptScreen(self._session), self._on_key_provided)
         else:
-            self.run_worker(self._session.fetch_models())
             self._push_main_screen()
+            if not self._session.config.llm.model:
+                self.call_later(self._open_model_picker)
+            else:
+                self.run_worker(self._session.fetch_models())
 
     def _load_session_deferred(self, session_path: str) -> None:
         loaded = self._session.load_session(session_path, fork=self._as_fork)
@@ -246,8 +249,24 @@ class DendrophisApp(App):
 
     def _on_key_provided(self, _key: str) -> None:
         self._auth_prompt_open = False
-        self.run_worker(self._session.fetch_models())
         self._push_main_screen()
+        if not self._session.config.llm.model:
+            self.call_later(self._open_model_picker)
+        else:
+            self.run_worker(self._session.fetch_models())
+
+    def _open_model_picker(self) -> None:
+        """Open the model picker so users can choose a model right after setup."""
+        from dendrophis.ui.screens.model_switcher import ModelSwitcherScreen
+
+        def handle_model_selected(selected_result: tuple[str, bool] | None) -> None:
+            if not selected_result:
+                return
+            model_identifier, _should_clear = selected_result
+            self._session.switch_model(model_identifier)
+            self._update_title()
+
+        self.push_screen(ModelSwitcherScreen(self._session), handle_model_selected)
 
     def _push_main_screen(self) -> None:
         """Push the main screen and connect event handlers."""
