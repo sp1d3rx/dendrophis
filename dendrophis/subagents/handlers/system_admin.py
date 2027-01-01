@@ -267,9 +267,7 @@ class SystemAdminHandler:
                         if tool_call.name == "clarify":
                             raw_questions = parsed_args.get("questions", [])
                             questions = [
-                                item.strip()
-                                for item in raw_questions
-                                if isinstance(item, str) and item.strip()
+                                item.strip() for item in raw_questions if isinstance(item, str) and item.strip()
                             ]
                             default_question = ["Please clarify the target or confirm the proposed command."]
                             return SubagentResponse(

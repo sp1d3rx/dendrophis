@@ -277,6 +277,4 @@ async def test_queued_user_message_during_background_wakeup_is_not_dropped() -> 
     assert not any("Already streaming" in getattr(ev, "message", "") for ev in recorder.events)
     assert captured_second_turn_messages[-1]["role"] == "user"
     assert "instead of having a subagent do it" in captured_second_turn_messages[-1]["content"]
-    assert any(
-        msg["role"] == "system" and "researcher" in msg["content"] for msg in captured_second_turn_messages
-    )
+    assert any(msg["role"] == "system" and "researcher" in msg["content"] for msg in captured_second_turn_messages)

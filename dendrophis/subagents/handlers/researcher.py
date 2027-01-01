@@ -495,8 +495,7 @@ class ResearcherHandler:
 
             gathered_results = await asyncio.gather(*(task_coro for _, task_coro in tasks)) if tasks else []
             results_by_kind = {
-                kind: result_value
-                for (kind, _), result_value in zip(tasks, gathered_results, strict=True)
+                kind: result_value for (kind, _), result_value in zip(tasks, gathered_results, strict=True)
             }
 
             if "codebase" in results_by_kind:

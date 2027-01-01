@@ -940,9 +940,7 @@ class EventBridge:
                         command_str = str(parsed_args.get("command") or "")
             sim = BashSandbox().simulate(command_str) if command_str else None
             categories = [
-                cat.value
-                for cat in (sim.categories if sim else set())
-                if cat != CommandCategory.SYSTEM_DESTRUCTIVE
+                cat.value for cat in (sim.categories if sim else set()) if cat != CommandCategory.SYSTEM_DESTRUCTIVE
             ]
             if not categories:
                 categories = ["unknown"]
