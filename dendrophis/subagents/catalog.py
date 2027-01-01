@@ -32,7 +32,11 @@ SUBAGENT_CATALOG: tuple[SubagentSpec, ...] = (
     SubagentSpec(
         name="researcher",
         capability="read-only",
-        summary="single-topic recon across files, memory, and codebase (always inspect search_meta)",
+        summary=(
+            "single-topic recon across files, memory, codebase, and opt-in web "
+            "(add 'web' to context.sources for isolated web search + provenance-locked page fetch; "
+            "always inspect search_meta)"
+        ),
         context_keys=("patterns", "path", "include", "files", "sources", "depth"),
         result_keys=("query", "findings", "synthesis", "gaps", "confidence", "search_meta"),
     ),
@@ -81,6 +85,16 @@ SUBAGENT_CATALOG: tuple[SubagentSpec, ...] = (
         context_keys=("diff", "files", "focus"),
         result_keys=("approval", "summary", "issues", "hettinger_notes", "greybeard_notes"),
     ),
+    SubagentSpec(
+        name="system-admin",
+        capability="bash-only ops",
+        summary=(
+            "host/service/process/port/environment diagnostics and minimal reversible ops strictly via bash "
+            "(defaults to context={'mode': 'inspect'} read-only; pass mode='apply' for authorized changes)"
+        ),
+        context_keys=("mode", "target", "constraints", "allow_sudo"),
+        result_keys=("summary", "commands_run", "findings", "changes_made", "verification", "recommendations"),
+    ),
 )
 
 SUBAGENT_RESULT_CONTRACTS: dict[str, tuple[str, ...]] = {spec.name: spec.result_keys for spec in SUBAGENT_CATALOG}
@@ -95,7 +109,8 @@ def render_invoke_tool_description(*, orchestrator_mode: bool, max_concurrent: i
     mode_header = (
         "ORCHESTRATOR MODE ACTIVE: Delegate by default — run planner first for multi-file features, "
         "then launch one code-writer per file (parallel up to the concurrency limit); use researcher for recon, "
-        "test-runner for tests, code-reviewer for diffs, and debugger for failures. "
+        "test-runner for tests, code-reviewer for diffs, debugger for failures, "
+        "and system-admin for bash ops/diagnostics. "
         "Calling code-writer before planner (or with 3+ files when parallel) returns a one-time bypassable warning. "
         if orchestrator_mode
         else (

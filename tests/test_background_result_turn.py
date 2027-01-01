@@ -228,3 +228,55 @@ async def test_mid_stream_background_result_lands_after_assistant_and_wakes_turn
     await orchestrator.send_message("Build ant farm")
     await asyncio.wait_for(second_turn_done.wait(), timeout=2.0)
     assert llm_calls == 2
+
+
+async def test_queued_user_message_during_background_wakeup_is_not_dropped() -> None:
+    """A user message sent while a turn + background result are in flight must execute next, never be dropped."""
+    from dendrophis.events.types import TurnResult
+
+    recorder = _Recorder()
+    orchestrator = _orchestrator(recorder)
+
+    def append_user(text: str, images=None) -> None:
+        orchestrator.context.messages.append({"role": "user", "content": text})
+
+    def append_assistant(text: str, tool_calls=None, reasoning=None) -> None:
+        orchestrator.context.messages.append({"role": "assistant", "content": text})
+
+    orchestrator.context.append_user = append_user  # type: ignore[attr-defined]
+    orchestrator.context.append_assistant = append_assistant  # type: ignore[attr-defined]
+    orchestrator.context.get_messages_for_api = lambda: list(orchestrator.context.messages)  # type: ignore[attr-defined]
+    orchestrator.context.get_turn_count = lambda: 1  # type: ignore[attr-defined]
+    orchestrator.context.token_pct = 0.0  # type: ignore[attr-defined]
+    orchestrator.config.tools.max_consecutive_failures = 3
+    orchestrator.config.tools.max_loop_iterations = 5
+
+    llm_calls = 0
+    second_turn_done = asyncio.Event()
+    captured_second_turn_messages: list[dict] = []
+
+    async def racing_llm(messages, **_kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        if llm_calls == 1:
+            # Both a background subagent completion AND a queued user message arrive mid-turn.
+            orchestrator.deliver_background_result('[Subagent s1 (researcher) finished: {"synthesis": "done"}]')
+            await orchestrator.send_message("why are you trying to do this instead of having a subagent do it")
+            yield TurnResult(text="First turn ended.", reasoning="", tool_calls=[], finish_reason="stop")
+            return
+        captured_second_turn_messages.extend(messages)
+        second_turn_done.set()
+        yield TurnResult(text="Good point, delegating now.", reasoning="", tool_calls=[], finish_reason="stop")
+
+    orchestrator.llm.stream_chat = racing_llm
+
+    await orchestrator.send_message("Initial request")
+    await asyncio.wait_for(second_turn_done.wait(), timeout=2.0)
+
+    assert llm_calls == 2
+    assert not any("Already streaming" in getattr(ev, "message", "") for ev in recorder.events)
+    assert captured_second_turn_messages[-1]["role"] == "user"
+    assert "instead of having a subagent do it" in captured_second_turn_messages[-1]["content"]
+    assert any(
+        msg["role"] == "system" and "researcher" in msg["content"] for msg in captured_second_turn_messages
+    )

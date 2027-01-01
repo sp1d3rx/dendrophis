@@ -36,7 +36,8 @@ SUMMARY_PROMPT = (
     "## Objective & Constraints\n"
     "- task goals, acceptance/verification criteria, and active constraints\n\n"
     "## Working State & Edits\n"
-    "- inspected/modified file paths, architectural decisions, and key code invariants\n\n"
+    "- inspected/modified file paths, architectural decisions, key code invariants, and any active "
+    "plan/subagent contracts (locked interfaces, completed vs pending files)\n\n"
     "## Verifiable Feedback & Metrics\n"
     "- exact test pass/fail counts, validation/benchmark scores, timings, return codes, and error "
     "diagnostics — explicitly record the baseline and best result achieved so far (and which state produced it)\n\n"
@@ -48,9 +49,8 @@ SUMMARY_PROMPT = (
     "Omit: raw unchanged file dumps, repetitive boilerplate logs, redundant confirmations, "
     "and any meta-commentary about producing the summary.\n"
     "Be concise: aim for under 1000 words and never include raw file contents.\n"
-    "Do not start with phrases like 'Here is a summary', 'Let me extract', or 'The conversation involved'.\n"
-    "Output only the completed template. No preamble or apologies.\n\n"
-    "--- CONVERSATION HISTORY ---\n{history}\n--- END HISTORY ---"
+    "Output only the completed template with no preamble or apologies.\n\n"
+    "<conversation_history>\n{history}\n</conversation_history>"
 )
 
 TAIL_TURNS = 6  # max tail messages kept raw (TAIL_TURNS * 2)

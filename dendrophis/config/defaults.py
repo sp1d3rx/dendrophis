@@ -101,6 +101,9 @@ ui:
 tools:
   max_consecutive_failures: 3
   parallel_tools: true
+  # OS kernel sandbox for bash & execute_code (macOS sandbox-exec / Linux bubblewrap `bwrap`)
+  # Enabled by default for defense in depth: denies external outbound network; restricts writes to workspace + /tmp
+  os_sandbox: true
 
 subagents:
   # Default false = interactive mode (work directly, call subagents on demand).

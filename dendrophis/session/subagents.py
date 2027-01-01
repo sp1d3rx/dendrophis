@@ -20,6 +20,7 @@ from dendrophis.subagents.handlers import (
     PlannerHandler,
     ResearcherHandler,
     ScoutHandler,
+    SystemAdminHandler,
     TestRunnerHandler,
 )
 
@@ -114,6 +115,13 @@ class SubagentBootstrapper:
         )
         registry.register_handler("debugger", debugger.execute)
 
+        # Register system-admin handler with subagent LLM client and config
+        system_admin = SystemAdminHandler(
+            llm_client=self._subagent_llm_client,
+            config=self._config,
+        )
+        registry.register_handler("system-admin", system_admin.execute)
+
         # Register scout handler with subagent LLM client and config
         # (used by PrimerManager for background project-understanding snapshots)
         scout = ScoutHandler(
@@ -124,7 +132,16 @@ class SubagentBootstrapper:
 
         # Keep handler instances for deterministic cleanup of
         # LLM clients they created themselves (e.g. dedicated models).
-        self._handlers = [researcher, code_writer, test_runner, code_reviewer, planner, debugger, scout]
+        self._handlers = [
+            researcher,
+            code_writer,
+            test_runner,
+            code_reviewer,
+            planner,
+            debugger,
+            system_admin,
+            scout,
+        ]
         self._registered_agent_handlers = {
             "researcher": researcher.execute,
             "code-writer": code_writer.execute,
@@ -132,6 +149,7 @@ class SubagentBootstrapper:
             "code-reviewer": code_reviewer.execute,
             "planner": planner.execute,
             "debugger": debugger.execute,
+            "system-admin": system_admin.execute,
             "scout": scout.execute,
         }
 

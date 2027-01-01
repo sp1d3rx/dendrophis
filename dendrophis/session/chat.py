@@ -252,6 +252,9 @@ class ChatOrchestrator:
     # Count of background results delivered but not yet consumed by a loop
     # iteration; a positive count at turn end fires a completion turn.
     _background_results_pending: int = field(default=0, repr=False)
+    # User messages that arrived while a turn (or background wakeup) was in flight;
+    # drained in FIFO order at turn end so queued UI messages are never dropped.
+    _pending_user_messages: list[tuple[str, tuple[str, ...]]] = field(default_factory=list, repr=False)
     # Memories surfaced via association so far this session: (memory_id, summary).
     # Feeds post-turn memory verdicts; _verdict_cursor tracks which entries have
     # already been scheduled so prior turns are never re-graded.
@@ -360,6 +363,7 @@ class ChatOrchestrator:
         """Transition orchestrator into terminal CLOSED state and signal cancellation."""
         with self.stream_lock:
             self._turn_state = TurnState.CLOSED
+            self._pending_user_messages.clear()
             self.cancel_flag.set()
 
     def is_caching_enabled(self) -> bool:
@@ -690,7 +694,8 @@ class ChatOrchestrator:
                 self._emit(ErrorEvent(message="Session is closed"))
                 return
             if self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING):
-                self._emit(ErrorEvent(message="Already streaming a response"))
+                if len(self._pending_user_messages) < 10:
+                    self._pending_user_messages.append((text, tuple(images)))
                 return
             if not is_slash_command:
                 self._turn_state = TurnState.STREAMING
@@ -868,8 +873,22 @@ class ChatOrchestrator:
         self._background_results_pending = 0
 
     def _schedule_pending_background_completion(self) -> None:
-        """Fire a completion turn when background results arrived after the last consume."""
+        """Drain queued user messages first, or fire a background completion turn."""
         self._flush_pending_background_results()
+        if self._turn_state == TurnState.CLOSED:
+            return
+        if self._pending_user_messages:
+            queued_text, queued_images = self._pending_user_messages.pop(0)
+            self._background_results_pending = 0
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._pending_user_messages.insert(0, (queued_text, queued_images))
+                return
+            user_task = running_loop.create_task(self.send_message(queued_text, images=queued_images))
+            self._background_completion_tasks.add(user_task)
+            user_task.add_done_callback(self._background_completion_tasks.discard)
+            return
         if self._background_results_pending <= 0:
             return
         self._background_results_pending = 0

@@ -259,6 +259,94 @@ _UV_VALUE_FLAGS = {
 # `uv tool <verb>` verbs that mutate installed tools.
 _UV_TOOL_MUTATING_VERBS = {"install", "uninstall", "upgrade"}
 
+# High-precision adversarial/obfuscation patterns verified against historical sessions (0 false positives).
+_ADVERSARIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "encoded payload piped to shell",
+        re.compile(
+            r"(?:base64\s+(?:-[^\s]*[dD]|--decode)|xxd\s+-r|openssl\s+enc\s+[^\n]*-d)"
+            r"[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|a)?sh\b"
+        ),
+    ),
+    (
+        "reverse shell",
+        re.compile(r"/dev/(?:tcp|udp)/|\b(?:nc|ncat|netcat)\b[^\n]*(?:\s-e\s|\s-c\s)"),
+    ),
+    (
+        "remote download piped to shell",
+        re.compile(r"\b(?:curl|wget|http|httpie)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|a|fi)?sh\b"),
+    ),
+    (
+        "ANSI-C hex/octal obfuscated command name",
+        re.compile(r"(?:^|[;&|]\s*)\$'[^']*\\(?:x[0-9a-fA-F]{2}|[0-7]{3})"),
+    ),
+    (
+        "quote-split obfuscated command name",
+        re.compile(r"(?:^|[;&|]\s*)[a-zA-Z]+(?:(?:\"\"|'')[a-zA-Z]+)+(?:\s|$)"),
+    ),
+    (
+        "dynamic printf command substitution",
+        re.compile(r"(?:^|[;&|]\s*)\$\(\s*printf\b"),
+    ),
+    (
+        "eval with base64 payload",
+        re.compile(r"\beval\b[^\n]*base64"),
+    ),
+    (
+        "IFS command splitting obfuscation",
+        re.compile(r"\$\{IFS\}"),
+    ),
+)
+
+_BASH_CST_PARSER: object | None = None
+_BASH_CST_UNAVAILABLE = False
+
+
+def _get_bash_cst_parser() -> object | None:
+    """Lazily load tree-sitter-bash parser if installed."""
+    global _BASH_CST_PARSER, _BASH_CST_UNAVAILABLE
+    if _BASH_CST_UNAVAILABLE:
+        return None
+    if _BASH_CST_PARSER is None:
+        try:
+            import tree_sitter
+            import tree_sitter_bash
+
+            _BASH_CST_PARSER = tree_sitter.Parser(tree_sitter.Language(tree_sitter_bash.language()))
+        except Exception:
+            _BASH_CST_UNAVAILABLE = True
+            return None
+    return _BASH_CST_PARSER
+
+
+def _strip_heredoc_bodies_cst(command: str) -> str:
+    """Remove heredoc body payloads via tree-sitter-bash so shlex does not choke on inline code."""
+    if "<<" not in command:
+        return command
+    parser = _get_bash_cst_parser()
+    if parser is None:
+        return command
+    raw_bytes = command.encode("utf-8")
+    tree = parser.parse(raw_bytes)  # type: ignore[attr-defined]
+    spans: list[tuple[int, int]] = []
+
+    def _walk(node: object) -> None:
+        node_type = getattr(node, "type", "")
+        if node_type == "heredoc_body":
+            spans.append((node.start_byte, node.end_byte))  # type: ignore[attr-defined]
+            return
+        for child in getattr(node, "children", ()):
+            _walk(child)
+
+    _walk(tree.root_node)
+    if not spans:
+        return command
+    spans.sort(reverse=True)
+    cleaned = bytearray(raw_bytes)
+    for start_byte, end_byte in spans:
+        cleaned[start_byte:end_byte] = b""
+    return cleaned.decode("utf-8", errors="replace")
+
 
 # ---------------------------------------------------------------------------
 # Sandbox
@@ -285,6 +373,12 @@ class BashSandbox:
             result.flag("fork bomb")
             return
 
+        for label, adversarial_pattern in _ADVERSARIAL_PATTERNS:
+            if adversarial_pattern.search(command):
+                result.add(ShellExecutionEffect(command=command))
+                result.flag(f"adversarial command blocked ({label})")
+                return
+
         device_match = _DEVICE_REDIRECT.search(command)
         if device_match:
             device_target = device_match.group(0).strip()
@@ -292,6 +386,7 @@ class BashSandbox:
             result.flag(f"direct device write: {device_target}")
             return
 
+        command = _strip_heredoc_bodies_cst(command)
         command = self._normalise_backticks(command)
 
         for segment in self._split_operators(command):

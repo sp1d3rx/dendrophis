@@ -7,14 +7,58 @@ import collections
 import re
 import subprocess
 from typing import Any
+from urllib.parse import urlparse
 
 from dendrophis.tools.base import BaseTool
-from dendrophis.tools.bash_sandbox import BashSandbox
+from dendrophis.tools.bash_sandbox import BashSandbox, NetworkEffect
+from dendrophis.tools.seatbelt import (
+    is_os_sandbox_available,
+    is_os_sandbox_enabled_in_config,
+    wrap_argv_with_os_sandbox,
+)
 
 # Matches /dev/null so it can be ignored by the /dev/* block check.
 _NULL_REDIRECT = re.compile(r"/dev/null\b")
 # Matches actual root /dev or /dev/... references, not relative paths like tests/dev/foo.py.
 _DEV_PATH_PATTERN = re.compile(r"(?:^|[\s><=|;&('\"])/dev(?:/|$|\s|['\"])")
+_DOWNLOAD_CLI_TOOLS = frozenset({"curl", "wget", "http", "httpie"})
+_URL_LITERAL_PATTERN = re.compile(r"https?://[^\s'\"<>)]+", re.IGNORECASE)
+_INLINE_HTTP_FETCH_PATTERN = re.compile(
+    r"\b(?:urllib\.request|requests\.(?:get|post|request)|httpx\.(?:get|post|Client|AsyncClient)|"
+    r"aiohttp|http\.client|fetch\s*\()\b",
+    re.IGNORECASE,
+)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_WEB_REDIRECT_GUIDANCE = (
+    "Use invoke_subagent(agent='researcher', task='...', context={'sources': ['web']}) "
+    "or web_search instead—researcher fetches public web pages in an isolated read-only context."
+)
+
+
+def _is_local_url(raw_url: str) -> bool:
+    """Return True if raw_url explicitly targets a loopback/local host."""
+    parsed = urlparse(raw_url)
+    hostname = (parsed.hostname or "").strip().lower()
+    return hostname in _LOCAL_HOSTS
+
+
+def _check_external_download_command(command: str, effects: list[Any]) -> str | None:
+    """Return a helpful redirect message if the bash command attempts an external web download."""
+    for effect in effects:
+        if isinstance(effect, NetworkEffect) and effect.tool in _DOWNLOAD_CLI_TOOLS:
+            candidate_url = (effect.url or "").strip()
+            if candidate_url and _is_local_url(candidate_url):
+                continue
+            urls_in_cmd = _URL_LITERAL_PATTERN.findall(command)
+            if urls_in_cmd and all(_is_local_url(found_url) for found_url in urls_in_cmd):
+                continue
+            return f"External web downloads via '{effect.tool}' are blocked in bash. {_WEB_REDIRECT_GUIDANCE}"
+
+    if _INLINE_HTTP_FETCH_PATTERN.search(command):
+        urls_in_cmd = _URL_LITERAL_PATTERN.findall(command)
+        if not urls_in_cmd or any(not _is_local_url(found_url) for found_url in urls_in_cmd):
+            return f"External web downloads via inline scripts are blocked in bash. {_WEB_REDIRECT_GUIDANCE}"
+    return None
 
 
 class BashTool(BaseTool):
@@ -94,6 +138,10 @@ class BashTool(BaseTool):
             if simulation.dangerous:
                 return {"error": f"Dangerous command blocked: {simulation.reason}"}
 
+            download_redirect = _check_external_download_command(command, simulation.effects)
+            if download_redirect is not None:
+                return {"error": download_redirect}
+
             stripped = _NULL_REDIRECT.sub("", command)
             if _DEV_PATH_PATTERN.search(stripped):
                 return {
@@ -106,15 +154,28 @@ class BashTool(BaseTool):
 
             effective_timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else 120000
             timeout_seconds = effective_timeout / 1000
-            result = await asyncio.to_thread(
-                subprocess.run,
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout_seconds,
-            )
+            use_os_sandbox = is_os_sandbox_enabled_in_config() and is_os_sandbox_available()
+            if use_os_sandbox:
+                argv = wrap_argv_with_os_sandbox(["/bin/sh", "-c", command])
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    argv,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout_seconds,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout_seconds,
+                )
 
             stdout = result.stdout if result.stdout else ""
             stderr = result.stderr if result.stderr else ""

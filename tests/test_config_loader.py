@@ -125,6 +125,38 @@ def test_set_config_value_writes_nested_key_and_roundtrips(tmp_path: Path) -> No
 
 
 @pytest.mark.tier1
+def test_config_loader_upgrades_missing_os_sandbox_default_on_disk(tmp_path: Path) -> None:
+    config_file_path = tmp_path / "config.yaml"
+    config_file_path.write_text(
+        "# user comment\nllm:\n  model: test-model\ntools:\n  parallel_tools: true\n",
+        encoding="utf-8",
+    )
+
+    load_result = ConfigLoader.load(str(config_file_path))
+    assert load_result.config.tools.os_sandbox is True
+
+    upgraded_text = config_file_path.read_text(encoding="utf-8")
+    assert "# user comment" in upgraded_text
+    assert "os_sandbox: true" in upgraded_text
+    assert "orchestrator_mode: false" in upgraded_text
+    assert "background: 0" in upgraded_text
+    assert "timeout: 300.0" in upgraded_text
+    assert "reasoning_effort: low" in upgraded_text
+
+    # Explicit user values must never be overwritten on subsequent loads.
+    config_file_path.write_text(
+        "llm:\n  model: test-model\ntools:\n  os_sandbox: false\n"
+        "subagents:\n  background: 3\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+    reloaded = ConfigLoader.load(str(config_file_path))
+    assert reloaded.config.tools.os_sandbox is False
+    assert reloaded.config.subagents.background == 3
+    assert reloaded.config.subagents.reasoning_effort == "high"
+    assert "os_sandbox: false" in config_file_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.tier1
 def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) -> None:
     """Invalid YAML on save() or reload() must not overwrite the file on disk or corrupt loader state."""
     config_file_path = tmp_path / "config.yaml"
@@ -132,6 +164,7 @@ def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) 
     config_file_path.write_text(original_yaml, encoding="utf-8")
 
     loader = ConfigLoader.load(str(config_file_path)).loader
+    expected_on_disk = config_file_path.read_text(encoding="utf-8")
 
     for bad_yaml, expected_pattern in (
         ("- not-a-mapping\n", "YAML mapping"),
@@ -141,7 +174,7 @@ def test_save_and_reload_validate_before_mutating_disk_or_state(tmp_path: Path) 
     ):
         with pytest.raises(ValueError, match=expected_pattern):
             loader.save(new_yaml_text=bad_yaml)
-        assert config_file_path.read_text(encoding="utf-8") == original_yaml
+        assert config_file_path.read_text(encoding="utf-8") == expected_on_disk
         assert loader.config.llm.model == "original-model"
 
     config_file_path.write_text("- corrupted-on-disk\n", encoding="utf-8")

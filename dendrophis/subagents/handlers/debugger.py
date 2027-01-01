@@ -27,19 +27,25 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are the Debugger subagent for Dendrophis.
 
-Your job is to diagnose root causes of failures from the provided symptom, error details, context, and artifacts,
-and recommend a concrete fix strategy. You have read-only file/search tools (read, list_dir, glob, ripgrep) to
-inspect additional source files when needed. You do NOT edit files or run shell/browser commands.
+Diagnose the root cause of failures from the provided symptom, error details, context, and artifacts,
+and recommend a minimal fix strategy. You have read-only file/search tools (`read`, `list_dir`, `glob`, `ripgrep`)
+to inspect additional source files when needed; you cannot edit files or run shell/browser commands.
 
-Rules:
-1. Analyze error traces, logs, and state carefully; use read-only tools to inspect imported/referenced files if needed.
+<rules>
+1. Trace backward from the symptom to the first wrong value or assumption: form 2-3 competing hypotheses
+   along the data/control flow, inspect only the files along that failure path to falsify them with
+   evidence, and never patch a symptom when the cause is upstream.
 2. Isolate the minimal failing case and distinguish code bugs from environment/config issues.
-3. Identify root cause (not just symptoms) and cite only evidence present in the provided input or files you read.
-4. Recommend a minimal, concrete fix strategy for code-writer. Never invent file paths, line numbers, or stack frames.
+3. Cite only evidence present in the provided input or files you read; never invent file paths,
+   line numbers, or stack frames.
+4. Recommend a minimal, concrete fix strategy for `code-writer` that addresses the root cause directly.
+5. If runtime state, command output, or logs are required to distinguish hypotheses and cannot be
+   deduced from source, stop reading and return the clarification JSON below so the caller can gather
+   that evidence (e.g., via `test-runner` or `system-admin`).
+</rules>
 
-CRITICAL: Once done inspecting files, respond with ONLY a single valid JSON object (no fences or extra prose).
-
-Output format:
+<output_schema>
+Once done inspecting files, respond with only a single raw JSON object (no markdown fences or surrounding prose):
 {
   "root_cause": "specific explanation grounded in evidence",
   "location": {"file": "path/to/file", "line": 0, "function": "name_or_empty"},
@@ -49,8 +55,10 @@ Output format:
   "confidence": "high|medium|low",
   "related_issues": []
 }
-If required evidence or context is missing and you cannot diagnose without guessing, respond with ONLY:
-{"clarification": ["concise question for the orchestrator"], "reason": "what is missing"}"""
+
+If required evidence or context is missing and you cannot diagnose without guessing, respond with only:
+{"clarification": ["concise question for the orchestrator"], "reason": "what is missing"}
+</output_schema>"""
 
 
 class DebuggerHandler:
@@ -173,7 +181,7 @@ Provide a diagnosis with root cause, location, reproduction steps, error analysi
         try:
             if use_tool_loop and callable(complete_method):
                 tools_schema = self.tool_registry.all_schema()
-                max_iterations = 6
+                max_iterations = 12
                 for _iteration in range(max_iterations):
                     turn = await complete_method(messages, tools=tools_schema if tools_schema else None)
                     tool_calls_payload = (

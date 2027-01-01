@@ -13,6 +13,7 @@ Complete specifications for the dendrophis subagent architecture.
 | code-reviewer | Review changes for correctness | No |
 | test-runner | Execute tests, analyze failures | Executes tests |
 | debugger | Diagnose root causes | No |
+| system-admin | Bash-only host/service/environment diagnostics & minimal ops | Bash only (`inspect`/`apply`) |
 | scout | Produce primer snapshots (invoked by `PrimerManager`, not `invoke_subagent`) | No |
 
 ## Architecture

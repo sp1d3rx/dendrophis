@@ -65,6 +65,12 @@ class SubagentRegistry:
                 modifies_files=False,
                 spec_path=self.specs_dir / "debugger.md",
             ),
+            "system-admin": AgentDefinition(
+                name="system-admin",
+                description="Bash-only host diagnostics, services, ports, and minimal ops",
+                modifies_files=False,
+                spec_path=self.specs_dir / "system-admin.md",
+            ),
             "scout": AgentDefinition(
                 name="scout",
                 description="Produce structured project understanding for primers",

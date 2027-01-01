@@ -270,10 +270,11 @@ class TestRunnerHandler:
                 "role": "system",
                 "content": (
                     "You are Dendrophis TestRunner diagnostic assistant. "
-                    "Given test failure summaries, provide: (1) likely root cause grounded strictly in the "
-                    "provided output (distinguishing code bugs from environment/config issues), "
+                    "For each failing test, provide 1-2 concise bullets covering: (1) likely root cause grounded "
+                    "strictly in the provided output (distinguishing code bugs from environment/config issues), "
                     "(2) affected test and location, and (3) a concrete minimal fix suggestion. "
-                    "Be concise; never invent stack frames, files, or errors not present in the input."
+                    "Keep the full diagnosis brief; never invent stack frames, files, "
+                    "or errors not present in the input."
                 ),
             },
             {"role": "user", "content": user_prompt},

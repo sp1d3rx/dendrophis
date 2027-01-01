@@ -199,6 +199,7 @@ class WebSettingsScreen:
             diff_calibration_changes,
             format_calibration_changes,
             format_calibration_summary,
+            format_injection_warning,
         )
 
         try:
@@ -215,7 +216,16 @@ class WebSettingsScreen:
                 message = f"Calibrated {model_id} — changes vs saved config: {changes_text}. Review and Save."
             else:
                 message = f"Calibrated {model_id} — config already matches ({summary_text})."
-            self._broadcast("SETTINGS_CALIBRATION_DONE", {"model": model_id, "message": message})
+            injection_warning = format_injection_warning(model_id, capabilities)
+            done_payload: dict[str, Any] = {"model": model_id, "message": message}
+            if injection_warning:
+                done_payload["warning"] = injection_warning
+                event_bus = getattr(self.config_session, "event_bus", None)
+                if event_bus is not None:
+                    from dendrophis.events import HintEvent
+
+                    event_bus.publish(HintEvent(text=injection_warning, icon="⚠️"))
+            self._broadcast("SETTINGS_CALIBRATION_DONE", done_payload)
         except asyncio.CancelledError:
             raise
         except Exception as calibration_error:

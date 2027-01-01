@@ -422,6 +422,11 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         parse=parse_int,
                     ),
                     FieldSpec(("tools", "parallel_tools"), "Allow Parallel Execution", WidgetKind.SWITCH),
+                    FieldSpec(
+                        ("tools", "os_sandbox"),
+                        "OS Kernel Sandbox (Seatbelt / bwrap)",
+                        WidgetKind.SWITCH,
+                    ),
                 ],
             ),
         ],

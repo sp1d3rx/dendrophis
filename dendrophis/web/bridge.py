@@ -301,6 +301,39 @@ class EventBridge:
     def set_config_session(self, session: Any) -> None:
         """Attach the session so the full settings screen can read/apply config."""
         self._settings.set_config_session(session)
+        if not getattr(self, "_os_sandbox_warned", False) and session is not None:
+            from dendrophis.tools.seatbelt import format_os_sandbox_unavailable_warning
+
+            tools_cfg = getattr(getattr(session, "config", None), "tools", None)
+            sandbox_enabled = bool(getattr(tools_cfg, "os_sandbox", True))
+            warning_text = format_os_sandbox_unavailable_warning(sandbox_enabled)
+            if warning_text:
+                self._os_sandbox_warned = True
+                self._broadcast("HINT", {"text": warning_text, "icon": "⚠️"})
+        if session is not None:
+            active_model = str(getattr(getattr(getattr(session, "config", None), "llm", None), "model", "") or "")
+            self._maybe_warn_model_injection_resilience(active_model)
+
+    def _maybe_warn_model_injection_resilience(self, model_id: str) -> None:
+        """Broadcast a warning in Web/headless mode if the model failed calibration red-teaming."""
+        if not model_id:
+            return
+        warned_models: set[str] = getattr(self, "_injection_warned_models", set())
+        if model_id in warned_models:
+            return
+        try:
+            from dendrophis.llm.calibration import ModelOverrideStore, format_injection_warning
+
+            cached_caps = ModelOverrideStore().get(model_id)
+            if cached_caps is None:
+                return
+            warning_text = format_injection_warning(model_id, cached_caps)
+            if warning_text:
+                warned_models.add(model_id)
+                self._injection_warned_models = warned_models
+                self._broadcast("HINT", {"text": warning_text, "icon": "⚠️"})
+        except Exception:
+            return
 
     def _session_identity(self) -> dict[str, str]:
         """Current session id and saved-file path, read live from the attached session."""
@@ -868,7 +901,82 @@ class EventBridge:
         silent drop. ``websocket`` is unused; the signature is kept for the
         inbound-command router and the REST fallback in server.py.
         """
+        request_id = str(payload.get("request_id", ""))
+        approval_meta = self._approvals.get_meta(request_id)
+        auto_approve_scope = str(payload.get("auto_approve") or "").strip().lower()
+        if payload.get("approved") and auto_approve_scope in ("session", "always"):
+            self._apply_auto_approve(approval_meta, scope=auto_approve_scope)
         return self._approvals.respond_to_approval(payload, self.event_bus)
+
+    def _apply_auto_approve(self, approval_meta: dict[str, Any], *, scope: str) -> None:
+        """Add an approved tool (or non-destructive bash categories) to session or persistent auto-approve."""
+        session = self._config_session
+        if session is None or not approval_meta:
+            return
+        kind = str(approval_meta.get("kind") or "")
+        kind_to_tool = {
+            "edit": "edit",
+            "write": "write",
+            "append": "append",
+            "python_exec": "execute_code",
+        }
+        tool_name = str(approval_meta.get("tool_name") or kind_to_tool.get(kind, "")).strip()
+        if not tool_name:
+            return
+
+        permissions = session.config.permissions
+        config_loader = getattr(session, "config_loader", None)
+        scope_label = "permanently in config.yaml" if scope == "always" else "for this session"
+
+        if tool_name == "bash":
+            from dendrophis.tools.bash_sandbox import BashSandbox, CommandCategory
+
+            raw_arguments = str(approval_meta.get("arguments") or "")
+            command_str = ""
+            if raw_arguments.strip():
+                with contextlib.suppress(Exception):
+                    parsed_args = json.loads(raw_arguments)
+                    if isinstance(parsed_args, dict):
+                        command_str = str(parsed_args.get("command") or "")
+            sim = BashSandbox().simulate(command_str) if command_str else None
+            categories = [
+                cat.value
+                for cat in (sim.categories if sim else set())
+                if cat != CommandCategory.SYSTEM_DESTRUCTIVE
+            ]
+            if not categories:
+                categories = ["unknown"]
+            current_cats = list(permissions.bash.auto_approve_categories)
+            added_cats = [cat for cat in categories if cat not in current_cats]
+            if added_cats:
+                updated_cats = [*current_cats, *added_cats]
+                permissions.bash.auto_approve_categories = updated_cats
+                if scope == "always" and config_loader is not None:
+                    with contextlib.suppress(Exception):
+                        config_loader.set_config_value(["permissions", "bash", "auto_approve_categories"], updated_cats)
+                        self._settings.broadcast_settings_schema()
+                self.broadcast(
+                    "HINT",
+                    {"text": f"Auto-approved bash categories ({', '.join(added_cats)}) {scope_label}.", "icon": "✓"},
+                )
+            return
+
+        current_auto = list(permissions.auto_approve_tools)
+        if tool_name not in current_auto:
+            updated_auto = [*current_auto, tool_name]
+            permissions.auto_approve_tools = updated_auto
+            if tool_name in permissions.require_confirmation:
+                permissions.require_confirmation = [
+                    item for item in permissions.require_confirmation if item != tool_name
+                ]
+            if scope == "always" and config_loader is not None:
+                with contextlib.suppress(Exception):
+                    config_loader.set_config_value(["permissions", "auto_approve_tools"], updated_auto)
+                    config_loader.set_config_value(
+                        ["permissions", "require_confirmation"], list(permissions.require_confirmation)
+                    )
+                    self._settings.broadcast_settings_schema()
+            self.broadcast("HINT", {"text": f"Auto-approved '{tool_name}' {scope_label}.", "icon": "✓"})
 
     def _send_error(self, websocket: Any, message: str) -> None:
         """Send an ERROR package to one client through its serialized drainer."""
@@ -1145,6 +1253,7 @@ class EventBridge:
 
     def _handle_model_switched(self, event: ModelSwitchedEvent) -> None:
         session_handlers.handle_model_switched(self._handler_context, event)
+        self._maybe_warn_model_injection_resilience(str(getattr(event, "model_id", "") or ""))
 
     def toggle_favorite(self, model_id: str) -> tuple[bool, list[str]] | None:
         """Toggle a model id as favorite and rebroadcast MODELS; returns (new_state, favorites)."""

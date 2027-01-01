@@ -50,7 +50,15 @@ class InvokeSubagentTool(BaseTool):
             "properties": {
                 "agent": {
                     "type": "string",
-                    "enum": ["researcher", "planner", "code-writer", "code-reviewer", "test-runner", "debugger"],
+                    "enum": [
+                        "researcher",
+                        "planner",
+                        "code-writer",
+                        "code-reviewer",
+                        "test-runner",
+                        "debugger",
+                        "system-admin",
+                    ],
                     "description": "Which subagent to invoke",
                 },
                 "task": {
@@ -68,9 +76,11 @@ class InvokeSubagentTool(BaseTool):
                         "never write-locked; *.md/*.markdown/*.rst/*.txt are read-only by default unless edited), "
                         "patterns (list of regexes), path (dir scope), include (glob), "
                         "constraints (dict/str for planner or code-writer), "
-                        "sources (researcher: ['files', 'memory', 'codebase']), depth ('quick' | 'thorough'), "
+                        "sources (researcher: ['files', 'memory', 'codebase']; add 'web' for isolated web lookup), "
+                        "depth ('quick' | 'thorough'), "
                         "error (dict for debugger), artifacts (list for debugger), "
-                        "target/command/options (test-runner), diff/focus (code-reviewer)."
+                        "target/command/options (test-runner), diff/focus (code-reviewer), "
+                        "mode ('inspect'|'apply')/target/allow_sudo (system-admin)."
                     ),
                 },
             },

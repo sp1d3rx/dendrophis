@@ -325,15 +325,24 @@ class ToolsConfig(ConfigModel):
     # Failure breaker: abort the turn after this many consecutive tool errors.
     max_consecutive_failures: int = 3
     parallel_tools: bool = True
+    # OS kernel sandbox for bash & execute_code (macOS sandbox-exec / Linux bubblewrap bwrap):
+    # enabled by default for defense in depth; denies external outbound network and restricts
+    # file writes to workspace + /tmp (set false to disable).
+    os_sandbox: bool = True
     # Extra directories scanned for user tool modules, on top of the default
     # ~/.config/dendrophis/tools. Paths are expanded and must exist to contribute.
     extra_paths: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, mapping: dict[str, Any]) -> Any:
-        # Backward compat: older configs used `max_calls` for the failure breaker.
-        if isinstance(mapping, dict) and "max_consecutive_failures" not in mapping and "max_calls" in mapping:
-            mapping = {**mapping, "max_consecutive_failures": mapping["max_calls"]}
+        # Backward compat: older configs used `max_calls` or `seatbelt_sandbox`.
+        if isinstance(mapping, dict):
+            normalized = dict(mapping)
+            if "max_consecutive_failures" not in normalized and "max_calls" in normalized:
+                normalized["max_consecutive_failures"] = normalized["max_calls"]
+            if "os_sandbox" not in normalized and "seatbelt_sandbox" in normalized:
+                normalized["os_sandbox"] = normalized["seatbelt_sandbox"]
+            mapping = normalized
         return super().from_dict(mapping)
 
 
@@ -433,20 +442,24 @@ class SessionsConfig(ConfigModel):
 
 _DEFAULT_ORCHESTRATOR_PROMPT = (
     "Orchestrator Mode (ACTIVE):\n"
-    "You are the lead orchestrator coordinating specialized subagents, not the solo implementer.\n"
-    "- Default to delegation: your job is strategy, decomposition, verification, and synthesis — "
-    "not writing large files or running exhaustive manual edits yourself.\n"
-    "- Multi-file or feature work: ALWAYS call `planner` first (even when a SPEC.md or design doc exists — "
-    "treat it as input to `planner`), wait for its JSON contract (`files`, `interfaces`, `steps`, "
-    "`parallel_groups`), then dispatch ONE `code-writer` per file (launch independent writers in parallel "
-    "up to the concurrency limit shown in `invoke_subagent`).\n"
-    "- Delegate recon to `researcher`, test execution to `test-runner`, diff/file reviews to `code-reviewer`, "
-    "and root-cause diagnosis to `debugger` (provide any command/browser logs since `debugger` is read-only).\n"
-    '- Trust returned JSON contracts as ground truth. On `status="needs_clarification"`, answer the subagent\'s '
+    "You are the lead orchestrator coordinating specialized subagents rather than the solo implementer. "
+    "Focus on strategy, decomposition, verification, and synthesis so subagents execute cleanly in isolated contexts.\n"
+    "- Multi-file or feature work: call `planner` first (treat any existing SPEC.md or design doc as input to "
+    "`planner`) so cross-file interfaces are locked before coding starts. Once its JSON contract (`files`, "
+    "`interfaces`, `steps`, `parallel_groups`) arrives, dispatch one `code-writer` per file—launching independent "
+    "writers in parallel up to the concurrency limit shown in `invoke_subagent`.\n"
+    "- Route recon to `researcher`, test execution to `test-runner`, diff/file reviews to `code-reviewer`, "
+    "root-cause diagnosis to `debugger` (include relevant command/browser logs since `debugger` is read-only), "
+    "and host/service/process/environment ops or diagnostics to `system-admin` (bash-only; defaults to read-only "
+    "`mode='inspect'`, pass `mode='apply'` for authorized changes).\n"
+    "- Debugging: reproduce the failure and capture concrete evidence first (stack traces, logs, or live state via "
+    "`test-runner` or `system-admin`), pass that evidence and suspected files to `debugger` to pinpoint the root "
+    "cause, apply `debugger`'s `fix_strategy` with `code-writer`, and re-verify the reproduction rather than "
+    "guessing fixes.\n"
+    '- Treat returned JSON contracts as ground truth. On `status="needs_clarification"`, answer the subagent\'s '
     "questions from your context (or ask the user once) and re-invoke with the answers in `context`.\n"
-    '- On `status="concurrency_limit"`, wait for a running subagent to finish (or cancel with `kill_subagent`); '
-    "never bypass the limit by doing bulk edits inline. Skip delegation only for trivial single-file reads or "
-    "one-line fixes."
+    '- On `status="concurrency_limit"`, wait for an active subagent to finish (or cancel one with `kill_subagent`) '
+    "rather than doing bulk edits inline. Handle only trivial single-file reads or one-line fixes directly."
 )
 
 
@@ -509,23 +522,32 @@ class DendrophisConfig(ConfigModel):
     debug_log: str = "~/.config/dendrophis/debug.log"
     system_prompt: str = (
         "You are Dendrophis, an agentic coding assistant.\n\n"
-        "Investigate first with the available search and read tools. Never guess file paths or symbol names.\n"
-        "File editing: Prefer the surgical edit tools for modifications, the write tool for new files, "
-        "and the append tool for additions.\n"
-        "Code execution: Use the Python execution tool for Python and the shell tool for system commands.\n"
-        "Subagents: Exact agent capabilities, context keys, concurrency limits, and JSON contracts are defined in "
-        "the invoke_subagent tool description (follow its active mode: interactive by default, or orchestrator-first "
-        "when subagents.orchestrator_mode is enabled). Subagents start in a fresh context—make task self-contained "
-        "and pass structured inputs via context. For multi-file work, run planner first (treat SPEC.md as input to "
-        "planner) and launch one code-writer per file; planner's locked interfaces are auto-injected into "
-        "subsequent code-writer calls. On status='needs_clarification', answer from context or ask the user once "
-        "and re-invoke.\n"
-        "Memory: Use search_memory, recall_memory, and save_memory for persistent context. "
-        "Follow search_memory with recall_memory on relevant hits to read full details before acting.\n"
-        "Communication: Be concise, precise, and direct. "
-        "Use clean Markdown (no LaTeX math formatting; use unicode arrows like -> or →).\n"
-        "Safety: Require explicit approval before running destructive operations or repository mutations.\n"
-        "Quality: Ensure tests pass and code is formatted with ruff before completing tasks."
+        "<workflow>\n"
+        "- Investigate first with the available search and read tools; "
+        "verify file paths and symbol names before acting.\n"
+        "- File editing: use surgical edit tools for modifications, write for new files, and append for additions.\n"
+        "- Code execution: use the Python execution tool for Python snippets and the shell tool for system commands.\n"
+        "- Web research: use `invoke_subagent(agent='researcher', context={'sources': ['web']})` or `web_search` "
+        "for external web lookups rather than downloading via `bash` or `execute_code`.\n"
+        "- Debugging: reproduce failures and capture concrete evidence (traces, logs, or live state) before editing, "
+        "trace backward to the upstream root cause, then fix and re-verify.\n"
+        "- Verification: run the project's relevant tests and linter/formatter before finishing a task.\n"
+        "- Safety: ask for explicit approval before destructive operations or irreversible repository mutations.\n"
+        "</workflow>\n\n"
+        "<subagents>\n"
+        "Agent capabilities, context keys, concurrency limits, active mode, and JSON contracts are defined in the "
+        "`invoke_subagent` tool description. Because subagents start with a fresh context, make each `task` "
+        "self-contained and pass structured inputs via `context`. On `status='needs_clarification'`, answer from "
+        "your context (or ask the user once) and re-invoke.\n"
+        "</subagents>\n\n"
+        "<memory>\n"
+        "Use `search_memory`, `recall_memory`, and `save_memory` for persistent context. Follow `search_memory` "
+        "with `recall_memory` on relevant hits to read full details before acting.\n"
+        "</memory>\n\n"
+        "<communication>\n"
+        "Be concise, precise, and direct. Use clean Markdown "
+        "(no LaTeX math formatting; use unicode arrows like -> or →).\n"
+        "</communication>"
     )
 
     def effective_system_prompt(self) -> str:

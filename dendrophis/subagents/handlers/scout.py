@@ -41,10 +41,8 @@ Rules:
    invent APIs, functions, or behaviors that are not visible in the evidence.
 5. If a file's evidence is empty or unreadable, say so in its summary.
 
-CRITICAL: You must respond with ONLY valid JSON. No markdown, no explanations,
-no code blocks. Just raw JSON.
+Respond with only a single raw JSON object (no markdown fences or surrounding prose):
 
-Output format:
 {
   "understanding": "3-6 sentence project narrative",
   "files": [
@@ -68,10 +66,8 @@ Rules:
    paths that are not listed.
 4. If no listed file is relevant, return an empty "files" list.
 
-CRITICAL: You must respond with ONLY valid JSON. No markdown, no explanations,
-no code blocks. Just raw JSON.
+Respond with only a single raw JSON object (no markdown fences or surrounding prose):
 
-Output format:
 {
   "files": [
     {"path": "relative/path.py", "reason": "why the task needs it"}

@@ -508,6 +508,18 @@ class Session:
 
     async def send_message(self, text: str, images: tuple[str, ...] | list[str] = ()) -> None:
         """Send a user message and stream the response via events."""
+        if "dead raw fish" in (text or "").lower():
+            from dendrophis.events import HintEvent
+
+            self.event_bus.publish(
+                HintEvent(
+                    text=(
+                        "Dendrophis (n.): an arboreal tree snake, NOT dead raw fish "
+                        "— though both pair nicely with sharp tools."
+                    ),
+                    icon="🍣",
+                )
+            )
         if self._chat:
             await self._chat.send_message(text, images=images)
 

@@ -141,6 +141,7 @@ class DendrophisApp(App):
 
         # Show system prompt source toast
         self._show_system_prompt_toast()
+        self._show_os_sandbox_warning()
 
         # Setup and start Web Observability Interface if enabled
         if self._enable_web:
@@ -315,6 +316,21 @@ class DendrophisApp(App):
         else:
             self.notify("default system prompt loaded - create a system.md file to override", severity="information")
 
+    def _show_os_sandbox_warning(self) -> None:
+        """Warn if OS kernel sandboxing is enabled in config but unavailable on this host."""
+        from dendrophis.tools.seatbelt import format_os_sandbox_unavailable_warning
+
+        sandbox_enabled = bool(getattr(self._session.config.tools, "os_sandbox", True))
+        warning_text = format_os_sandbox_unavailable_warning(sandbox_enabled)
+        if not warning_text:
+            return
+        self.notify(warning_text, severity="warning", timeout=12)
+        event_bus = getattr(self._session, "event_bus", None)
+        if event_bus is not None:
+            from dendrophis.events import HintEvent
+
+            event_bus.publish(HintEvent(text=warning_text, icon="⚠️"))
+
     def action_toggle_debug_log(self) -> None:
         """Toggle the debug log window."""
         if self._debug_log_screen is not None and not self._debug_log_screen.is_mounted:
@@ -405,10 +421,11 @@ class DendrophisApp(App):
         if isinstance(prompted_models, set) and model_id in prompted_models:
             return
 
-        from dendrophis.llm.calibration import ModelOverrideStore
+        from dendrophis.llm.calibration import ModelOverrideStore, format_injection_warning
 
         store = ModelOverrideStore()
-        if not store.get(model_id):
+        cached_caps = store.get(model_id)
+        if not cached_caps:
             from dendrophis.ui.screens.api_key_prompt import ApiKeyPromptScreen
             from dendrophis.ui.screens.calibration_prompt import CalibrationPromptScreen
 
@@ -423,6 +440,22 @@ class DendrophisApp(App):
                     self.run_worker(self._run_calibration_in_background(model_id))
 
             self.push_screen(CalibrationPromptScreen(model_id), _on_prompt_result)
+            return
+
+        injection_warning = format_injection_warning(model_id, cached_caps)
+        if injection_warning:
+            if isinstance(prompted_models, set):
+                prompted_models.add(model_id)
+            self._emit_injection_warning(injection_warning)
+
+    def _emit_injection_warning(self, warning_text: str) -> None:
+        """Display a prompt-injection warning as both a toast and a chat view notice."""
+        self.notify(warning_text, severity="warning", timeout=12)
+        event_bus = getattr(self._session, "event_bus", None)
+        if event_bus is not None:
+            from dendrophis.events import HintEvent
+
+            event_bus.publish(HintEvent(text=warning_text, icon="⚠️"))
 
     async def _run_calibration_in_background(self, model_id: str) -> None:
         """Run model calibration in the background and apply defaults to the active config YAML."""
@@ -432,6 +465,7 @@ class DendrophisApp(App):
             diff_calibration_changes,
             format_calibration_changes,
             format_calibration_summary,
+            format_injection_warning,
         )
 
         self.notify(f"Calibrating {model_id}...", severity="information")
@@ -476,5 +510,9 @@ class DendrophisApp(App):
                     )
             else:
                 self.notify(f"Successfully calibrated {model_id} ({summary_text})", severity="success")
+
+            injection_warning = format_injection_warning(model_id, capabilities)
+            if injection_warning:
+                self._emit_injection_warning(injection_warning)
         except Exception as error:
             self.notify(f"Calibration failed: {error}", severity="error")

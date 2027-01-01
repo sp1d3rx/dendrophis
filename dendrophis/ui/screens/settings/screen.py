@@ -882,6 +882,7 @@ class SettingsScreen(Screen):
         set_nested(raw, ["memory", "association_max_interval"], association_max_interval)
         set_nested(raw, ["tools", "max_consecutive_failures"], max_consecutive_failures)
         set_nested(raw, ["tools", "parallel_tools"], self._get_bool("tools_parallel_tools"))
+        set_nested(raw, ["tools", "os_sandbox"], self._get_bool("tools_os_sandbox"))
 
         if self._session.config_loader.system_prompt_source != "system.md":
             set_nested(raw, ["system_prompt"], self.query_one("#system_prompt", TextArea).text)

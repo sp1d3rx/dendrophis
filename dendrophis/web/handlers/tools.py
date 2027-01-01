@@ -57,7 +57,12 @@ def handle_approval_response(context: HandlerContext, event: Any) -> None:
 
 def handle_tool_confirmation_request(context: HandlerContext, event: ToolConfirmationRequestEvent) -> None:
     with context.state_lock:
-        context.approvals.record(event.request_id, "tool_confirmation")
+        context.approvals.record(
+            event.request_id,
+            "tool_confirmation",
+            tool_name=event.tool_name,
+            arguments=event.arguments,
+        )
     context.broadcast(
         "APPROVAL",
         {

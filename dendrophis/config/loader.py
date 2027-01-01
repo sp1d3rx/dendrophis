@@ -79,6 +79,37 @@ def discover_config_files() -> list[Path]:
     return unique
 
 
+_AUTO_UPGRADE_DEFAULTS: tuple[tuple[str, str, Any, tuple[str, ...]], ...] = (
+    ("tools", "os_sandbox", True, ("seatbelt_sandbox",)),
+    ("subagents", "orchestrator_mode", False, ()),
+    ("subagents", "background", 0, ()),
+    ("subagents", "timeout", 300.0, ()),
+    ("subagents", "reasoning_effort", "low", ()),
+)
+
+
+def _upgrade_missing_config_defaults(disk_raw: dict[str, Any]) -> bool:
+    """Backfill newly introduced default keys into an existing config mapping.
+
+    Returns True when disk_raw was modified so ConfigLoader.load() can persist
+    the upgrade cleanly while preserving existing comments and formatting.
+    """
+    modified = False
+    for section_key, field_key, default_value, alias_keys in _AUTO_UPGRADE_DEFAULTS:
+        section_val = disk_raw.get(section_key)
+        if section_val is None:
+            disk_raw[section_key] = {field_key: default_value}
+            modified = True
+            continue
+        if not isinstance(section_val, dict):
+            continue
+        if field_key in section_val or any(alias in section_val for alias in alias_keys):
+            continue
+        section_val[field_key] = default_value
+        modified = True
+    return modified
+
+
 def _build_effective_dict(disk_raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """Overlay DENDROPHIS_* env vars and local system.md onto a copy of disk_raw without mutating disk_raw."""
     effective_raw: dict[str, Any] = copy.deepcopy(dict(disk_raw))
@@ -147,6 +178,14 @@ class ConfigLoader:
         disk_raw = yaml_parser.load(resolved_path.read_text(encoding="utf-8")) or {}
         if not isinstance(disk_raw, dict):
             raise ValueError(f"Config file must contain a YAML mapping: {resolved_path}")
+        if _upgrade_missing_config_defaults(disk_raw):
+            try:
+                upgrade_buffer = io.StringIO()
+                yaml_parser.dump(disk_raw, upgrade_buffer)
+                resolved_path.write_text(upgrade_buffer.getvalue(), encoding="utf-8")
+                ensure_secure_file(resolved_path)
+            except OSError:
+                pass
         effective_raw, system_prompt_source = _build_effective_dict(disk_raw)
         config = DendrophisConfig.from_dict(effective_raw)
         loader = cls(

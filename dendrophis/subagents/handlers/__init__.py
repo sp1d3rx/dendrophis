@@ -12,6 +12,8 @@ from .planner import execute as planner_execute
 from .researcher import ResearcherHandler
 from .scout import ScoutHandler
 from .scout import execute as scout_execute
+from .system_admin import SystemAdminHandler
+from .system_admin import execute as system_admin_execute
 from .test_runner import TestRunnerHandler
 
 __all__ = [
@@ -21,9 +23,11 @@ __all__ = [
     "PlannerHandler",
     "ResearcherHandler",
     "ScoutHandler",
+    "SystemAdminHandler",
     "TestRunnerHandler",
     "code_reviewer_execute",
     "debugger_execute",
     "planner_execute",
     "scout_execute",
+    "system_admin_execute",
 ]

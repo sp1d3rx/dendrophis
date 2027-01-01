@@ -563,6 +563,7 @@
         settingsCalibrating = false;
         syncCalibrationButtonState();
         if (payload.error) settingsSetStatus(`Calibration failed: ${payload.error}`);
+        else if (payload.warning) settingsSetStatus(`${payload.message || 'Calibrated.'} ⚠️ ${payload.warning}`);
         else settingsSetStatus(payload.message || 'Calibrated.');
         break;
       case 'TOOL_CALL_DELTA':
@@ -7115,7 +7116,15 @@
     appendChatSystemLine('error', `Approval failed: ${restResult.message}`);
   }
 
-  function sendApprovalResponse(cardEl, requestId, approved, selectedOption, optimisticPhase, optimisticPayload) {
+  function sendApprovalResponse(
+    cardEl,
+    requestId,
+    approved,
+    selectedOption,
+    optimisticPhase,
+    optimisticPayload,
+    autoApproveScope
+  ) {
     if (cardEl && (cardEl.dataset.approvalState === 'submitting' || cardEl.dataset.approvalState === 'confirmed')) {
       return;
     }
@@ -7131,6 +7140,9 @@
       approved: approved,
       selected_option: selectedOption === undefined ? null : selectedOption
     };
+    if (autoApproveScope === 'session' || autoApproveScope === 'always') {
+      envelope.auto_approve = autoApproveScope;
+    }
     if (socket && socket.readyState === WebSocket.OPEN) {
       try {
         socket.send(JSON.stringify(envelope));
@@ -7301,6 +7313,26 @@
       });
       actionsEl.appendChild(approveBtn);
       actionsEl.appendChild(rejectBtn);
+
+      const autoGroupEl = document.createElement('div');
+      autoGroupEl.className = 'chat-approval-auto-group';
+      const autoSessionBtn = document.createElement('button');
+      autoSessionBtn.className = 'chat-approval-btn auto-approve';
+      autoSessionBtn.textContent = 'Auto-approve (session)';
+      autoSessionBtn.title = 'Approve now and auto-approve this tool/category for the rest of this session';
+      autoSessionBtn.addEventListener('click', () => {
+        sendApprovalResponse(cardEl, payload.request_id, true, undefined, 'approved', payload, 'session');
+      });
+      const autoAlwaysBtn = document.createElement('button');
+      autoAlwaysBtn.className = 'chat-approval-btn auto-approve';
+      autoAlwaysBtn.textContent = 'Auto-approve (always)';
+      autoAlwaysBtn.title = 'Approve now and save auto-approval to config.yaml';
+      autoAlwaysBtn.addEventListener('click', () => {
+        sendApprovalResponse(cardEl, payload.request_id, true, undefined, 'approved', payload, 'always');
+      });
+      autoGroupEl.appendChild(autoSessionBtn);
+      autoGroupEl.appendChild(autoAlwaysBtn);
+      actionsEl.appendChild(autoGroupEl);
     }
     cardEl.appendChild(actionsEl);
 

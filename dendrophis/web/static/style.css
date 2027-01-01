@@ -1953,6 +1953,28 @@ body {
   border-color: rgba(34, 197, 94, 0.35);
 }
 
+.chat-approval-auto-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-color);
+  flex-wrap: wrap;
+}
+
+.chat-approval-btn.auto-approve {
+  color: var(--text-muted);
+  border-style: dashed;
+  font-size: 0.62rem;
+  padding: 3px 9px;
+}
+
+.chat-approval-btn.auto-approve:hover {
+  color: var(--accent-green);
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
 .chat-approval-btn.approve:hover {
   background: rgba(34, 197, 94, 0.12);
 }

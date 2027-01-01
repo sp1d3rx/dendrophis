@@ -17,6 +17,7 @@ class SubagentRequest:
         "code-reviewer",
         "test-runner",
         "debugger",
+        "system-admin",
         "scout",
     ]
     task_id: str
