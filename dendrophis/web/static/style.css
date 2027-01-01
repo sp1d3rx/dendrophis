@@ -1787,6 +1787,27 @@ body {
   border-color: var(--accent-rose);
 }
 
+.chat-queue-badge {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent-cyan);
+  font-size: 0.74rem;
+  font-family: var(--font-mono, monospace);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chat-queue-badge:hover {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: var(--accent-rose);
+  color: var(--accent-rose);
+}
+
 .chat-slash-menu {
   position: absolute;
   left: 10px;

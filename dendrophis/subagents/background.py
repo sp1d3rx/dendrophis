@@ -8,6 +8,7 @@ session as a system message via the registered result handler.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import time
 import uuid
@@ -16,9 +17,66 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+_DEFAULT_READONLY_PATTERNS: tuple[str, ...] = ("*.md", "*.markdown", "*.rst", "*.txt")
 
-def _normalize_target_files(payload: dict[str, Any] | None, context: dict[str, Any] | None) -> tuple[str, ...]:
-    """Extract normalized unique target file paths from payload/context."""
+
+def _extract_readonly_patterns(payload: dict[str, Any] | None, context: dict[str, Any] | None) -> list[str]:
+    """Collect explicit readonly_references (and legacy reference_files) patterns."""
+    patterns: list[str] = []
+    for source in (context, payload):
+        if not isinstance(source, dict):
+            continue
+        for key in ("readonly_references", "reference_files"):
+            raw_list = source.get(key)
+            if isinstance(raw_list, list):
+                patterns.extend(item.strip() for item in raw_list if isinstance(item, str) and item.strip())
+    return patterns
+
+
+def _matches_any_pattern(canonical_path: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    """Match a normalized path or its basename against exact paths or glob wildcards."""
+    basename = Path(canonical_path).name
+    lowered_path = canonical_path.lower()
+    lowered_base = basename.lower()
+    for raw_pattern in patterns:
+        cleaned = (
+            raw_pattern.strip()
+            if any(ch in raw_pattern for ch in "*?[")
+            else Path(raw_pattern.strip()).as_posix().lstrip("./")
+        )
+        lowered_pat = cleaned.lower()
+        if (
+            fnmatch.fnmatch(lowered_path, lowered_pat)
+            or fnmatch.fnmatch(lowered_base, lowered_pat)
+            or lowered_path == lowered_pat
+            or lowered_base == lowered_pat
+        ):
+            return True
+    return False
+
+
+def _is_explicitly_edited_in_task(path_str: str, task_text: str) -> bool:
+    """True when task text explicitly asks to write/edit/update/create/modify this file."""
+    basename = Path(path_str).name.lower()
+    lowered_task = task_text.lower()
+    edit_verbs = ("write ", "edit ", "update ", "create ", "modify ")
+    return any(
+        f"{verb}{basename}" in lowered_task or f"{verb}{path_str.lower()}" in lowered_task for verb in edit_verbs
+    )
+
+
+def _normalize_target_files(
+    payload: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+    *,
+    for_write_lock: bool = False,
+) -> tuple[str, ...]:
+    """Extract normalized unique target file paths from payload/context.
+
+    When ``for_write_lock`` is True, exclude any file matched by
+    ``readonly_references`` (exact path or glob wildcard like ``"*.md"``), plus
+    default doc patterns unless explicitly targeted for editing in ``task``.
+    """
     raw_files: list[Any] = []
     for source in (context, payload):
         if isinstance(source, dict):
@@ -37,6 +95,19 @@ def _normalize_target_files(payload: dict[str, Any] | None, context: dict[str, A
         if canonical not in seen:
             seen.add(canonical)
             normalized.append(canonical)
+    if for_write_lock and normalized:
+        explicit_readonly = _extract_readonly_patterns(payload, context)
+        task_text = str((payload or {}).get("task", ""))
+        writable: list[str] = []
+        for path_str in normalized:
+            if explicit_readonly and _matches_any_pattern(path_str, explicit_readonly):
+                continue
+            if _matches_any_pattern(path_str, _DEFAULT_READONLY_PATTERNS) and not _is_explicitly_edited_in_task(
+                path_str, task_text
+            ):
+                continue
+            writable.append(path_str)
+        return tuple(writable)
     return tuple(normalized)
 
 
@@ -147,7 +218,7 @@ class BackgroundRegistry:
         """Return active code-writer file-ownership conflicts for the requested files."""
         if agent != "code-writer":
             return []
-        requested_files = _normalize_target_files(payload, context)
+        requested_files = _normalize_target_files(payload, context, for_write_lock=True)
         if not requested_files:
             return []
         requested_set = set(requested_files)
@@ -173,7 +244,7 @@ class BackgroundRegistry:
     ) -> str:
         """Start a run in the background and return its id immediately."""
         run_id = uuid.uuid4().hex[:12]
-        owned_files = _normalize_target_files(payload, context)
+        owned_files = _normalize_target_files(payload, context, for_write_lock=(agent == "code-writer"))
         run = BackgroundRun(run_id=run_id, agent=agent, task=task, files=owned_files)
         self._runs[run_id] = run
 

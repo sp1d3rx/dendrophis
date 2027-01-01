@@ -21,10 +21,12 @@ SUBAGENT_CATALOG: tuple[SubagentSpec, ...] = (
         name="code-writer",
         capability="modifies files",
         summary=(
-            "focused file implementation/refactor; runs tools without approval prompts, so scope tightly "
-            "(receives locked planner interfaces automatically when a plan exists)"
+            "focused file implementation/refactor; runs tools without approval prompts, so scope tightly; "
+            "pass write target(s) in files and read-only paths or wildcards (e.g. '*.md', 'js/world.js') in "
+            "readonly_references (never write-locked; '*.md'/'*.markdown'/'*.rst'/'*.txt' are read-only by default "
+            "unless task asks to edit them); receives locked planner interfaces automatically when a plan exists"
         ),
-        context_keys=("files", "patterns", "constraints"),
+        context_keys=("files", "readonly_references", "patterns", "constraints"),
         result_keys=("changes", "summary", "diff_summary", "verification"),
     ),
     SubagentSpec(

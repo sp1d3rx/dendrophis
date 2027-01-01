@@ -304,7 +304,7 @@ def test_background_file_ownership_lock_and_list_runs_files() -> None:
             await asyncio.sleep(5)
             return _success_result("late")
 
-        registry = BackgroundRegistry(lambda _message: None, max_concurrent=3)
+        registry = BackgroundRegistry(lambda _message: None, max_concurrent=6)
         first_run = registry.spawn(
             "code-writer",
             "Write world.js",
@@ -328,14 +328,53 @@ def test_background_file_ownership_lock_and_list_runs_files() -> None:
             assert conflict_outcome["status"] == "file_locked"
             assert conflict_outcome["conflicts"] == [{"file": "projects/ant-farm/js/world.js", "run_id": first_run}]
 
-            # Different file proceeds cleanly.
+            # Different file proceeds cleanly even when both writers share a read-only SPEC.md.
             ok_outcome = await InvokeSubagentTool().execute(
                 agent="code-writer",
                 task="Write ant.js",
-                context={"files": ["projects/ant-farm/js/ant.js"]},
+                context={"files": ["projects/ant-farm/SPEC.md", "projects/ant-farm/js/ant.js"]},
             )
             assert ok_outcome["success"] is True
             assert ok_outcome["status"] == "spawned"
+
+            # A third writer sharing SPEC.md with a distinct JS file also does NOT conflict on SPEC.md.
+            third_outcome = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Write colony.js",
+                context={"files": ["projects/ant-farm/SPEC.md", "projects/ant-farm/js/colony.js"]},
+            )
+            assert third_outcome["success"] is True
+            assert third_outcome["status"] == "spawned"
+            # Even if orchestrator passes ONLY SPEC.md in files (naming the new JS file in task),
+            # SPEC.md is never write-locked across parallel code-writers.
+            spec_only_a = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Create projects/ant-farm/js/render.js",
+                context={"files": ["projects/ant-farm/SPEC.md"]},
+            )
+            assert spec_only_a["success"] is True
+            assert spec_only_a["status"] == "spawned"
+
+            spec_only_b = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Create projects/ant-farm/js/input.js",
+                context={"files": ["projects/ant-farm/SPEC.md"]},
+            )
+            assert spec_only_b["success"] is True
+            assert spec_only_b["status"] == "spawned"
+
+            # Explicit readonly_references (exact path or wildcard) exempts ANY file from write locks,
+            # even a .js file currently locked by another writer.
+            readonly_js = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Create projects/ant-farm/js/main.js referencing world.js",
+                context={
+                    "files": ["projects/ant-farm/js/world.js", "projects/ant-farm/js/main.js"],
+                    "readonly_references": ["projects/ant-farm/js/world.js", "*.md"],
+                },
+            )
+            assert readonly_js["success"] is True
+            assert readonly_js["status"] == "spawned"
         finally:
             await registry.aclose()
             set_background_registry(None)

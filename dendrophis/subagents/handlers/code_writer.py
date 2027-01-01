@@ -6,6 +6,8 @@ import ast
 import asyncio
 import contextlib
 import copy
+import fnmatch
+import glob as glob_module
 import json
 import logging
 import shutil
@@ -245,11 +247,11 @@ class CodeWriterHandler:
         files = request.payload.get("files") or (request.context.get("files") if request.context else []) or []
         context = request.context
 
-        allowed_write_paths = self._normalize_allowed_write_paths(files)
+        allowed_write_paths = self._normalize_allowed_write_paths(files, task, context)
         context_manager = self._build_isolated_context(task, files, context)
 
         changes: list[dict[str, Any]] = []
-        max_iterations = 20
+        max_iterations = 40
         iteration = 0
         final_summary: str = ""
         consecutive_tool_errors = 0
@@ -393,9 +395,26 @@ class CodeWriterHandler:
 
         prompt_sections: list[str] = []
 
-        if files:
+        all_referenced_files = list(files)
+        for ref_key in ("readonly_references", "reference_files"):
+            raw_refs = context.get(ref_key) if isinstance(context, dict) else None
+            if not isinstance(raw_refs, list):
+                continue
+            for ref_entry in raw_refs:
+                if not isinstance(ref_entry, str) or not ref_entry.strip():
+                    continue
+                cleaned_ref = ref_entry.strip()
+                if any(wildcard in cleaned_ref for wildcard in "*?["):
+                    expanded = sorted(glob_module.glob(cleaned_ref, recursive=True))[:10]
+                    for matched_path in expanded:
+                        if matched_path not in all_referenced_files:
+                            all_referenced_files.append(matched_path)
+                elif cleaned_ref not in all_referenced_files:
+                    all_referenced_files.append(cleaned_ref)
+
+        if all_referenced_files:
             file_sections: list[str] = []
-            for file_path in files:
+            for file_path in all_referenced_files:
                 path = Path(file_path)
                 if _is_dev_path(path):
                     file_sections.append(f"--- {file_path} ---\n[Access to /dev blocked]")
@@ -463,10 +482,31 @@ class CodeWriterHandler:
             return ""
         return Path(cleaned).as_posix().lstrip("./") or cleaned
 
-    def _normalize_allowed_write_paths(self, files: Any) -> set[str]:
-        """Build the normalized set of explicitly assigned file targets for write-scope enforcement."""
+    def _normalize_allowed_write_paths(
+        self,
+        files: Any,
+        task: str = "",
+        context: dict[str, Any] | None = None,
+    ) -> set[str]:
+        """Build the normalized set of explicitly assigned file targets for write-scope enforcement.
+
+        Excludes files matched by ``readonly_references`` (exact paths or wildcards
+        like ``"*.md"``) and default doc patterns when not explicitly targeted for
+        editing in ``task``.
+        """
         if not isinstance(files, list) or not files:
             return set()
+        default_doc_patterns = ("*.md", "*.markdown", "*.rst", "*.txt")
+        explicit_readonly: list[str] = []
+        if isinstance(context, dict):
+            for ref_key in ("readonly_references", "reference_files"):
+                raw_refs = context.get(ref_key)
+                if isinstance(raw_refs, list):
+                    explicit_readonly.extend(
+                        item.strip() for item in raw_refs if isinstance(item, str) and item.strip()
+                    )
+        lowered_task = str(task).lower()
+        edit_verbs = ("write ", "edit ", "update ", "create ", "modify ")
         allowed: set[str] = set()
         for entry in files:
             if not isinstance(entry, str) or not entry.strip():
@@ -476,8 +516,21 @@ class CodeWriterHandler:
             if candidate.exists() and candidate.is_dir():
                 return set()
             canonical = self._canonical_rel_path(entry)
-            if canonical:
-                allowed.add(canonical)
+            if not canonical:
+                continue
+            lowered_path = canonical.lower()
+            lowered_base = candidate.name.lower()
+            if any(
+                fnmatch.fnmatch(lowered_path, pat.lower()) or fnmatch.fnmatch(lowered_base, pat.lower())
+                for pat in explicit_readonly
+            ):
+                continue
+            if any(fnmatch.fnmatch(lowered_base, pat) for pat in default_doc_patterns) and not any(
+                f"{verb}{lowered_base}" in lowered_task or f"{verb}{lowered_path}" in lowered_task
+                for verb in edit_verbs
+            ):
+                continue
+            allowed.add(canonical)
         return allowed
 
     def _check_write_scope(self, tool_call: Any, allowed_write_paths: set[str]) -> str | None:

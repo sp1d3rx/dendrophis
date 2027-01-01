@@ -1324,6 +1324,12 @@ class ChatOrchestrator:
                 self._log("Tool execution cancelled; exiting loop cleanly")
                 return
 
+            if results and all(
+                result_item.name == "sleep_until" and not _did_result_fail(result_item) for result_item in results
+            ):
+                self._log("sleep_until scheduled; ending turn to wait for timer or subagent wakeup")
+                return
+
             if exceeded_failure_limit:
                 self._log(f"ERROR: Exceeded max consecutive failures ({max_consecutive_failures})")
                 self._emit(ErrorEvent(message=f"Exceeded maximum consecutive failures ({max_consecutive_failures})"))

@@ -63,7 +63,10 @@ class InvokeSubagentTool(BaseTool):
                     "type": "object",
                     "description": (
                         "Structured inputs per agent: "
-                        "files (list of paths), patterns (list of regexes), path (dir scope), include (glob), "
+                        "files (write target paths for code-writer or read paths for other agents), "
+                        "readonly_references (code-writer read-only paths or wildcards like '*.md'/'js/world.js' — "
+                        "never write-locked; *.md/*.markdown/*.rst/*.txt are read-only by default unless edited), "
+                        "patterns (list of regexes), path (dir scope), include (glob), "
                         "constraints (dict/str for planner or code-writer), "
                         "sources (researcher: ['files', 'memory', 'codebase']), depth ('quick' | 'thorough'), "
                         "error (dict for debugger), artifacts (list for debugger), "
@@ -109,7 +112,9 @@ class InvokeSubagentTool(BaseTool):
                     "status": "file_locked",
                     "error": (
                         f"File ownership conflict: {conflict_summary} already locked by an active code-writer. "
-                        "Wait for that run to finish before editing the same file."
+                        "If this writer only needs to read the file, pass it in context.readonly_references "
+                        "(exact path or wildcard like '*.md') and retry immediately; otherwise wait for that run "
+                        "to finish before editing the same file."
                     ),
                     "conflicts": file_conflicts,
                 }

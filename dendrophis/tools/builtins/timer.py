@@ -81,7 +81,7 @@ class TimerRegistry:
             "message": stripped_message,
             "cancel_on_activity": bool(cancel_on_activity),
             "note": (
-                "Timer scheduled in the background (non-blocking). "
+                "Timer scheduled in the background (0s elapsed; this turn is now pausing to wait). "
                 + (
                     "It will auto-cancel if a subagent result or user message arrives first."
                     if cancel_on_activity

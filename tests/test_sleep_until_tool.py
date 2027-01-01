@@ -93,3 +93,85 @@ def test_timer_fires_callback_on_wake() -> None:
             await registry.aclose()
 
     asyncio.run(scenario())
+
+
+def test_sleep_until_ends_completion_loop_without_reinvoking_llm() -> None:
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from dendrophis.config.schema import DendrophisConfig, LLMConfig
+    from dendrophis.events.types import ToolCall, TurnResult
+    from dendrophis.session.chat import ChatOrchestrator
+
+    async def scenario() -> None:
+        config = DendrophisConfig(llm=LLMConfig(model="test-model", base_url="http://127.0.0.1:9/v1", api_key="k"))
+        config.caching.enabled = False
+        messages: list[dict] = []
+        context = MagicMock()
+        context.messages = messages
+        context.append_user.side_effect = lambda text, images=None: messages.append({"role": "user", "content": text})
+        context.append_assistant.side_effect = lambda text, tc=None, r=None: messages.append(
+            {"role": "assistant", "content": text}
+        )
+        context.append_tool_result.side_effect = lambda cid, name, content: messages.append(
+            {"role": "tool", "tool_call_id": cid, "name": name, "content": content}
+        )
+        context.get_messages_for_api.side_effect = lambda: list(messages)
+        context.get_turn_count.return_value = 1
+        context.token_pct = 0.0
+        context.needs_compaction.return_value = False
+
+        llm_calls = 0
+
+        async def one_sleep_call(*_args, **_kwargs):
+            nonlocal llm_calls
+            llm_calls += 1
+            yield TurnResult(
+                text="Waiting on planner.",
+                reasoning="",
+                tool_calls=[
+                    ToolCall(
+                        id="sleep-1",
+                        name="sleep_until",
+                        arguments=json.dumps({"seconds": 60, "message": "check planner"}),
+                        index=0,
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+
+        llm = MagicMock()
+        llm.stream_chat = one_sleep_call
+
+        tool_executor_session = MagicMock()
+
+        async def fake_execute(_calls):
+            return [
+                SimpleNamespace(
+                    tool_call_id="sleep-1",
+                    name="sleep_until",
+                    content=json.dumps({"success": True, "timer_id": "t1", "seconds": 60.0}),
+                    success=True,
+                )
+            ]
+
+        tool_executor_session.execute = fake_execute
+
+        orchestrator = ChatOrchestrator(
+            context=context,
+            llm=llm,
+            stats=MagicMock(),
+            config=config,
+            event_bus=MagicMock(),
+            understanding_detector=MagicMock(),
+            tool_registry=None,
+            tool_executor_session=tool_executor_session,
+            skill_manager=None,
+            compactor=MagicMock(),
+        )
+        await orchestrator.send_message("build it")
+        # Must NOT loop back and call the LLM a second time immediately after sleep_until!
+        assert llm_calls == 1
+
+    asyncio.run(scenario())

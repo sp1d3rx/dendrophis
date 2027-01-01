@@ -3639,6 +3639,7 @@
   const chatInputEl = document.getElementById('chat-input');
   const chatSendBtn = document.getElementById('chat-send-btn');
   const chatInterruptBtn = document.getElementById('chat-interrupt-btn');
+  const chatQueueBadgeEl = document.getElementById('chat-queue-badge');
   const chatClearBtn = document.getElementById('chat-clear-btn');
   const chatSlashMenuEl = document.getElementById('chat-slash-menu');
   const chatTurnBadgeEl = document.getElementById('chat-turn-badge');
@@ -3737,6 +3738,31 @@
   let chatStreaming = false;
   const pendingLocalUserMessages = [];
   const MAX_PENDING_LOCAL_USER_MESSAGES = 32;
+  const queuedChatMessages = [];
+  const MAX_QUEUED_CHAT_MESSAGES = 10;
+
+  function syncChatQueueBadge() {
+    if (!chatQueueBadgeEl) return;
+    const count = queuedChatMessages.length;
+    chatQueueBadgeEl.classList.toggle('hidden', count === 0);
+    if (count > 0) {
+      chatQueueBadgeEl.textContent = `${count} queued`;
+      chatQueueBadgeEl.title = `${count} queued message${count === 1 ? '' : 's'} — will send when current turn finishes (click to clear)`;
+    }
+  }
+
+  function clearQueuedChatMessages() {
+    queuedChatMessages.length = 0;
+    syncChatQueueBadge();
+  }
+
+  function flushNextQueuedChatMessage() {
+    if (chatStreaming || queuedChatMessages.length === 0 || !isTransportConnected()) return;
+    const nextItem = queuedChatMessages.shift();
+    syncChatQueueBadge();
+    if (!nextItem) return;
+    renderAndSendChatMessage(nextItem.text, false, nextItem.images);
+  }
   let slashMenuItems = [];
   let slashMenuIndex = 0;
   let fileAutocompleteSeq = 0;
@@ -4640,6 +4666,9 @@
           detailsEl.open = false;
         });
       }
+      if (queuedChatMessages.length > 0) {
+        setTimeout(flushNextQueuedChatMessage, 0);
+      }
     }
   }
 
@@ -4666,6 +4695,7 @@
     chatToolLinesById.clear();
     chatToolArgLinesByIndex.clear();
     pendingLocalUserMessages.length = 0;
+    clearQueuedChatMessages();
     resetApprovalClientState();
     setChatStreaming(false);
     chatFollowing = true;
@@ -5134,13 +5164,7 @@
       });
   }
 
-  function sendChatInput() {
-    if (!chatInputEl) return;
-    const rawText = chatInputEl.value.trim();
-    if (!rawText && pendingChatImages.length === 0) return;
-    hideSlashMenu();
-    const isCommand = rawText.startsWith('/');
-    const imagesToSend = isCommand ? [] : pendingChatImages.slice();
+  function renderAndSendChatMessage(rawText, isCommand, imagesToSend) {
     const userBubble = createChatMessage('user');
     userBubble.textEl.textContent = rawText;
     const statusEl = document.createElement('span');
@@ -5161,16 +5185,36 @@
         pendingLocalUserMessages.shift();
       }
     }
+    chatScrollToBottom();
+    dispatchChatMessage(rawText, isCommand, imagesToSend);
+  }
+
+  function sendChatInput() {
+    if (!chatInputEl) return;
+    const rawText = chatInputEl.value.trim();
+    if (!rawText && pendingChatImages.length === 0) return;
+    hideSlashMenu();
+    const isCommand = rawText.startsWith('/');
+    const imagesToSend = isCommand ? [] : pendingChatImages.slice();
     chatInputEl.value = '';
     pendingChatImages = [];
     renderChatImageTray();
     autoResizeChatInput();
-    chatScrollToBottom();
-    dispatchChatMessage(rawText, isCommand, imagesToSend);
+    if (!isCommand && chatStreaming) {
+      queuedChatMessages.push({ text: rawText, images: imagesToSend });
+      if (queuedChatMessages.length > MAX_QUEUED_CHAT_MESSAGES) {
+        queuedChatMessages.shift();
+      }
+      syncChatQueueBadge();
+      chatInputEl.focus();
+      return;
+    }
+    renderAndSendChatMessage(rawText, isCommand, imagesToSend);
     chatInputEl.focus();
   }
 
   function interruptChatTurn() {
+    clearQueuedChatMessages();
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'interrupt' }));
       return;
@@ -5315,6 +5359,12 @@
 
   if (chatInterruptBtn) {
     chatInterruptBtn.addEventListener('click', interruptChatTurn);
+  }
+
+  if (chatQueueBadgeEl) {
+    chatQueueBadgeEl.addEventListener('click', () => {
+      clearQueuedChatMessages();
+    });
   }
 
   if (chatClearBtn) {
