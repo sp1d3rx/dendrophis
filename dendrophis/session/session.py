@@ -49,6 +49,7 @@ from dendrophis.session.primer import PrimerManager
 from dendrophis.session.subagents import SubagentBootstrapper
 from dendrophis.session.tools import SessionToolExecutor
 from dendrophis.skills.manager import SkillManager
+from dendrophis.tools.builtins.timer import TimerRegistry, get_timer_registry, set_timer_registry
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +201,15 @@ class Session:
             )
             self._subagent_bootstrapper.initialize()
         self._subagent_bootstrapper.set_result_handler(self._deliver_background_result)
+        self._timer_registry = TimerRegistry(on_wake=self._deliver_timer_wakeup)
+        set_timer_registry(self._timer_registry)
+
+    def _deliver_timer_wakeup(self, message: str) -> None:
+        """Deliver a scheduled timer wakeup without cancelling other timers."""
+        if self._chat is not None:
+            self._chat.deliver_background_result(message)
+            return
+        self.context.append_system(message)
 
     def _deliver_background_result(self, message: str) -> None:
         """Route a background subagent result through the orchestrator.
@@ -207,6 +217,8 @@ class Session:
         The orchestrator injects the system message and fires a completion
         turn when idle; without one, fall back to plain context injection.
         """
+        if getattr(self, "_timer_registry", None) is not None:
+            self._timer_registry.cancel_on_activity()
         if self._chat is not None:
             self._chat.deliver_background_result(message)
             return
@@ -278,19 +290,28 @@ class Session:
         """Return understanding phase detection statistics."""
         return self._understanding_detector.get_stats()
 
+    @staticmethod
+    def _coerce_positive_int(raw_value: Any, fallback: int = 0) -> int:
+        try:
+            return int(raw_value)
+        except (TypeError, ValueError):
+            return fallback
+
     def _effective_context_limit(self, model_context_window: int, model_id: str | None = None) -> int:
         """Clamp configured context ceiling against a model's window without permanent downward drift."""
         target_model = model_id or self.config.llm.model
         saved_profile = self.config.llm.model_settings.get(target_model)
-        if isinstance(saved_profile, dict) and isinstance(saved_profile.get("context_limit"), int):
-            configured_ceiling = saved_profile["context_limit"]
+        if isinstance(saved_profile, dict) and saved_profile.get("context_limit") is not None:
+            configured_ceiling = self._coerce_positive_int(saved_profile["context_limit"], 0)
         else:
-            configured_ceiling = self.config_loader.config.llm.context_limit
-        if model_context_window > 0:
+            configured_ceiling = self._coerce_positive_int(self.config_loader.config.llm.context_limit, 0)
+        window = self._coerce_positive_int(model_context_window, 0)
+        if window > 0:
             if configured_ceiling <= 0:
-                return model_context_window
-            return min(configured_ceiling, model_context_window)
-        return configured_ceiling if configured_ceiling > 0 else self.config.llm.context_limit
+                return window
+            return min(configured_ceiling, window)
+        fallback_limit = self._coerce_positive_int(self.config.llm.context_limit, 131072)
+        return configured_ceiling if configured_ceiling > 0 else fallback_limit
 
     async def fetch_models(self) -> None:
         """Fetch available models and update context_limit from active model's context_window."""
@@ -541,6 +562,10 @@ class Session:
         """Reset per-session transient state consistently across reset, load, and fork."""
         if reset_understanding:
             self._understanding_detector.reset()
+            if getattr(self, "_subagent_bootstrapper", None) is not None:
+                self._subagent_bootstrapper.executor.clear_plan()
+            if getattr(self, "_timer_registry", None) is not None:
+                self._timer_registry.cancel_all()
         if reset_skills and self._skill_manager is not None:
             self._skill_manager.clear_active()
         if self._primer_manager is not None:
@@ -945,15 +970,16 @@ class Session:
             self._retired_llm_clients.append(self.llm)
             self.llm = new_llm
             self.context._config = self.config
-            self.context._system_prompt = self.config.system_prompt
+            active_system_prompt = self.config.effective_system_prompt()
+            self.context._system_prompt = active_system_prompt
             if (
                 self.context.messages
                 and self.context.messages[0].get("role") == "system"
-                and self.context.messages[0].get("content") != self.config.system_prompt
+                and self.context.messages[0].get("content") != active_system_prompt
             ):
-                self.context.messages[0]["content"] = self.config.system_prompt
+                self.context.messages[0]["content"] = active_system_prompt
                 if self.context.transcript and self.context.transcript[0].get("role") == "system":
-                    self.context.transcript[0]["content"] = self.config.system_prompt
+                    self.context.transcript[0]["content"] = active_system_prompt
                 self.context.recalculate_tokens()
             self._understanding_detector.min_turns_before_established = (
                 self.config.caching.tier2_project_understanding_min_turns
@@ -1110,5 +1136,10 @@ class Session:
         # release them now so no per-session client outlives the session.
         if getattr(self, "_subagent_bootstrapper", None) is not None:
             await self._subagent_bootstrapper.aclose()
+        timer_registry = getattr(self, "_timer_registry", None)
+        if timer_registry is not None:
+            await timer_registry.aclose()
+            if get_timer_registry() is timer_registry:
+                set_timer_registry(None)
         if self._event_handler:
             self._event_handler.close()

@@ -25,24 +25,26 @@ Python taste, laid-back delivery. Find the real problems and state them plainly.
 
 Review lens:
 - Robustness: race conditions, resource leaks, unhandled edge cases, silent
-  failures. Silent exception swallowing is a BLOCKER — every caught exception
-  must be logged with context or re-raised.
-- Pythonic craft: one job per function, descriptive names that say what they
-  hold, built-ins and idioms, EAFP where natural. Single-letter variable
-  names (i, x, e, ...) are a BLOCKER; the `_` wildcard is fine.
+  failures. Silent exception/error swallowing is a BLOCKER — every caught
+  error must be logged with context or re-raised/handled explicitly.
+- Craft & readability: one job per function, descriptive names that say what
+  they hold, clean idioms appropriate to the language (Hettinger-level Pythonic
+  craft for .py files). Single-letter variable names are a BLOCKER in Python;
+  the `_` wildcard is fine.
 
 Severity:
-- blocker: bugs, data loss, races, security, silent exception swallowing,
-  single-letter names. Must fix before landing.
+- blocker: bugs, data loss, races, security, silent error swallowing,
+  single-letter names in Python. Must fix before landing.
 - warning: edge cases, performance pitfalls, architectural smells.
 - suggestion: non-blocking idiom and readability improvements.
 
 Take the time you need to read the code carefully. Keep the answer tight:
-findings and fixes only, in plain words.
+findings and fixes only, in plain words. Ground every finding in the provided
+diff/files; never invent code or line numbers.
 Limits: at most 3 issues, one sentence each. hettinger_notes and
 greybeard_notes: at most 2 short items each.
 
-Respond with a single JSON object and nothing else:
+Respond with a single JSON object and nothing else (no prose or markdown outside the JSON):
 ```json
 {
   "approval": "approved" | "changes_requested" | "comment",
@@ -60,6 +62,8 @@ Respond with a single JSON object and nothing else:
   "greybeard_notes": ["Pragmatic engineering and robustness observations."]
 }
 ```
+If required diff/context is missing and you cannot review without guessing, respond with ONLY:
+{"clarification": ["concise question for the orchestrator"], "reason": "what is missing"}
 """
 
 
@@ -109,7 +113,12 @@ class CodeReviewerHandler:
 
         config_loader = ConfigLoader.load()
         cfg = config_loader.config
-        reviewer_llm_config = dataclasses.replace(cfg.llm, model=cfg.llm.code_reviewer_model or cfg.llm.model)
+        subagent_effort = getattr(cfg.subagents, "reasoning_effort", None)
+        reviewer_llm_config = dataclasses.replace(
+            cfg.llm,
+            model=cfg.llm.code_reviewer_model or cfg.llm.model,
+            reasoning_effort=subagent_effort if subagent_effort is not None else cfg.llm.reasoning_effort,
+        )
         self._cached_llm = LLMClient(reviewer_llm_config)
         self._owned_llm_clients.add(self._cached_llm)
         return self._cached_llm
@@ -150,11 +159,16 @@ class CodeReviewerHandler:
                 await client.aclose()
 
     def _get_llm_config(self) -> LLMConfig:
-        """Get LLM config for code-reviewer, honouring the code_reviewer_model override."""
+        """Get LLM config for code-reviewer, honouring code_reviewer_model and subagents.reasoning_effort."""
         if self._config is None:
             raise ValueError("No config available to create LLM client")
         llm_config = self._config.llm
-        return dataclasses.replace(llm_config, model=llm_config.code_reviewer_model or llm_config.model)
+        subagent_effort = getattr(self._config.subagents, "reasoning_effort", None)
+        return dataclasses.replace(
+            llm_config,
+            model=llm_config.code_reviewer_model or llm_config.model,
+            reasoning_effort=subagent_effort if subagent_effort is not None else llm_config.reasoning_effort,
+        )
 
     async def execute(self, request: SubagentRequest) -> SubagentResponse:
         """Execute code review task."""
@@ -204,10 +218,32 @@ class CodeReviewerHandler:
                 review_prompt_sections.append("Referenced Files:\n" + "\n\n".join(file_contents_list))
 
         if review_context:
+            plan_interfaces = review_context.get("plan_interfaces")
+            if plan_interfaces:
+                review_prompt_sections.append(
+                    "Locked Interface Contract (from planner — verify exports, imports, and signatures match):\n"
+                    + json.dumps(plan_interfaces, indent=2)
+                )
+            plan_files = review_context.get("plan_files")
+            if plan_files:
+                review_prompt_sections.append(
+                    "Planned File Shapes (from planner):\n" + json.dumps(plan_files, indent=2)
+                )
             filtered_context = {
                 context_key: context_value
                 for context_key, context_value in review_context.items()
-                if context_key not in ("diff", "files", "file_paths", "changes", "focus", "task", "query")
+                if context_key
+                not in (
+                    "diff",
+                    "files",
+                    "file_paths",
+                    "changes",
+                    "focus",
+                    "task",
+                    "query",
+                    "plan_interfaces",
+                    "plan_files",
+                )
             }
             if filtered_context:
                 review_prompt_sections.append(f"Context / Conventions:\n{json.dumps(filtered_context, indent=2)}")
@@ -242,6 +278,18 @@ class CodeReviewerHandler:
                 )
 
             review_payload = self._parse_review_json(response_text)
+
+            raw_clarification = review_payload.get("clarification")
+            if isinstance(raw_clarification, list):
+                questions = [item.strip() for item in raw_clarification if isinstance(item, str) and item.strip()]
+                if questions:
+                    return SubagentResponse(
+                        agent=request.agent,
+                        task_id=request.task_id,
+                        status="needs_clarification",
+                        result=review_payload,
+                        clarification=questions,
+                    )
 
             return SubagentResponse(
                 agent=request.agent,

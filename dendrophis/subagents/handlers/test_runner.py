@@ -95,15 +95,77 @@ class TestRunnerHandler:
 
         return "."
 
+    def _resolve_command(self, explicit_command: Any, target: str) -> tuple[str | None, bool]:
+        """Resolve the test command and whether target should be appended.
+
+        Returns ``(command, append_target)``. Returns ``(None, False)`` when no
+        command was provided and the target has no detectable Python/JS tests.
+        """
+        if isinstance(explicit_command, str) and explicit_command.strip():
+            cleaned_cmd = explicit_command.strip()
+            # Multi-word custom commands already carry their own args; only append
+            # target for single-token runners (pytest, unittest, etc.).
+            append_target = cleaned_cmd in ("pytest", "unittest") or " " not in cleaned_cmd
+            return cleaned_cmd, append_target
+
+        target_path = Path(target) if target and target != "." else Path(".")
+        if target_path.is_file():
+            suffix = target_path.suffix.lower()
+            if suffix in (".js", ".mjs", ".cjs") and shutil.which("node"):
+                return "node --check", True
+            if suffix == ".html":
+                target_path = target_path.parent
+            elif suffix == ".py":
+                return "pytest", True
+
+        if target_path.is_dir():
+            has_py_tests = any(target_path.rglob("test_*.py")) or any(target_path.rglob("*_test.py"))
+            if has_py_tests:
+                return "pytest", True
+            smoke_script = target_path / "smoke_test.py"
+            if smoke_script.is_file():
+                runner = ".venv/bin/python" if Path(".venv/bin/python").exists() else "python3"
+                return f"{runner} {shlex.quote(str(smoke_script))}", False
+            package_json = target_path / "package.json"
+            if package_json.is_file() and shutil.which("npm"):
+                return f"npm --prefix {shlex.quote(str(target_path))} test", False
+            js_files = sorted(
+                path_item
+                for pattern in ("*.js", "*.mjs", "*.cjs")
+                for path_item in target_path.rglob(pattern)
+                if "node_modules" not in path_item.parts
+            )
+            if js_files and shutil.which("node"):
+                quoted_files = " ".join(shlex.quote(str(js_file)) for js_file in js_files)
+                return f'for js_file in {quoted_files}; do node --check "$js_file" || exit 1; done', False
+            return None, False
+
+        return "pytest", True
+
     async def execute(self, request: SubagentRequest) -> SubagentResponse:
         """Execute test task."""
-        command = request.payload.get("command", "pytest")
         context = request.context or {}
+        explicit_command = request.payload.get("command") or context.get("command")
         target = self._resolve_target(request.payload, context)
-        options = request.payload.get("options", {})
+        raw_options = request.payload.get("options")
+        options = raw_options if isinstance(raw_options, dict) else {}
+        command, append_target = self._resolve_command(explicit_command, target)
+        if command is None:
+            return SubagentResponse(
+                agent="test-runner",
+                task_id=request.task_id,
+                status="needs_clarification",
+                result={
+                    "reason": f"No Python tests, package.json, or JS files detected under '{target}'.",
+                },
+                clarification=[
+                    f"What verification command should test-runner execute for '{target}' "
+                    "(pass via context={'command': '...'})?"
+                ],
+            )
 
         try:
-            test_cmd = self._build_command(command, target, options)
+            test_cmd = self._build_command(command, target if append_target else "", options)
 
             result = await self.bash_tool.execute(
                 command=test_cmd,
@@ -147,10 +209,18 @@ class TestRunnerHandler:
 
             status = "success" if parsed.get("summary", {}).get("failed", 0) == 0 and returncode == 0 else "failure"
 
-            if status == "failure" and parsed.get("failures"):
-                diagnosis = await self._diagnose_failures(parsed, context)
-                if diagnosis:
-                    parsed["diagnosis"] = diagnosis
+            if status == "failure":
+                summary_counts = parsed.get("summary", {})
+                failed_count = int(summary_counts.get("failed", 0) or 0)
+                error_count = int(summary_counts.get("error", 0) or 0)
+                if failed_count or error_count:
+                    parsed["error"] = f"{failed_count} test(s) failed, {error_count} error(s)"
+                else:
+                    parsed["error"] = f"Test command exited with return code {returncode}"
+                if parsed.get("failures"):
+                    diagnosis = await self._diagnose_failures(parsed, context)
+                    if diagnosis:
+                        parsed["diagnosis"] = diagnosis
 
             return SubagentResponse(
                 agent="test-runner",
@@ -200,7 +270,10 @@ class TestRunnerHandler:
                 "role": "system",
                 "content": (
                     "You are Dendrophis TestRunner diagnostic assistant. "
-                    "Provide concise root cause diagnosis and concrete fix suggestions."
+                    "Given test failure summaries, provide: (1) likely root cause grounded strictly in the "
+                    "provided output (distinguishing code bugs from environment/config issues), "
+                    "(2) affected test and location, and (3) a concrete minimal fix suggestion. "
+                    "Be concise; never invent stack frames, files, or errors not present in the input."
                 ),
             },
             {"role": "user", "content": user_prompt},
@@ -238,7 +311,7 @@ class TestRunnerHandler:
                 parts.append("-v")
         else:
             parts.append(command)
-            if options.get("verbose"):
+            if options.get("verbose") and " " not in command:
                 parts.append("-v")
 
         if target and target != ".":

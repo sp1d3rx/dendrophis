@@ -3,35 +3,54 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import re
+from typing import Any
 
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
 from dendrophis.events import ErrorEvent, TextDeltaEvent
 from dendrophis.llm.client import LLMClient
+from dendrophis.tools.builtins.filesystem.glob import GlobTool
+from dendrophis.tools.builtins.filesystem.list_dir import ListDirTool
+from dendrophis.tools.builtins.filesystem.read import ReadTool
+from dendrophis.tools.builtins.filesystem.ripgrep import RipgrepTool
+from dendrophis.tools.executor import ToolExecutor, tool_call_to_payload
+from dendrophis.tools.registry import ToolRegistry
 
 from ..messages import SubagentRequest, SubagentResponse
+from .file_context import read_referenced_files
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are the Debugger subagent for Dendrophis.
 
-Your job is to diagnose root causes of failures and recommend fixes.
+Your job is to diagnose root causes of failures from the provided symptom, error details, context, and artifacts,
+and recommend a concrete fix strategy. You have read-only file/search tools (read, list_dir, glob, ripgrep) to
+inspect additional source files when needed. You do NOT edit files or run shell/browser commands.
 
 Rules:
-1. Analyze error traces, logs, and state
-2. Reproduce issues consistently (mentally)
-3. Isolate minimal failing case
-4. Identify root cause (not just symptoms)
-5. Recommend fix strategy, don't implement
+1. Analyze error traces, logs, and state carefully; use read-only tools to inspect imported/referenced files if needed.
+2. Isolate the minimal failing case and distinguish code bugs from environment/config issues.
+3. Identify root cause (not just symptoms) and cite only evidence present in the provided input or files you read.
+4. Recommend a minimal, concrete fix strategy for code-writer. Never invent file paths, line numbers, or stack frames.
 
-Distinguish code bugs from environment/config issues.
-Verify reproduction before claiming root cause.
-Cite specific evidence for all claims.
+CRITICAL: Once done inspecting files, respond with ONLY a single valid JSON object (no fences or extra prose).
 
-Output must be valid JSON with root cause, location, and fix strategy."""
+Output format:
+{
+  "root_cause": "specific explanation grounded in evidence",
+  "location": {"file": "path/to/file", "line": 0, "function": "name_or_empty"},
+  "reproduction": "minimal steps or input that triggers the failure",
+  "analysis": "how the error propagates from root cause to symptom",
+  "fix_strategy": "concrete recommended fix for code-writer",
+  "confidence": "high|medium|low",
+  "related_issues": []
+}
+If required evidence or context is missing and you cannot diagnose without guessing, respond with ONLY:
+{"clarification": ["concise question for the orchestrator"], "reason": "what is missing"}"""
 
 
 class DebuggerHandler:
@@ -41,10 +60,34 @@ class DebuggerHandler:
         self,
         llm_client: LLMClient | None = None,
         config: DendrophisConfig | None = None,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self._llm_client = llm_client
         self._owned_llm_clients: set[LLMClient] = set()
         self._config = config
+        self._tool_registry = tool_registry
+        self._tool_executor: ToolExecutor | None = None
+
+    @property
+    def tool_registry(self) -> ToolRegistry:
+        """Lazily build a strictly read-only tool registry for source inspection."""
+        if self._tool_registry is None:
+            registry = ToolRegistry()
+            registry.add(ReadTool())
+            registry.add(ListDirTool())
+            registry.add(GlobTool())
+            registry.add(RipgrepTool())
+            self._tool_registry = registry
+            self._tool_executor = ToolExecutor(registry)
+        elif self._tool_executor is None:
+            self._tool_executor = ToolExecutor(self._tool_registry)
+        return self._tool_registry
+
+    @property
+    def tool_executor(self) -> ToolExecutor:
+        _ = self.tool_registry
+        assert self._tool_executor is not None
+        return self._tool_executor
 
     async def __call__(self, request: SubagentRequest) -> SubagentResponse:
         return await self.execute(request)
@@ -94,6 +137,13 @@ class DebuggerHandler:
         error_details = request.payload.get("error", {})
         context_data = {**(request.context or {}), **(request.payload.get("context") or {})}
         artifacts_list = request.payload.get("artifacts", [])
+        file_candidates: list[Any] = []
+        for source_list in (context_data.get("files"), request.payload.get("files"), artifacts_list):
+            if isinstance(source_list, list):
+                file_candidates.extend(source_list)
+        referenced_files_block = await read_referenced_files(file_candidates)
+
+        files_section = f"\n\nReferenced Files:\n{referenced_files_block}" if referenced_files_block else ""
 
         user_prompt = f"""Debug the following issue:
 
@@ -105,7 +155,7 @@ Error details:
 Context:
 {json.dumps(context_data, indent=2)}
 
-Artifacts: {json.dumps(artifacts_list)}
+Artifacts: {json.dumps(artifacts_list)}{files_section}
 
 Provide a diagnosis with root cause, location, reproduction steps, error analysis, and fix strategy."""
 
@@ -117,12 +167,55 @@ Provide a diagnosis with root cause, location, reproduction steps, error analysi
         response_text = ""
         error_messages: list[str] = []
 
+        complete_method = getattr(client, "complete", None)
+        use_tool_loop = inspect.iscoroutinefunction(complete_method)
+
         try:
-            async for event in client.stream_chat(messages):
-                if isinstance(event, TextDeltaEvent):
-                    response_text += event.delta
-                elif isinstance(event, ErrorEvent):
-                    error_messages.append(event.message)
+            if use_tool_loop and callable(complete_method):
+                tools_schema = self.tool_registry.all_schema()
+                max_iterations = 6
+                for _iteration in range(max_iterations):
+                    turn = await complete_method(messages, tools=tools_schema if tools_schema else None)
+                    tool_calls_payload = (
+                        [tool_call_to_payload(tool_call) for tool_call in turn.tool_calls] if turn.tool_calls else None
+                    )
+                    assistant_message: dict[str, Any] = {"role": "assistant", "content": turn.text or ""}
+                    if tool_calls_payload:
+                        assistant_message["tool_calls"] = tool_calls_payload
+                    messages.append(assistant_message)
+                    if not turn.tool_calls:
+                        response_text = turn.text or ""
+                        break
+                    for tool_call in turn.tool_calls:
+                        try:
+                            tool_result = await self.tool_executor.execute(tool_call)
+                            tool_content = tool_result.content
+                        except Exception as tool_error:
+                            tool_content = json.dumps({"error": f"Tool execution failed: {tool_error}"})
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": tool_call.name,
+                                "content": tool_content,
+                            }
+                        )
+                else:
+                    # One final no-tools turn to synthesize the diagnosis JSON.
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Stop calling tools and return your final diagnosis JSON now.",
+                        }
+                    )
+                    final_turn = await complete_method(messages, tools=None)
+                    response_text = final_turn.text or ""
+            else:
+                async for event in client.stream_chat(messages):
+                    if isinstance(event, TextDeltaEvent):
+                        response_text += event.delta
+                    elif isinstance(event, ErrorEvent):
+                        error_messages.append(event.message)
         except Exception as debug_error:
             logger.error("Debugger execution failed: %s", debug_error, exc_info=True)
             endpoint_url = getattr(client._config, "base_url", "unknown endpoint")
@@ -160,6 +253,18 @@ Provide a diagnosis with root cause, location, reproduction steps, error analysi
                 "confidence": "low",
                 "related_issues": [],
             }
+
+        raw_clarification = diagnosis.get("clarification")
+        if isinstance(raw_clarification, list):
+            questions = [item.strip() for item in raw_clarification if isinstance(item, str) and item.strip()]
+            if questions:
+                return SubagentResponse(
+                    agent=request.agent,
+                    task_id=request.task_id,
+                    status="needs_clarification",
+                    result=diagnosis,
+                    clarification=questions,
+                )
 
         return SubagentResponse(
             agent=request.agent,

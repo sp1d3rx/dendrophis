@@ -34,11 +34,20 @@ def test_registry_injects_result_via_handler() -> None:
         return run_id
 
     run_id = asyncio.run(scenario())
-    assert delivered == [f"[Subagent {run_id} (researcher) finished: all good]"]
+    assert delivered[0].startswith(f'[Subagent {run_id} (researcher) finished: {{"text": "all good"}}]')
+    assert "COMPLETE" in delivered[0]
 
 
-def test_registry_extracts_synthesis_from_schema_result() -> None:
+def test_registry_preserves_full_json_contract() -> None:
+    import json
+
     delivered: list[str] = []
+    expected_payload = {
+        "query": "q",
+        "findings": [],
+        "synthesis": "The module does X.",
+        "search_meta": {"capped": False},
+    }
 
     async def scenario() -> str:
         registry = BackgroundRegistry(delivered.append)
@@ -50,7 +59,7 @@ def test_registry_extracts_synthesis_from_schema_result() -> None:
                     agent="researcher",
                     task_id="t",
                     status="success",
-                    result={"query": "q", "findings": [], "synthesis": "The module does X."},
+                    result=expected_payload,
                 ),
             )
 
@@ -59,7 +68,76 @@ def test_registry_extracts_synthesis_from_schema_result() -> None:
         return run_id
 
     run_id = asyncio.run(scenario())
-    assert delivered == [f"[Subagent {run_id} (researcher) finished: The module does X.]"]
+    prefix = f"[Subagent {run_id} (researcher) finished: "
+    first_line = delivered[0].splitlines()[0]
+    assert first_line.startswith(prefix)
+    assert first_line.endswith("]")
+    parsed = json.loads(first_line[len(prefix) : -1])
+    assert parsed == expected_payload
+
+
+def test_registry_truncates_oversized_result_as_valid_json() -> None:
+    import json
+
+    delivered: list[str] = []
+
+    async def scenario() -> str:
+        registry = BackgroundRegistry(delivered.append)
+
+        async def huge_execute(**_kwargs) -> ExecutionResult:
+            return ExecutionResult(
+                success=True,
+                response=SubagentResponse(
+                    agent="planner",
+                    task_id="t",
+                    status="success",
+                    result={"steps": [{"order": 1, "instruction": "x" * 15000}], "risks": []},
+                ),
+            )
+
+        run_id = registry.spawn("planner", "big plan", {}, None, huge_execute)
+        await asyncio.sleep(0.05)
+        return run_id
+
+    run_id = asyncio.run(scenario())
+    prefix = f"[Subagent {run_id} (planner) finished: "
+    first_line = delivered[0].splitlines()[0]
+    parsed = json.loads(first_line[len(prefix) : -1])
+    assert parsed["truncated"] is True
+    assert parsed["keys"] == ["steps", "risks"]
+
+
+def test_registry_preserves_needs_clarification_envelope() -> None:
+    import json
+
+    delivered: list[str] = []
+
+    async def scenario() -> str:
+        registry = BackgroundRegistry(delivered.append)
+
+        async def clarify_execute(**_kwargs) -> ExecutionResult:
+            return ExecutionResult(
+                success=True,
+                response=SubagentResponse(
+                    agent="code-writer",
+                    task_id="t",
+                    status="needs_clarification",
+                    result={"changes": [], "reason": "Target file ambiguous"},
+                    clarification=["Should I edit app.py or main.py?"],
+                ),
+            )
+
+        run_id = registry.spawn("code-writer", "update entry point", {}, None, clarify_execute)
+        await asyncio.sleep(0.05)
+        return run_id
+
+    run_id = asyncio.run(scenario())
+    prefix = f"[Subagent {run_id} (code-writer) finished: "
+    first_line = delivered[0].splitlines()[0]
+    parsed = json.loads(first_line[len(prefix) : -1])
+    assert parsed["status"] == "needs_clarification"
+    assert parsed["clarification"] == ["Should I edit app.py or main.py?"]
+    assert parsed["result"] == {"changes": [], "reason": "Target file ambiguous"}
 
 
 def test_registry_reports_errors() -> None:
@@ -77,6 +155,43 @@ def test_registry_reports_errors() -> None:
     asyncio.run(scenario())
     assert delivered
     assert "boom" in delivered[0]
+
+
+def test_registry_preserves_structured_failure_contract() -> None:
+    import json
+
+    delivered: list[str] = []
+
+    async def scenario() -> str:
+        registry = BackgroundRegistry(delivered.append)
+
+        async def contract_fail_execute(**_kwargs) -> ExecutionResult:
+            return ExecutionResult(
+                success=False,
+                error="Subagent 'planner' violated result contract: missing required keys: risks",
+                response=SubagentResponse(
+                    agent="planner",
+                    task_id="t",
+                    status="failure",
+                    result={
+                        "error": "Subagent 'planner' violated result contract: missing required keys: risks",
+                        "contract_violations": ["missing required keys: risks"],
+                        "required_keys": ["steps", "parallel_groups", "estimated_cost", "risks"],
+                    },
+                ),
+            )
+
+        run_id = registry.spawn("planner", "plan", {}, None, contract_fail_execute)
+        await asyncio.sleep(0.05)
+        return run_id
+
+    run_id = asyncio.run(scenario())
+    prefix = f"[Subagent {run_id} (planner) finished: "
+    first_line = delivered[0].splitlines()[0]
+    parsed = json.loads(first_line[len(prefix) : -1])
+    assert parsed["status"] == "failure"
+    assert parsed["contract_violations"] == ["missing required keys: risks"]
+    assert "required_keys" in parsed
 
 
 def test_registry_cancel() -> None:
@@ -134,5 +249,96 @@ def test_registry_enforces_concurrency_limit() -> None:
         third = registry.spawn("planner", "three", {}, None, slow_execute)
         assert third != first
         assert third != second
+
+    asyncio.run(scenario())
+
+
+def test_tool_rejects_when_background_concurrency_limit_reached() -> None:
+    async def scenario() -> None:
+        sync_called = False
+
+        async def slow_execute(**_kwargs) -> ExecutionResult:
+            await asyncio.sleep(5)
+            return _success_result("late")
+
+        async def fake_executor_execute(**_kwargs) -> ExecutionResult:
+            nonlocal sync_called
+            sync_called = True
+            return _success_result("overflow")
+
+        registry = BackgroundRegistry(lambda _message: None, max_concurrent=2)
+        first = registry.spawn("code-writer", "one", {}, None, slow_execute)
+        second = registry.spawn("code-writer", "two", {}, None, slow_execute)
+        set_background_registry(registry)
+        set_session_executor(type("FakeExecutor", (), {"execute": staticmethod(fake_executor_execute)})())
+        try:
+            outcome = await InvokeSubagentTool().execute(agent="code-writer", task="three")
+            assert outcome["success"] is False
+            assert outcome["status"] == "concurrency_limit"
+            assert set(outcome["active_runs"]) == {first, second}
+            assert sync_called is False
+        finally:
+            await registry.aclose()
+            set_background_registry(None)
+            set_session_executor(None)
+
+    asyncio.run(scenario())
+
+
+def test_invoke_subagent_description_advertises_concurrency_limit() -> None:
+    tool = InvokeSubagentTool()
+    set_background_registry(None)
+    assert "one subagent at a time" in tool.description
+
+    registry = BackgroundRegistry(lambda _message: None, max_concurrent=3)
+    set_background_registry(registry)
+    try:
+        assert "up to 3 subagents at once" in tool.description
+    finally:
+        set_background_registry(None)
+
+
+def test_background_file_ownership_lock_and_list_runs_files() -> None:
+    async def scenario() -> None:
+        async def slow_execute(**_kwargs) -> ExecutionResult:
+            await asyncio.sleep(5)
+            return _success_result("late")
+
+        registry = BackgroundRegistry(lambda _message: None, max_concurrent=3)
+        first_run = registry.spawn(
+            "code-writer",
+            "Write world.js",
+            {"task": "Write world.js"},
+            {"files": ["./projects/ant-farm/js/world.js"]},
+            slow_execute,
+        )
+        set_background_registry(registry)
+        set_session_executor(type("FakeExecutor", (), {"execute": staticmethod(slow_execute)})())
+        try:
+            runs = registry.list_runs()
+            assert runs[0]["files"] == ["projects/ant-farm/js/world.js"]
+
+            # Second code-writer targeting the same file is rejected with file_locked.
+            conflict_outcome = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Edit world.js",
+                context={"files": ["projects/ant-farm/js/world.js"]},
+            )
+            assert conflict_outcome["success"] is False
+            assert conflict_outcome["status"] == "file_locked"
+            assert conflict_outcome["conflicts"] == [{"file": "projects/ant-farm/js/world.js", "run_id": first_run}]
+
+            # Different file proceeds cleanly.
+            ok_outcome = await InvokeSubagentTool().execute(
+                agent="code-writer",
+                task="Write ant.js",
+                context={"files": ["projects/ant-farm/js/ant.js"]},
+            )
+            assert ok_outcome["success"] is True
+            assert ok_outcome["status"] == "spawned"
+        finally:
+            await registry.aclose()
+            set_background_registry(None)
+            set_session_executor(None)
 
     asyncio.run(scenario())

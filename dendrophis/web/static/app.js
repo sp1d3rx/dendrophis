@@ -4612,7 +4612,6 @@
     const { msgEl, textEl } = createChatMessage('system');
     if (variant === 'error') {
       msgEl.classList.add('system-error');
-      setChatStreaming(false);
     } else if (variant === 'hint') {
       msgEl.classList.add('system-hint');
     }
@@ -4776,6 +4775,9 @@
     if (/^↳ \[scout\]/i.test(fullText)) return;
 
     if (levelName === 'assistant' || levelName === 'thought') {
+      if (!chatStreaming) {
+        setChatStreaming(true);
+      }
       if (streamId && chatStreamsById.has(streamId)) {
         const streamEntry = chatStreamsById.get(streamId);
         if (hasFullText) {
@@ -6327,6 +6329,34 @@
       controlEl = document.createElement('input');
       controlEl.type = 'checkbox';
       controlEl.checked = effectiveValue === 'True' || effectiveValue === 'true';
+    } else if (fieldSpec.widget === 'slider') {
+      const minVal = Number(fieldSpec.min || 4096);
+      const maxVal = Number(fieldSpec.max || 131072);
+      const stepVal = Number(fieldSpec.step || 4096);
+      const numVal = Number(effectiveValue || minVal);
+      const clampedVal = Number.isFinite(numVal) ? Math.min(Math.max(numVal, minVal), maxVal) : minVal;
+      const sliderWrap = document.createElement('div');
+      sliderWrap.className = 'settings-slider-wrap';
+      controlEl = document.createElement('input');
+      controlEl.type = 'range';
+      controlEl.className = 'settings-slider-input';
+      controlEl.min = String(minVal);
+      controlEl.max = String(maxVal);
+      controlEl.step = String(stepVal);
+      controlEl.value = String(clampedVal);
+      controlEl.dataset.widgetId = fieldSpec.widget_id;
+      controlEl.dataset.keyPath = JSON.stringify(fieldSpec.key_path);
+      controlEl.dataset.widget = fieldSpec.widget;
+      controlEl.dataset.original = originalValue;
+      const readoutEl = document.createElement('span');
+      readoutEl.className = 'settings-slider-value';
+      readoutEl.textContent = clampedVal.toLocaleString();
+      controlEl.addEventListener('input', () => {
+        readoutEl.textContent = Number(controlEl.value || 0).toLocaleString();
+      });
+      sliderWrap.append(controlEl, readoutEl);
+      rowEl.appendChild(sliderWrap);
+      return rowEl;
     } else {
       controlEl = document.createElement('input');
       controlEl.type = fieldSpec.widget === 'password' ? 'password' : 'text';
@@ -6439,6 +6469,29 @@
       settingsContentEl.appendChild(mcpGroupEl);
     }
     if (tabId === 'tab-permissions') {
+      const presetsList = Array.isArray(settingsPayload.permission_presets)
+        ? settingsPayload.permission_presets
+        : [];
+      if (presetsList.length > 0) {
+        const presetGroupEl = document.createElement('div');
+        presetGroupEl.className = 'settings-group settings-calibration-row';
+        const presetHintEl = document.createElement('span');
+        presetHintEl.className = 'settings-hint';
+        presetHintEl.textContent = 'Apply a preset, fine-tune rows below, then click Save.';
+        presetsList.forEach((presetSpec) => {
+          const presetBtn = document.createElement('button');
+          presetBtn.type = 'button';
+          presetBtn.id = `settings-perm-preset-${presetSpec.id}`;
+          presetBtn.className = 'settings-save-btn';
+          presetBtn.textContent = presetSpec.label;
+          presetBtn.title = presetSpec.description || '';
+          presetBtn.addEventListener('click', () => applySettingsPermissionPreset(presetSpec));
+          presetGroupEl.appendChild(presetBtn);
+        });
+        presetGroupEl.appendChild(presetHintEl);
+        settingsContentEl.appendChild(presetGroupEl);
+      }
+
       const toolGroupEl = document.createElement('div');
       toolGroupEl.className = 'settings-group';
       const toolTitleEl = document.createElement('div');
@@ -6479,6 +6532,33 @@
       });
       settingsContentEl.appendChild(catGroupEl);
     }
+  }
+
+  function applySettingsPermissionPreset(presetSpec) {
+    if (!presetSpec || !settingsPayload) return;
+    const toolOverrides = presetSpec.tool_overrides || {};
+    const categoryOverrides = presetSpec.category_overrides || {};
+    (settingsPayload.tool_permissions || []).forEach((permRow) => {
+      const nextValue = Object.prototype.hasOwnProperty.call(toolOverrides, permRow.name)
+        ? toolOverrides[permRow.name]
+        : presetSpec.default_tool;
+      settingsDraft.toolPermissions.set(permRow.name, nextValue);
+      const selectEl = settingsContentEl.querySelector(
+        `select[data-perm-kind="tool"][data-perm-name="${permRow.name}"]`
+      );
+      if (selectEl) selectEl.value = nextValue;
+    });
+    (settingsPayload.category_permissions || []).forEach((permRow) => {
+      const nextValue = Object.prototype.hasOwnProperty.call(categoryOverrides, permRow.name)
+        ? categoryOverrides[permRow.name]
+        : presetSpec.default_category;
+      settingsDraft.categoryPermissions.set(permRow.name, nextValue);
+      const selectEl = settingsContentEl.querySelector(
+        `select[data-perm-kind="category"][data-perm-name="${permRow.name}"]`
+      );
+      if (selectEl) selectEl.value = nextValue;
+    });
+    settingsSetStatus(`Applied '${presetSpec.label}' preset — click Save to persist.`);
   }
 
   function buildSettingsPermRow(name, value, kind, options) {

@@ -354,6 +354,23 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                 columns=2,
                 fields=[
                     FieldSpec(
+                        ("subagents", "orchestrator_mode"),
+                        "Orchestrator Mode (delegate via subagents)",
+                        WidgetKind.SWITCH,
+                    ),
+                    FieldSpec(
+                        ("subagents", "reasoning_effort"),
+                        "Subagent Reasoning Effort",
+                        WidgetKind.SELECT,
+                        options=[
+                            ("Inherit Main Model", "None"),
+                            ("Low (Recommended)", "low"),
+                            ("Medium", "medium"),
+                            ("High", "high"),
+                            ("None (Disabled)", "none"),
+                        ],
+                    ),
+                    FieldSpec(
                         ("subagents", "background"),
                         "Background Concurrency (0 = synchronous)",
                         WidgetKind.INPUT,
@@ -364,6 +381,11 @@ SETTINGS_SCHEMA: list[TabSpec] = [
                         "Synchronous Timeout (seconds, 0 = none)",
                         WidgetKind.INPUT,
                         parse=parse_float,
+                    ),
+                    FieldSpec(
+                        ("subagents", "orchestrator_prompt"),
+                        "Orchestrator Prompt Addendum (appended when Orchestrator Mode is on)",
+                        WidgetKind.INPUT,
                     ),
                 ],
             ),

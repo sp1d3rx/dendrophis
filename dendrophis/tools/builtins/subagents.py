@@ -6,6 +6,7 @@ from typing import Any
 
 from dendrophis.subagents import get_session_executor
 from dendrophis.subagents.background import get_background_registry
+from dendrophis.subagents.catalog import render_invoke_tool_description
 from dendrophis.tools.base import BaseTool
 
 
@@ -33,11 +34,13 @@ class InvokeSubagentTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return (
-            "Invoke a specialized subagent (researcher, planner, code-writer, code-reviewer, test-runner, debugger). "
-            "Supported context keys: 'diff' (unified diff string for code-reviewer), 'files' (file paths list), "
-            "'patterns' (search regexes list), 'path' (scoping directory), 'include' (file glob filter), "
-            "'sources' (['files', 'memory', 'codebase']), and 'depth' ('quick' | 'thorough')."
+        executor = self._get_executor()
+        orchestrator_mode = bool(getattr(executor, "orchestrator_mode", False))
+        background = get_background_registry()
+        max_concurrent = background.max_concurrent if background is not None else None
+        return render_invoke_tool_description(
+            orchestrator_mode=orchestrator_mode,
+            max_concurrent=max_concurrent,
         )
 
     @property
@@ -52,14 +55,19 @@ class InvokeSubagentTool(BaseTool):
                 },
                 "task": {
                     "type": "string",
-                    "description": "Description of what the subagent should do",
+                    "description": (
+                        "Self-contained goal, constraints, and acceptance criteria (no chat history is shared)"
+                    ),
                 },
                 "context": {
                     "type": "object",
                     "description": (
-                        "Additional context parameters: 'diff' (unified diff for review), 'files' (file list), "
-                        "'patterns' (regex list), 'path' (directory scope), 'include' (glob pattern), "
-                        "and 'depth' ('quick' | 'thorough')."
+                        "Structured inputs per agent: "
+                        "files (list of paths), patterns (list of regexes), path (dir scope), include (glob), "
+                        "constraints (dict/str for planner or code-writer), "
+                        "sources (researcher: ['files', 'memory', 'codebase']), depth ('quick' | 'thorough'), "
+                        "error (dict for debugger), artifacts (list for debugger), "
+                        "target/command/options (test-runner), diff/focus (code-reviewer)."
                     ),
                 },
             },
@@ -78,8 +86,46 @@ class InvokeSubagentTool(BaseTool):
 
         payload = self._build_payload(agent, task, context or {})
 
+        plan_checker = getattr(executor, "check_plan_warning", None)
+        if callable(plan_checker):
+            plan_warning = plan_checker(agent, payload, context)
+            if plan_warning is not None:
+                return plan_warning
+
         background = get_background_registry()
-        if background is not None and background.can_spawn:
+        scope_checker = getattr(executor, "check_scope_warning", None)
+        if background is not None and callable(scope_checker):
+            scope_warning = scope_checker(agent, payload, context, max_concurrent=background.max_concurrent)
+            if scope_warning is not None:
+                return scope_warning
+
+        if background is not None:
+            file_conflicts = background.find_file_conflicts(agent, payload, context)
+            if file_conflicts:
+                conflict_summary = ", ".join(f"{entry['file']} (run {entry['run_id']})" for entry in file_conflicts)
+                return {
+                    "success": False,
+                    "agent": agent,
+                    "status": "file_locked",
+                    "error": (
+                        f"File ownership conflict: {conflict_summary} already locked by an active code-writer. "
+                        "Wait for that run to finish before editing the same file."
+                    ),
+                    "conflicts": file_conflicts,
+                }
+            if not background.can_spawn:
+                return {
+                    "success": False,
+                    "agent": agent,
+                    "status": "concurrency_limit",
+                    "error": (
+                        f"Background subagent limit reached "
+                        f"({background.active_count}/{background.max_concurrent} running). "
+                        "Wait for a running subagent to finish (or cancel one with kill_subagent) "
+                        "before invoking another."
+                    ),
+                    "active_runs": background.active_run_ids,
+                }
             run_id = background.spawn(agent, task, payload, context, executor.execute)
             return {
                 "success": True,
@@ -112,11 +158,15 @@ class InvokeSubagentTool(BaseTool):
             or response_error
             or (f"Handler returned failure: {result.response.status}" if result.response else "No response")
         )
-        return {
+        failure_payload: dict[str, Any] = {
             "success": False,
             "agent": agent,
+            "status": "failure",
             "error": error_msg,
         }
+        if result.response and isinstance(result.response.result, dict):
+            failure_payload["result"] = result.response.result
+        return failure_payload
 
     def _build_payload(self, agent: str, task: str, context: dict[str, Any]) -> dict[str, Any]:
         """Build agent-specific payload."""

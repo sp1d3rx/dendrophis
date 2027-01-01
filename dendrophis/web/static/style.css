@@ -3206,6 +3206,27 @@ body {
   flex-wrap: wrap;
 }
 
+.settings-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.settings-slider-input {
+  flex: 1;
+  accent-color: var(--accent-primary, #7aa2f7);
+  cursor: pointer;
+}
+
+.settings-slider-value {
+  min-width: 72px;
+  text-align: right;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.82rem;
+  color: var(--text-secondary, #9ca3af);
+}
+
 @media (max-width: 1520px) {
   .sub-brand,
   .stat-badge-cost,

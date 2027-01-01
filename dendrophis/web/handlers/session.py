@@ -24,18 +24,22 @@ from dendrophis.web.handlers.context import HandlerContext
 
 
 def handle_model_switched(context: HandlerContext, event: ModelSwitchedEvent) -> None:
+    try:
+        context_window = int(event.context_window or 0)
+    except (TypeError, ValueError):
+        context_window = 0
     with context.state_lock:
         context.session_state.stats["model"] = event.model_id
-        if event.context_window:
-            context.session_state.stats["context_limit"] = event.context_window
+        if context_window > 0:
+            context.session_state.stats["context_limit"] = context_window
             context_tokens = int(context.session_state.stats.get("context_tokens", 0) or 0)
-            context.session_state.stats["context_pct"] = round((context_tokens / event.context_window) * 100.0, 1)
+            context.session_state.stats["context_pct"] = round((context_tokens / context_window) * 100.0, 1)
         stats_snapshot = context.stats_snapshot()
     context.broadcast("SESSION_STATS", stats_snapshot)
     context.broadcast(
         "THOUGHT_LOG",
         {
-            "text": f"🔄 Model switched to {event.model_id} (Context: {event.context_window:,} tokens)",
+            "text": f"🔄 Model switched to {event.model_id} (Context: {context_window:,} tokens)",
             "level": "info",
         },
     )

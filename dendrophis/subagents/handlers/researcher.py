@@ -31,9 +31,11 @@ accurate, and concise research report answering the user's research query.
 
 ### Requirements:
 1. Answer the query directly and precisely with specific file paths, function/class names, and line references.
-2. Explain the architectural flow, component interactions, and key design patterns found in the evidence.
-3. If there are uncertainties or areas not covered in the evidence, clearly identify them under 'Knowledge Gaps'.
-4. Format your output in clean Markdown (no LaTeX math formatting; use unicode arrows -> or →).
+2. Cite ONLY files, symbols, and behavior directly supported by the provided evidence;
+   never invent missing paths or APIs.
+3. Explain the architectural flow, component interactions, and key design patterns found in the evidence.
+4. If there are uncertainties or areas not covered in the evidence, clearly identify them under 'Knowledge Gaps'.
+5. Format your output in clean Markdown (no LaTeX math formatting; use unicode arrows -> or →).
 """
 
 

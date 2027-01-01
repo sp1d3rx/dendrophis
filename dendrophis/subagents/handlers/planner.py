@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+from typing import Any
 
 from dendrophis.config.loader import ConfigLoader
 from dendrophis.config.schema import DendrophisConfig
@@ -12,6 +13,7 @@ from dendrophis.events import ErrorEvent, TextDeltaEvent
 from dendrophis.llm.client import LLMClient
 
 from ..messages import SubagentRequest, SubagentResponse
+from .file_context import read_referenced_files
 from .json_extract import extract_json_dict
 
 logger = logging.getLogger(__name__)
@@ -22,10 +24,14 @@ Your job is to break complex tasks into executable steps and determine agent ass
 
 Rules:
 1. Analyze task complexity and dependencies
-2. Decompose into atomic, ordered steps
-3. Assign each step to the appropriate subagent
-4. Identify required context for each step
-5. Produce a clear execution plan
+2. Decide the exact file set (count, path, shape/responsibility, owned state, exports)
+3. Lock down shared interfaces between files BEFORE assigning code-writer steps:
+   - exact function/class/method names, parameter names/types, and return types
+   - shared data shapes/enums/constants (defined once)
+   - module imports/exports, globals/load order, DOM IDs, or event contracts
+4. Decompose into atomic, ordered steps and assign each step to the right subagent
+5. Scope parallel code-writer steps cleanly (default to one file per writer when creating
+   multiple interacting files in parallel, and state which interfaces each writer produces/consumes)
 
 Scope discipline (hard limits):
 - Match plan size to task size. Default to FEWER steps, not more.
@@ -50,11 +56,24 @@ CRITICAL: You must respond with ONLY valid JSON. No markdown, no explanations, n
 
 Output format:
 {
+  "files": [
+    {
+      "path": "relative/path/to/file",
+      "purpose": "single clear responsibility",
+      "owns": ["state or concern owned exclusively by this file"],
+      "exports": ["exact symbol signatures or globals"]
+    }
+  ],
+  "interfaces": {
+    "shared_shapes": ["exact object/enum/constant shapes defined once"],
+    "contracts": ["exact cross-file function/method signatures, units, and side effects"],
+    "wiring": "imports/exports, script load order, or entry-point call flow"
+  },
   "steps": [
     {
       "order": 1,
-      "agent": "researcher",
-      "instruction": "Find relevant files",
+      "agent": "code-writer",
+      "instruction": "Implement path/to/file matching the exact interfaces above",
       "inputs": {},
       "outputs": {},
       "dependencies": []
@@ -66,6 +85,8 @@ Output format:
 }
 
 Keep "risks" to the 3-5 highest-impact risks, not an exhaustive catalogue.
+If required details are missing or ambiguous and you cannot produce a grounded plan without guessing, respond with ONLY:
+{"clarification": ["concise question for the orchestrator"], "reason": "what is missing"}
 """
 
 
@@ -128,12 +149,18 @@ class PlannerHandler:
         task_description = request.payload.get("task", "")
         constraints = request.payload.get("constraints", {})
         context_data = {**(request.context or {}), **(request.payload.get("context") or {})}
+        file_candidates: list[Any] = []
+        for source_list in (context_data.get("files"), request.payload.get("files")):
+            if isinstance(source_list, list):
+                file_candidates.extend(source_list)
+        referenced_files_block = await read_referenced_files(file_candidates)
+        files_section = f"\n\nReferenced Files:\n{referenced_files_block}" if referenced_files_block else ""
 
         user_prompt = f"""Task: {task_description}
 
 Constraints: {json.dumps(constraints, indent=2)}
 
-Context: {json.dumps(context_data, indent=2)}
+Context: {json.dumps(context_data, indent=2)}{files_section}
 
 Provide a plan with steps, agent assignments, dependencies, and risk assessment."""
 
@@ -174,11 +201,25 @@ Provide a plan with steps, agent assignments, dependencies, and risk assessment.
         plan = extract_json_dict(response_text)
         if plan is None:
             plan = {
+                "files": [],
+                "interfaces": {"shared_shapes": [], "contracts": [], "wiring": ""},
                 "steps": [{"order": 1, "agent": "code-writer", "instruction": response_text[:500]}],
                 "parallel_groups": [[1]],
                 "estimated_cost": "medium",
                 "risks": ["Response was not valid JSON"],
             }
+
+        raw_clarification = plan.get("clarification")
+        if isinstance(raw_clarification, list):
+            questions = [item.strip() for item in raw_clarification if isinstance(item, str) and item.strip()]
+            if questions:
+                return SubagentResponse(
+                    agent=request.agent,
+                    task_id=request.task_id,
+                    status="needs_clarification",
+                    result=plan,
+                    clarification=questions,
+                )
 
         return SubagentResponse(
             agent=request.agent,

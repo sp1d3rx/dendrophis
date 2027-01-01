@@ -129,7 +129,8 @@ class SearchMemoryTool(BaseTool):
     def description(self) -> str:
         return (
             "Search your saved memories for relevant information. "
-            "Use this to recall previously remembered context, preferences, or facts. "
+            "Returns short previews and IDs; always follow up with recall_memory(memory_id) on relevant hits "
+            "to load the full memory before acting on or citing it. "
             "By default searches the current project plus global (cross-project) memories."
         )
 

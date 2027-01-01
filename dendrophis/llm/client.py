@@ -404,7 +404,9 @@ class LLMClient:
         mode = self._config.preserve_reasoning
         if is_param_rejected(self._config.model, "reasoning_content"):
             mode = "never"
-        model_is_gemma = "gemma" in self._config.model.lower()
+        model_name_lower = self._config.model.lower()
+        model_is_gemma = "gemma" in model_name_lower
+        fold_mid_system_to_user = model_is_gemma or "qwen" in model_name_lower
         for index, msg in enumerate(messages):
             role_name = msg.get("role")
             if role_name == "assistant":
@@ -425,11 +427,11 @@ class LLMClient:
                     continue
             else:
                 msg_copy = dict(msg)
-                # Gemma chat templates only handle role="system" at message 0 (where
-                # <|think|> and tool declarations are injected). Mid-conversation system
-                # injections (e.g. surfaced memories or skill re-anchors) must be folded
-                # as user turns so Gemma's turn alternation and tool-call state stay intact.
-                if model_is_gemma and role_name == "system" and index > 0:
+                # Gemma and Qwen chat templates only handle role="system" at message 0
+                # (Qwen templates hoist later role="system" messages to the top of the prompt,
+                # breaking chronological order for background subagent completions and timers).
+                # Fold mid-conversation system injections into user turns so they stay in place.
+                if fold_mid_system_to_user and role_name == "system" and index > 0:
                     msg_copy["role"] = "user"
             pre_sanitized.append(msg_copy)
 

@@ -74,11 +74,20 @@ def _build_pool(config) -> list[Hint]:
         Hint("Ask me to remember something and I'll save it to long-term memory."),
         Hint("Run dendrophis doctor to verify your setup."),
         Hint("Check the sidebar for context stats and model info."),
+        Hint(
+            "Want orchestrator-led multi-agent delegation? Enable subagents.orchestrator_mode "
+            "(and set subagents.background > 0) in /settings → Subagents, and try the "
+            "'Subagent-First' preset under Permissions."
+        ),
     ]
 
     # Gate the embedding hint: only show when embeddings aren't configured.
     if _embedding_configured(config):
         pool = [hint for hint in pool if "embedding model" not in hint.text.lower()]
+
+    # Gate the orchestrator hint: only show when orchestrator_mode is still off.
+    if getattr(getattr(config, "subagents", None), "orchestrator_mode", False):
+        pool = [hint for hint in pool if "orchestrator_mode" not in hint.text]
 
     # Gate the sidebar hint: ANSI mode has no sidebar.
     if getattr(config.ui, "mode", "tui") == "ansi":

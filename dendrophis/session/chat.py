@@ -245,6 +245,10 @@ class ChatOrchestrator:
     # Strong refs to in-flight background-result completion tasks (fire-and-forget;
     # a done callback discards each so the set never grows unbounded).
     _background_completion_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
+    # Queued background results delivered while a turn is streaming; flushed
+    # in chronological order after the in-flight assistant message is appended
+    # (either before the next tool-loop iteration or at turn end).
+    _pending_background_results: list[str] = field(default_factory=list, repr=False)
     # Count of background results delivered but not yet consumed by a loop
     # iteration; a positive count at turn end fires a completion turn.
     _background_results_pending: int = field(default=0, repr=False)
@@ -691,6 +695,11 @@ class ChatOrchestrator:
             if not is_slash_command:
                 self._turn_state = TurnState.STREAMING
                 self.cancel_flag.clear()
+                from dendrophis.tools.builtins.timer import get_timer_registry
+
+                active_timers = get_timer_registry()
+                if active_timers is not None:
+                    active_timers.cancel_on_activity()
 
         # Handle slash commands for skills
         if is_slash_command:
@@ -826,32 +835,41 @@ class ChatOrchestrator:
     def deliver_background_result(self, message: str) -> None:
         """Inject a background subagent result and fire a completion turn when idle.
 
-        The result lands in context as a system message. If a turn is already
-        streaming, the running loop picks it up on its next iteration; otherwise
-        a lightweight completion turn is scheduled immediately so the agent
-        reacts without waiting for the next user message.
+        When a turn is actively streaming, queue the message instead of mutating
+        context mid-stream — otherwise the in-flight assistant message would be
+        appended *after* the background result, burying it before the turn ends.
+        Queued results flush in chronological order on the next loop iteration
+        or right after the turn finishes.
         """
+        if self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING):
+            self._pending_background_results.append(message)
+            self._background_results_pending += 1
+            return
+        if self._turn_state == TurnState.CLOSED:
+            self.context.append_system(message)
+            return
+        # Idle path: append immediately and fire the completion turn.
         self.context.append_system(message)
         self._background_results_pending += 1
-        if self._turn_state in (TurnState.STREAMING, TurnState.CANCELLING, TurnState.CLOSED):
-            return
-        # Idle path: fire the completion turn immediately.
         self._schedule_pending_background_completion()
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._log("Background result delivered with no running loop; queued for next turn")
+
+    def _flush_pending_background_results(self) -> None:
+        """Append any background results queued during streaming into context."""
+        if not self._pending_background_results:
             return
-        completion_task = running_loop.create_task(self._run_background_completion())
-        self._background_completion_tasks.add(completion_task)
-        completion_task.add_done_callback(self._background_completion_tasks.discard)
+        queued = list(self._pending_background_results)
+        self._pending_background_results.clear()
+        for queued_message in queued:
+            self.context.append_system(queued_message)
 
     def _consume_background_results(self) -> None:
-        """Mark every injected background result as seen by the running loop."""
+        """Flush queued background results into context and mark them seen."""
+        self._flush_pending_background_results()
         self._background_results_pending = 0
 
     def _schedule_pending_background_completion(self) -> None:
         """Fire a completion turn when background results arrived after the last consume."""
+        self._flush_pending_background_results()
         if self._background_results_pending <= 0:
             return
         self._background_results_pending = 0
@@ -878,7 +896,11 @@ class ChatOrchestrator:
             stats_task = None
             try:
                 stats_task = asyncio.create_task(self._emit_stats_periodically())
-                await self._run_completion_loop()
+                self._suppress_next_message_sent_event = True
+                try:
+                    await self._run_completion_loop()
+                finally:
+                    self._suppress_next_message_sent_event = False
             finally:
                 if stats_task:
                     stats_task.cancel()
@@ -917,6 +939,29 @@ class ChatOrchestrator:
                     self._turn_state = TurnState.IDLE
             self._schedule_pending_background_completion()
 
+    async def _wait_for_cancel_flag(self) -> None:
+        """Poll cancel_flag cooperatively so silent streams interrupt immediately."""
+        while not self.cancel_flag.is_set():
+            await asyncio.sleep(0.05)
+
+    def _finalize_cancelled_stream(
+        self,
+        loop_state: _CompletionLoopState,
+        partial_text: str,
+        partial_reasoning: str,
+    ) -> None:
+        """Cleanly finalize turn state when cancelled mid-stream."""
+        self._rollback_pending_nudge(loop_state)
+        self.stats.record_segment()
+        if partial_text or partial_reasoning:
+            self._log(
+                f"Cancelling with partial response: "
+                f"text_len={len(partial_text)}, "
+                f"reasoning_len={len(partial_reasoning)}"
+            )
+            self.context.append_assistant(partial_text, None, partial_reasoning or None)
+            self._emit(TextDeltaEvent(delta=" [response cancelled]"))
+
     async def _run_completion_loop(self) -> None:
         """Orchestrate the turn loop: stream -> record -> execute tools -> repeat."""
         max_consecutive_failures = self.config.tools.max_consecutive_failures
@@ -924,13 +969,16 @@ class ChatOrchestrator:
         max_continuation_nudges = 2
         max_truncation_recoveries = 2
         loop_state = _CompletionLoopState()
-        user_messages = [
-            message["content"]
-            for message in self.context.get_messages_for_api()
-            if message.get("role") == "user" and message.get("content")
-        ]
-        if user_messages:
-            self._emit(MessageSentEvent(message_text=user_messages[-1]))
+        suppress_user_echo = getattr(self, "_suppress_next_message_sent_event", False)
+        self._suppress_next_message_sent_event = False
+        if not suppress_user_echo:
+            user_messages = [
+                message["content"]
+                for message in self.context.get_messages_for_api()
+                if message.get("role") == "user" and message.get("content")
+            ]
+            if user_messages:
+                self._emit(MessageSentEvent(message_text=user_messages[-1]))
         while not self.cancel_flag.is_set():
             loop_state.iteration += 1
             self._consume_background_results()
@@ -988,77 +1036,109 @@ class ChatOrchestrator:
             partial_text: str = ""
             partial_reasoning: str = ""
 
-            async for event in self.llm.stream_chat(
+            if self.cancel_flag.is_set():
+                self._rollback_pending_nudge(loop_state)
+                return
+
+            stream_iterator = self.llm.stream_chat(
                 self.context.get_messages_for_api(),
                 tools=tools_schema,
                 enable_cache_control=self.is_caching_enabled() and self.config.caching.tier1_tool_definitions,
-            ):
-                if self.cancel_flag.is_set():
-                    self._rollback_pending_nudge(loop_state)
-                    self.stats.record_segment()
-                    if partial_text or partial_reasoning:
-                        self._log(
-                            f"Cancelling with partial response: "
-                            f"text_len={len(partial_text)}, "
-                            f"reasoning_len={len(partial_reasoning)}"
-                        )
-                        self.context.append_assistant(partial_text, None, partial_reasoning or None)
-                        self._emit(TextDeltaEvent(delta=" [response cancelled]"))
-                    return
-                if isinstance(event, TurnResult):
-                    turn = event
-                elif isinstance(event, TextDeltaEvent):
-                    partial_text += event.delta
-                    if self.stats.record_token(event.delta):
-                        self._emit_midturn_stats_if_due()
-                    self._emit(event)
-                elif isinstance(event, ReasoningDeltaEvent):
-                    partial_reasoning += event.delta
-                    if self.stats.record_token(event.delta):
-                        self._emit_midturn_stats_if_due()
-                    self._emit(event)
-                elif isinstance(event, UsageEvent):
-                    self.context.sync_token_count(event.prompt_tokens, event.completion_tokens)
-                    self._emit(
-                        ContextUpdatedEvent(
-                            token_count=self.context.token_count,
-                            token_pct=self.context.token_pct,
-                            turn_count=self.context.get_turn_count(),
-                        )
+            ).__aiter__()
+            cancel_task = asyncio.create_task(self._wait_for_cancel_flag())
+            next_event_task: asyncio.Task[Any] | None = None
+            try:
+                while True:
+                    if self.cancel_flag.is_set():
+                        self._finalize_cancelled_stream(loop_state, partial_text, partial_reasoning)
+                        return
+                    next_event_task = asyncio.create_task(stream_iterator.__anext__())
+                    done_tasks, _pending_tasks = await asyncio.wait(
+                        {next_event_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                    model_info = self._get_current_model_info()
-                    if model_info is not None:
-                        self.stats.update(
-                            event.prompt_tokens,
-                            event.completion_tokens,
-                            cached=event.cached_tokens,
-                            input_cost_per_token=model_info.input_cost_per_token,
-                            output_cost_per_token=model_info.output_cost_per_token,
-                            cache_read_cost_per_token=model_info.cache_read_cost_per_token,
-                        )
-                    else:
-                        self.stats.update(event.prompt_tokens, event.completion_tokens, 0.0, event.cached_tokens)
-                    self.stats.visual_tokens_saved += event.visual_tokens_saved
-                    self._emit(event)
-                    self._emit(
-                        StatsUpdatedEvent(
-                            prompt_tokens=self.stats.prompt_tokens,
-                            completion_tokens=self.stats.completion_tokens,
-                            total_cost_usd=self.stats.total_cost_usd,
-                            tokens_per_sec=self.stats.current_tps,
-                            time_to_first_token=self.stats.time_to_first_token,
-                            cached_tokens=self.stats.cached_tokens,
-                        )
-                    )
-                elif isinstance(event, (AuthFailedEvent, ErrorEvent)):
-                    self._rollback_pending_nudge(loop_state)
-                    self._emit(event)
-                    if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
-                        truncated_tool_call_error = event.message
+                    if cancel_task in done_tasks:
+                        self._finalize_cancelled_stream(loop_state, partial_text, partial_reasoning)
+                        return
+                    try:
+                        event = next_event_task.result()
+                    except StopAsyncIteration:
+                        next_event_task = None
                         break
-                    return
-                else:
-                    self._emit(event)
+                    finally:
+                        if next_event_task is not None and next_event_task.done():
+                            next_event_task = None
+                    if self.cancel_flag.is_set():
+                        self._finalize_cancelled_stream(loop_state, partial_text, partial_reasoning)
+                        return
+                    if isinstance(event, TurnResult):
+                        turn = event
+                    elif isinstance(event, TextDeltaEvent):
+                        partial_text += event.delta
+                        if self.stats.record_token(event.delta):
+                            self._emit_midturn_stats_if_due()
+                        self._emit(event)
+                    elif isinstance(event, ReasoningDeltaEvent):
+                        partial_reasoning += event.delta
+                        if self.stats.record_token(event.delta):
+                            self._emit_midturn_stats_if_due()
+                        self._emit(event)
+                    elif isinstance(event, UsageEvent):
+                        self.context.sync_token_count(event.prompt_tokens, event.completion_tokens)
+                        self._emit(
+                            ContextUpdatedEvent(
+                                token_count=self.context.token_count,
+                                token_pct=self.context.token_pct,
+                                turn_count=self.context.get_turn_count(),
+                            )
+                        )
+                        model_info = self._get_current_model_info()
+                        if model_info is not None:
+                            self.stats.update(
+                                event.prompt_tokens,
+                                event.completion_tokens,
+                                cached=event.cached_tokens,
+                                input_cost_per_token=model_info.input_cost_per_token,
+                                output_cost_per_token=model_info.output_cost_per_token,
+                                cache_read_cost_per_token=model_info.cache_read_cost_per_token,
+                            )
+                        else:
+                            self.stats.update(event.prompt_tokens, event.completion_tokens, 0.0, event.cached_tokens)
+                        self.stats.visual_tokens_saved += event.visual_tokens_saved
+                        self._emit(event)
+                        self._emit(
+                            StatsUpdatedEvent(
+                                prompt_tokens=self.stats.prompt_tokens,
+                                completion_tokens=self.stats.completion_tokens,
+                                total_cost_usd=self.stats.total_cost_usd,
+                                tokens_per_sec=self.stats.current_tps,
+                                time_to_first_token=self.stats.time_to_first_token,
+                                cached_tokens=self.stats.cached_tokens,
+                            )
+                        )
+                    elif isinstance(event, (AuthFailedEvent, ErrorEvent)):
+                        self._rollback_pending_nudge(loop_state)
+                        self._emit(event)
+                        if isinstance(event, ErrorEvent) and _is_truncated_tool_call_error(event.message):
+                            truncated_tool_call_error = event.message
+                            break
+                        return
+                    else:
+                        self._emit(event)
+            finally:
+                if next_event_task is not None:
+                    if not next_event_task.done():
+                        next_event_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                        await next_event_task
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await cancel_task
+                aclose_method = getattr(stream_iterator, "aclose", None)
+                if callable(aclose_method):
+                    with contextlib.suppress(Exception):
+                        await aclose_method()
 
             # Close the streaming segment; TPS rolls up delta-observed tokens only
             # (usage counts include unmeasured tool-call argument time, see close_segment).

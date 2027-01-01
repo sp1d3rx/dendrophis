@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import copy
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -56,19 +58,23 @@ Your goal is to inspect code, implement requested changes surgically, verify you
    - If the task requirements are contradictory, fundamentally ambiguous, or missing critical specifications
      that cannot be deduced from the codebase, call `clarify(questions=[...])`.
 
-5. **Python Coding Standards (Raymond Hettinger Principles)**:
-   - **Concept Chunking**: Structure logic into cohesive, bite-sized conceptual chunks at a single level of abstraction.
-     Avoid monolithic multi-responsibility functions or deeply nested loops. Extract helper functions and predicates.
-   - **No Silent Exception Swallowing**: NEVER swallow exceptions silently (`except: pass` or empty catch blocks).
-     Always log exceptions with descriptive context (`logger.exception` or `logger.error(..., exc_info=True)`).
-   - Write clean, readable, Pythonic code using built-ins, standard library tools, and clean iterators.
-   - STRICT VARIABLE NAMING RULE: DO NOT use any single-letter variable names under any circumstances
+5. **Coding Standards**:
+   - Follow the target file's language, conventions, and any constraints provided in the task.
+   - Keep logic structured into cohesive, bite-sized functions at a single level of abstraction.
+     Avoid monolithic multi-responsibility functions or deeply nested loops.
+   - **No Silent Error Swallowing**: NEVER swallow exceptions/errors silently (`except: pass` or empty catch blocks).
+     Log errors with descriptive context or re-raise/handle them explicitly.
+   - For Python files, apply Raymond Hettinger principles (built-ins, standard library, clean iterators,
+     Pythonic idioms).
+   - STRICT VARIABLE NAMING RULE: DO NOT use single-letter variable names under any circumstances
      (including loop counters, exceptions, comprehensions, or helper variables). Use descriptive names like
-     `index`, `datum`, `item`, `file_path`, `exception_error`, `line_number`, etc.
+     `index`, `datum`, `item`, `file_path`, `exception_error`, `line_number`, `row_index`, `column_index`.
+   - Stay strictly within the requested scope and target files; do not make unrelated refactors.
 
 6. **Completion**:
-   - When all changes are implemented and verified, finish the task by returning a concise text explanation
-     of what was changed, without calling any more tools.
+   - When all changes are implemented and verified, finish the task by returning a concise summary
+     of the files changed, key edits, and verification results (commands run and outcomes),
+     without calling any more tools.
 """
 
 
@@ -137,6 +143,7 @@ class CodeWriterHandler:
         cfg = config_loader.config
 
         model_name = self._model_override or cfg.llm.code_writer_model or cfg.llm.model
+        subagent_effort = getattr(cfg.subagents, "reasoning_effort", None)
         llm_config = LLMConfig(
             model=model_name,
             api_key=cfg.llm.api_key,
@@ -144,6 +151,7 @@ class CodeWriterHandler:
             temperature=0.1,
             top_k=64,
             min_p=0.05,
+            reasoning_effort=subagent_effort if subagent_effort is not None else cfg.llm.reasoning_effort,
         )
         self._llm_client = LLMClient(llm_config)
         self._owned_llm_clients.add(self._llm_client)
@@ -218,6 +226,7 @@ class CodeWriterHandler:
             raise ValueError("No config available to create LLM client")
 
         model_name = self._model_override or self._config.llm.code_writer_model or self._config.llm.model
+        subagent_effort = getattr(self._config.subagents, "reasoning_effort", None)
         return LLMConfig(
             model=model_name,
             api_key=self._config.llm.api_key,
@@ -227,14 +236,16 @@ class CodeWriterHandler:
             min_p=0.05,
             max_tokens=self._config.llm.max_tokens,
             timeout=self._config.llm.timeout,
+            reasoning_effort=(subagent_effort if subagent_effort is not None else self._config.llm.reasoning_effort),
         )
 
     async def execute(self, request: SubagentRequest) -> SubagentResponse:
         """Execute code-writing task using an agentic tool-based loop."""
         task = request.payload.get("task", "")
-        files = request.payload.get("files", [])
+        files = request.payload.get("files") or (request.context.get("files") if request.context else []) or []
         context = request.context
 
+        allowed_write_paths = self._normalize_allowed_write_paths(files)
         context_manager = self._build_isolated_context(task, files, context)
 
         changes: list[dict[str, Any]] = []
@@ -243,6 +254,9 @@ class CodeWriterHandler:
         final_summary: str = ""
         consecutive_tool_errors = 0
         max_consecutive_tool_errors = 5
+        syntax_retries = 0
+        max_syntax_retries = 2
+        syntax_errors: list[str] = []
 
         try:
             while iteration < max_iterations:
@@ -251,11 +265,24 @@ class CodeWriterHandler:
                 turn = await self._call_llm(context_manager)
 
                 if not turn.tool_calls:
+                    syntax_errors = await self._verify_modified_files(changes)
+                    if syntax_errors and syntax_retries < max_syntax_retries and iteration < max_iterations:
+                        syntax_retries += 1
+                        error_report = "\n".join(f"- {err}" for err in syntax_errors)
+                        context_manager.append_user(
+                            "Syntax verification failed on your modified file(s). Fix these errors now:\n"
+                            f"{error_report}"
+                        )
+                        continue
                     self._logger.debug("[CODE-WRITER] Completed in %d iteration(s)", iteration)
                     final_summary = turn.text or "Task completed successfully."
                     break
 
-                tool_results = await self._execute_tool_calls(turn.tool_calls, context_manager)
+                tool_results = await self._execute_tool_calls(
+                    turn.tool_calls,
+                    context_manager,
+                    allowed_write_paths=allowed_write_paths,
+                )
 
                 # Extract same-turn changes before handling clarify so edits made
                 # alongside a clarification request are never silently dropped.
@@ -322,7 +349,11 @@ class CodeWriterHandler:
                     "changes": changes,
                     "summary": final_summary,
                     "diff_summary": f"Modified {len(changes)} file(s)" if changes else "No files modified",
-                    "verification": {"syntax_ok": True, "tests_status": "skipped"},
+                    "verification": {
+                        "syntax_ok": not syntax_errors,
+                        "syntax_errors": syntax_errors,
+                        "tests_status": "skipped",
+                    },
                 },
             )
 
@@ -355,6 +386,7 @@ class CodeWriterHandler:
         """Build an isolated context for the CodeWriter agent with system prompt and task content."""
         configuration = copy.deepcopy(self._config) if self._config else DendrophisConfig()
         configuration.system_prompt = CODE_WRITER_SYSTEM_PROMPT
+        configuration.subagents.orchestrator_mode = False
         # Isolated subagent context: no primer instruction (the subagent does not
         # own the project manifest).
         context_manager = ContextManager(configuration)
@@ -383,8 +415,23 @@ class CodeWriterHandler:
             patterns_text = "\n".join(f"- {pattern}" for pattern in context["patterns"])
             prompt_sections.append(f"Patterns to follow:\n{patterns_text}")
         if context.get("constraints"):
-            constraints_text = "\n".join(f"- {constraint}" for constraint in context["constraints"])
+            raw_constraints = context["constraints"]
+            if isinstance(raw_constraints, list):
+                constraints_text = "\n".join(f"- {constraint}" for constraint in raw_constraints)
+            elif isinstance(raw_constraints, dict):
+                constraints_text = json.dumps(raw_constraints, indent=2)
+            else:
+                constraints_text = str(raw_constraints)
             prompt_sections.append(f"Constraints:\n{constraints_text}")
+        if context.get("plan_files"):
+            prompt_sections.append(
+                "Planned File Shapes (from planner):\n" + json.dumps(context["plan_files"], indent=2)
+            )
+        if context.get("plan_interfaces"):
+            prompt_sections.append(
+                "Locked Interface Contract (from planner — match signatures, shapes, and wiring exactly):\n"
+                + json.dumps(context["plan_interfaces"], indent=2)
+            )
 
         prompt_sections.append(f"Task Instruction:\n{task}")
 
@@ -409,12 +456,127 @@ class CodeWriterHandler:
         context_manager.append_assistant(turn.text, tool_calls_payload, turn.reasoning)
         return turn
 
-    async def _execute_tool_calls(self, tool_calls: list[Any], context_manager: ContextManager) -> list[ToolResult]:
+    @staticmethod
+    def _canonical_rel_path(raw_path: str) -> str:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return ""
+        return Path(cleaned).as_posix().lstrip("./") or cleaned
+
+    def _normalize_allowed_write_paths(self, files: Any) -> set[str]:
+        """Build the normalized set of explicitly assigned file targets for write-scope enforcement."""
+        if not isinstance(files, list) or not files:
+            return set()
+        allowed: set[str] = set()
+        for entry in files:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            candidate = Path(entry.strip())
+            # If caller passed a directory scope, skip strict file-level allowlisting.
+            if candidate.exists() and candidate.is_dir():
+                return set()
+            canonical = self._canonical_rel_path(entry)
+            if canonical:
+                allowed.add(canonical)
+        return allowed
+
+    def _check_write_scope(self, tool_call: Any, allowed_write_paths: set[str]) -> str | None:
+        """Return an error message if a mutating tool call targets a file outside allowed_write_paths."""
+        if not allowed_write_paths:
+            return None
+        tool_obj = self.tool_registry.get(getattr(tool_call, "name", ""))
+        if tool_obj is None or not getattr(tool_obj, "mutates_files", False):
+            return None
+        try:
+            args = json.loads(tool_call.arguments) if isinstance(tool_call.arguments, str) else tool_call.arguments
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(args, dict):
+            return None
+        target_raw = args.get("file_path") or args.get("path")
+        if not isinstance(target_raw, str) or not target_raw.strip():
+            return None
+        canonical_target = self._canonical_rel_path(target_raw)
+        if canonical_target not in allowed_write_paths:
+            allowed_list = ", ".join(sorted(allowed_write_paths))
+            return (
+                f"Write blocked: '{canonical_target}' is outside your assigned target file(s) "
+                f"[{allowed_list}]. Stay strictly within your assigned scope."
+            )
+        return None
+
+    async def _verify_modified_files(self, changes: list[dict[str, Any]]) -> list[str]:
+        """Run deterministic syntax checks on modified .py, .json, and .js/.mjs/.cjs files."""
+        seen_paths: set[str] = set()
+        errors: list[str] = []
+        node_bin = shutil.which("node")
+
+        for change in changes:
+            raw_file = change.get("file") if isinstance(change, dict) else None
+            if not isinstance(raw_file, str) or not raw_file.strip():
+                continue
+            canonical = self._canonical_rel_path(raw_file)
+            if canonical in seen_paths:
+                continue
+            seen_paths.add(canonical)
+
+            file_path = Path(raw_file)
+            if not file_path.exists() or not file_path.is_file():
+                continue
+            suffix = file_path.suffix.lower()
+            try:
+                if suffix == ".py":
+                    source_text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
+                    ast.parse(source_text, filename=str(file_path))
+                elif suffix == ".json":
+                    source_text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
+                    json.loads(source_text)
+                elif suffix in (".js", ".mjs", ".cjs") and node_bin:
+                    process = await asyncio.create_subprocess_exec(
+                        node_bin,
+                        "--check",
+                        str(file_path),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    _stdout, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=15.0)
+                    if process.returncode != 0:
+                        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                        first_lines = "\n".join(stderr_text.splitlines()[:6])
+                        errors.append(f"{canonical}: {first_lines or 'JavaScript syntax error'}")
+            except SyntaxError as py_syntax_error:
+                errors.append(f"{canonical}:{py_syntax_error.lineno}: {py_syntax_error.msg}")
+            except json.JSONDecodeError as json_error:
+                errors.append(f"{canonical}:{json_error.lineno}: {json_error.msg}")
+            except Exception as verify_error:
+                self._logger.debug("Syntax check skipped for %s: %s", canonical, verify_error)
+        return errors
+
+    async def _execute_tool_calls(
+        self,
+        tool_calls: list[Any],
+        context_manager: ContextManager,
+        *,
+        allowed_write_paths: set[str] | None = None,
+    ) -> list[ToolResult]:
         """Execute tool calls and append results to context."""
         executor = self.tool_executor
         results: list[ToolResult] = []
+        scope_paths = allowed_write_paths or set()
 
         for tool_call in tool_calls:
+            scope_error = self._check_write_scope(tool_call, scope_paths)
+            if scope_error is not None:
+                blocked_content = json.dumps({"error": scope_error})
+                blocked_result = ToolResult(
+                    tool_call_id=tool_call.id,
+                    name=tool_call.name,
+                    content=blocked_content,
+                    success=False,
+                )
+                results.append(blocked_result)
+                context_manager.append_tool_result(tool_call.id, tool_call.name, blocked_content)
+                continue
             try:
                 result = await executor.execute(tool_call)
                 context_manager.append_tool_result(result.tool_call_id, result.name, result.content)

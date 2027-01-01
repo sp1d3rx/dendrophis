@@ -13,6 +13,7 @@ from ruamel.yaml import YAML
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import (
     Button,
@@ -542,6 +543,9 @@ class SettingsScreen(Screen):
             editor = self.query_one("#config-editor", TextArea)
             editor.text = self._last_valid_yaml
             self.query_one("#error-label", Label).update("[green]Reverted to last valid YAML.[/green]")
+        elif event.button.id and event.button.id.startswith("perm-preset-"):
+            preset_id = event.button.id.removeprefix("perm-preset-")
+            self._apply_permission_preset(preset_id)
         elif event.button.id == "recalibrate-btn":
             model_id = self._get_val("llm_model").strip()
             if not model_id:
@@ -926,6 +930,13 @@ class SettingsScreen(Screen):
         auto_cats = set(bash.auto_approve_categories)
         denied_cats = set(bash.denied_categories)
 
+        from dendrophis.permissions.presets import PERMISSION_PRESETS
+
+        with Horizontal(classes="settings-row"):
+            for preset in PERMISSION_PRESETS:
+                yield Button(preset.label, id=f"perm-preset-{preset.preset_id}")
+            yield Label(" Apply a preset, then Save (Ctrl+S).", classes="settings-label")
+
         with Horizontal(classes="column-layout"):
             with Vertical():
                 yield Label("Tool Permissions", classes="settings-group-title")
@@ -962,6 +973,30 @@ class SettingsScreen(Screen):
                         Select(CAT_PERM_OPTIONS, value=val, id=f"perm_cat_{category.value}", classes="perm-select"),
                         classes="perm-row",
                     )
+
+    def _apply_permission_preset(self, preset_id: str) -> None:
+        from dendrophis.permissions.presets import PERMISSION_PRESETS_BY_ID, resolve_preset_decisions
+
+        preset = PERMISSION_PRESETS_BY_ID.get(preset_id)
+        if preset is None:
+            return
+        registry = self._session._tool_registry
+        tool_names = [
+            tool_name
+            for tool_name in (registry.names() if registry else [])
+            if (tool_instance := registry.get(tool_name)) and tool_instance.permission_controlled
+        ]
+        category_names = [category.value for category in CommandCategory]
+        tool_decisions, category_decisions = resolve_preset_decisions(preset_id, tool_names, category_names)
+        for tool_name, decision in tool_decisions.items():
+            with contextlib.suppress(NoMatches):
+                self.query_one(f"#perm_tool_{tool_name}", Select).value = decision
+        for category_name, decision in category_decisions.items():
+            with contextlib.suppress(NoMatches):
+                self.query_one(f"#perm_cat_{category_name}", Select).value = decision
+        self.query_one("#error-label", Label).update(
+            f"[green]Applied '{escape(preset.label)}' preset — press Ctrl+S to save.[/green]"
+        )
 
     def action_save(self) -> None:
         error_label = self.query_one("#error-label", Label)

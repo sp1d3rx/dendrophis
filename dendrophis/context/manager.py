@@ -186,7 +186,7 @@ class ContextManager:
         # copies: prune()/compact() mutate working-set dicts in place.
         self.transcript: list[dict[str, Any]] = []
         self.token_count: int = 0
-        self._system_prompt = config.system_prompt
+        self._system_prompt = config.effective_system_prompt()
         self._turn_count: int = 0  # Incremented each time user sends a message
         self._turn_to_index: dict[int, int] = {0: 0}  # Turn 0 is system prompt
         # File tracking for Phase 2 caching

@@ -13,25 +13,37 @@
 {
   "query": "what to research",
   "sources": ["files", "memory", "codebase"],
-  "depth": "quick|thorough|exhaustive",
-  "context": {"file_paths": [], "memory_tags": []}
+  "depth": "quick|thorough",
+  "context": {
+    "patterns": [],
+    "path": "directory scope",
+    "include": "*.py",
+    "files": []
+  }
 }
 ```
 
-## Output Schema
+## Output Schema (Required Contract)
 ```json
 {
+  "query": "original research query",
   "findings": [{"source": "", "relevance": 0.0, "summary": ""}],
-  "synthesis": "concise answer to query",
+  "synthesis": "concise markdown answer to query",
   "gaps": ["what's still unknown"],
-  "confidence": "high|medium|low"
+  "confidence": "high|medium|low",
+  "search_meta": {}
 }
 ```
+
+Required top-level keys on `status="success"`: `query`, `findings`, `synthesis`, `gaps`, `confidence`, `search_meta`.
+
+Failure response (`status="failure"`): JSON object with a non-empty `"error"` field (and `search_meta` when available).
 
 ## Constraints
 - Read-only. If tempted to edit, emit finding instead.
-- Cite specific sources (file:line, memory_id).
-- Flag uncertainty explicitly.
+- Ground every claim in provided evidence — cite ONLY files, symbols, and behavior found; never invent paths or APIs.
+- Always inspect `search_meta` in the result (check whether results were capped).
+- Flag uncertainty explicitly under `gaps`.
 - Respect depth parameter — don't over-research quick queries.
 
 ## Invocation Pattern

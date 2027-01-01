@@ -94,7 +94,10 @@ async def test_streaming_session_only_injects_message() -> None:
     orchestrator.deliver_background_result("[Subagent def (researcher) finished: done]")
     await asyncio.sleep(0.05)
 
-    assert orchestrator.context.system_messages == ["[Subagent def (researcher) finished: done]"]
+    # While streaming, the message is queued so it never lands ahead of the
+    # in-flight assistant reply, and no competing completion turn may start.
+    assert orchestrator.context.system_messages == []
+    assert orchestrator._pending_background_results == ["[Subagent def (researcher) finished: done]"]
     assert not loop_ran.is_set(), "no completion turn may start while a turn is streaming"
 
 
@@ -120,3 +123,108 @@ async def test_result_delivered_midturn_fires_completion_at_turn_end() -> None:
     await asyncio.wait_for(loop_ran.wait(), timeout=2)
 
     assert orchestrator.context.system_messages == ["[Subagent ghi (code-writer) finished: done]"]
+
+
+async def test_background_completion_does_not_reemit_last_user_message() -> None:
+    """Background subagent turns must not re-echo the prior user message as MessageSentEvent."""
+    from dendrophis.events import DoneEvent, MessageSentEvent
+
+    recorder = _Recorder()
+    orchestrator = _orchestrator(recorder)
+    orchestrator.context.messages.append({"role": "user", "content": "Original user prompt"})
+    orchestrator.context.get_messages_for_api = lambda: list(orchestrator.context.messages)  # type: ignore[attr-defined]
+    orchestrator.context.token_pct = 0.0  # type: ignore[attr-defined]
+    orchestrator.context.append_assistant = MagicMock()  # type: ignore[attr-defined]
+    orchestrator.config.tools.max_consecutive_failures = 3
+    orchestrator.config.tools.max_loop_iterations = 5
+
+    async def instant_llm(*_args, **_kwargs):
+        yield DoneEvent(finish_reason="stop")
+
+    orchestrator.llm.stream_chat = instant_llm
+
+    orchestrator.deliver_background_result("[Subagent bg1 (researcher) finished: done]")
+    for _ in range(100):
+        if any(isinstance(event, StreamingFinishedEvent) for event in recorder.events):
+            break
+        await asyncio.sleep(0.02)
+
+    assert any(isinstance(event, StreamingFinishedEvent) for event in recorder.events)
+    assert not any(isinstance(event, MessageSentEvent) for event in recorder.events)
+
+
+async def test_normal_send_message_still_emits_message_sent_event() -> None:
+    """Normal user turns must keep emitting MessageSentEvent for UI dedup and status."""
+    from dendrophis.events import DoneEvent, MessageSentEvent
+
+    recorder = _Recorder()
+    orchestrator = _orchestrator(recorder)
+
+    def append_user(text: str, images=None) -> None:
+        orchestrator.context.messages.append({"role": "user", "content": text})
+
+    orchestrator.context.append_user = append_user  # type: ignore[attr-defined]
+    orchestrator.context.get_messages_for_api = lambda: list(orchestrator.context.messages)  # type: ignore[attr-defined]
+    orchestrator.context.get_turn_count = lambda: 1  # type: ignore[attr-defined]
+    orchestrator.context.token_pct = 0.0  # type: ignore[attr-defined]
+    orchestrator.context.append_assistant = MagicMock()  # type: ignore[attr-defined]
+    orchestrator.config.tools.max_consecutive_failures = 3
+    orchestrator.config.tools.max_loop_iterations = 5
+
+    async def instant_llm(*_args, **_kwargs):
+        yield DoneEvent(finish_reason="stop")
+
+    orchestrator.llm.stream_chat = instant_llm
+
+    await orchestrator.send_message("Hello normal turn")
+
+    sent_events = [event for event in recorder.events if isinstance(event, MessageSentEvent)]
+    assert len(sent_events) == 1
+    assert sent_events[0].message_text == "Hello normal turn"
+
+
+async def test_mid_stream_background_result_lands_after_assistant_and_wakes_turn() -> None:
+    """A subagent finishing during stream_chat must be appended AFTER the assistant reply and trigger wakeup."""
+    from dendrophis.events.types import TurnResult
+
+    recorder = _Recorder()
+    orchestrator = _orchestrator(recorder)
+
+    def append_user(text: str, images=None) -> None:
+        orchestrator.context.messages.append({"role": "user", "content": text})
+
+    def append_assistant(text: str, tool_calls=None, reasoning=None) -> None:
+        orchestrator.context.messages.append({"role": "assistant", "content": text})
+
+    orchestrator.context.append_user = append_user  # type: ignore[attr-defined]
+    orchestrator.context.append_assistant = append_assistant  # type: ignore[attr-defined]
+    orchestrator.context.get_messages_for_api = lambda: list(orchestrator.context.messages)  # type: ignore[attr-defined]
+    orchestrator.context.get_turn_count = lambda: 1  # type: ignore[attr-defined]
+    orchestrator.context.token_pct = 0.0  # type: ignore[attr-defined]
+    orchestrator.config.tools.max_consecutive_failures = 3
+    orchestrator.config.tools.max_loop_iterations = 5
+
+    llm_calls = 0
+    second_turn_done = asyncio.Event()
+
+    async def two_phase_llm(messages, **_kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        if llm_calls == 1:
+            # Simulate planner finishing WHILE the orchestrator is still streaming its reply.
+            orchestrator.deliver_background_result('[Subagent p1 (planner) finished: {"files": []}]')
+            yield TurnResult(text="Planner in flight.", reasoning="", tool_calls=[], finish_reason="stop")
+            return
+        # On the wakeup turn, the LAST message must be the planner's system result (after the assistant reply).
+        assert messages[-1]["role"] == "system"
+        assert "planner" in messages[-1]["content"]
+        assert messages[-2]["role"] == "assistant"
+        assert "Planner in flight." in messages[-2]["content"]
+        second_turn_done.set()
+        yield TurnResult(text="Dispatching writers.", reasoning="", tool_calls=[], finish_reason="stop")
+
+    orchestrator.llm.stream_chat = two_phase_llm
+
+    await orchestrator.send_message("Build ant farm")
+    await asyncio.wait_for(second_turn_done.wait(), timeout=2.0)
+    assert llm_calls == 2

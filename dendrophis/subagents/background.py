@@ -13,7 +13,31 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+
+def _normalize_target_files(payload: dict[str, Any] | None, context: dict[str, Any] | None) -> tuple[str, ...]:
+    """Extract normalized unique target file paths from payload/context."""
+    raw_files: list[Any] = []
+    for source in (context, payload):
+        if isinstance(source, dict):
+            candidate = source.get("files")
+            if isinstance(candidate, list):
+                raw_files.extend(candidate)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_files:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        canonical = Path(cleaned).as_posix().lstrip("./") or cleaned
+        if canonical not in seen:
+            seen.add(canonical)
+            normalized.append(canonical)
+    return tuple(normalized)
 
 
 @dataclass
@@ -23,29 +47,65 @@ class BackgroundRun:
     run_id: str
     agent: str
     task: str
+    files: tuple[str, ...] = ()
     started_at: float = field(default_factory=time.monotonic)
     finished: bool = False
     result: str = ""
     error: str | None = None
 
 
-_SUMMARY_KEYS = ("synthesis", "summary", "result", "text", "message")
-_MAX_RESULT_CHARS = 2048
+_MAX_RESULT_CHARS = 12000
+
+
+def _summarize_response(response: Any) -> str:
+    """Serialize a handler's SubagentResponse as a valid JSON contract string.
+
+    Preserves ``status`` and ``clarification`` when a subagent returns
+    ``needs_clarification`` so the orchestrator receives the questions even
+    in background mode.
+    """
+    status = getattr(response, "status", "success")
+    raw_result = getattr(response, "result", None)
+    clarification = list(getattr(response, "clarification", None) or [])
+    if status == "needs_clarification":
+        envelope = {
+            "status": "needs_clarification",
+            "clarification": clarification,
+            "result": raw_result if isinstance(raw_result, dict) else {"result": raw_result},
+        }
+        return _summarize_result(envelope)
+    return _summarize_result(raw_result)
 
 
 def _summarize_result(raw_result: Any) -> str:
-    """Pick the prose summary from a handler's schema'd result dict.
+    """Serialize a handler's result dict as a valid JSON contract string.
 
-    Handlers return structured dicts (researcher: query/findings/synthesis/...);
-    the injected message wants the human-readable field, not the whole dict.
+    Background delivery previously stripped dicts down to prose summary fields
+    or sliced JSON mid-string at 2048 chars. Keep the full JSON contract intact
+    and trim oversized raw fields (or emit a valid truncated wrapper) only when
+    the serialized payload exceeds ``_MAX_RESULT_CHARS``.
     """
     if isinstance(raw_result, dict):
-        for summary_key in _SUMMARY_KEYS:
-            summary_value = raw_result.get(summary_key)
-            if isinstance(summary_value, str) and summary_value.strip():
-                return summary_value[:_MAX_RESULT_CHARS]
-        return json.dumps(raw_result)[:_MAX_RESULT_CHARS]
-    return str(raw_result)[:_MAX_RESULT_CHARS]
+        serialized = json.dumps(raw_result, ensure_ascii=False)
+        if len(serialized) <= _MAX_RESULT_CHARS:
+            return serialized
+        trimmed = dict(raw_result)
+        raw_output = trimmed.get("raw_output")
+        if isinstance(raw_output, str) and len(raw_output) > 2000:
+            trimmed["raw_output"] = raw_output[-2000:]
+            trimmed["raw_output_truncated"] = True
+            serialized = json.dumps(trimmed, ensure_ascii=False)
+            if len(serialized) <= _MAX_RESULT_CHARS:
+                return serialized
+        return json.dumps(
+            {
+                "truncated": True,
+                "keys": list(raw_result.keys()),
+                "preview": serialized[: _MAX_RESULT_CHARS - 200],
+            },
+            ensure_ascii=False,
+        )
+    return json.dumps({"result": str(raw_result)[: _MAX_RESULT_CHARS - 64]}, ensure_ascii=False)
 
 
 class BackgroundRegistry:
@@ -59,9 +119,49 @@ class BackgroundRegistry:
         self._cancelled: set[str] = set()
 
     @property
+    def max_concurrent(self) -> int:
+        """Maximum simultaneous background runs allowed."""
+        return self._max_concurrent
+
+    @property
+    def active_count(self) -> int:
+        """Number of currently running background tasks."""
+        return len(self._tasks)
+
+    @property
+    def active_run_ids(self) -> list[str]:
+        """IDs of currently running background tasks."""
+        return list(self._tasks.keys())
+
+    @property
     def can_spawn(self) -> bool:
         """True while fewer than max_concurrent runs are still in flight."""
         return len(self._tasks) < self._max_concurrent
+
+    def find_file_conflicts(
+        self,
+        agent: str,
+        payload: dict[str, Any] | None,
+        context: dict[str, Any] | None,
+    ) -> list[dict[str, str]]:
+        """Return active code-writer file-ownership conflicts for the requested files."""
+        if agent != "code-writer":
+            return []
+        requested_files = _normalize_target_files(payload, context)
+        if not requested_files:
+            return []
+        requested_set = set(requested_files)
+        conflicts: list[dict[str, str]] = []
+        for active_run_id in self._tasks:
+            active_run = self._runs.get(active_run_id)
+            if active_run is None or active_run.agent != "code-writer":
+                continue
+            conflicts.extend(
+                {"file": owned_file, "run_id": active_run_id}
+                for owned_file in active_run.files
+                if owned_file in requested_set
+            )
+        return conflicts
 
     def spawn(
         self,
@@ -73,19 +173,26 @@ class BackgroundRegistry:
     ) -> str:
         """Start a run in the background and return its id immediately."""
         run_id = uuid.uuid4().hex[:12]
-        run = BackgroundRun(run_id=run_id, agent=agent, task=task)
+        owned_files = _normalize_target_files(payload, context)
+        run = BackgroundRun(run_id=run_id, agent=agent, task=task, files=owned_files)
         self._runs[run_id] = run
 
         async def _run() -> None:
             try:
                 result = await execute(agent=agent, payload=payload, context=context or {})
                 if result.success and result.response:
-                    run.result = _summarize_result(result.response.result)
+                    run.result = _summarize_response(result.response)
                 else:
                     run.error = (
                         result.error
                         or f"Handler returned failure: {result.response.status if result.response else 'no response'}"
                     )
+                    if result.response and isinstance(result.response.result, dict):
+                        failure_envelope = {"status": "failure", **result.response.result}
+                        failure_envelope.setdefault("error", run.error)
+                        run.result = _summarize_result(failure_envelope)
+                    else:
+                        run.result = _summarize_result({"status": "failure", "error": run.error})
             except asyncio.CancelledError:
                 run.error = "cancelled"
             except Exception as run_error:
@@ -96,7 +203,10 @@ class BackgroundRegistry:
             # coroutine body never executes.
             self._tasks.pop(run_id, None)
             run.finished = True
-            self._on_result(f"[Subagent {run_id} ({agent}) finished: {run.error or run.result}]")
+            self._on_result(
+                f"[Subagent {run_id} ({agent}) finished: {run.result or run.error}]\n"
+                f"Subagent {run_id} ({agent}) is COMPLETE — act on the result above now."
+            )
 
         task = asyncio.create_task(_run())
         task.add_done_callback(_finish)
@@ -110,6 +220,7 @@ class BackgroundRegistry:
                 "run_id": run.run_id,
                 "agent": run.agent,
                 "task": run.task,
+                "files": list(run.files),
                 "state": "finished" if run.finished else "running",
                 "elapsed_seconds": round(time.monotonic() - run.started_at, 1),
                 "result": run.result if run.finished else None,

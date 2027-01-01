@@ -431,16 +431,50 @@ class SessionsConfig(ConfigModel):
     session_retention_days: int = 0
 
 
+_DEFAULT_ORCHESTRATOR_PROMPT = (
+    "Orchestrator Mode (ACTIVE):\n"
+    "You are the lead orchestrator coordinating specialized subagents, not the solo implementer.\n"
+    "- Default to delegation: your job is strategy, decomposition, verification, and synthesis — "
+    "not writing large files or running exhaustive manual edits yourself.\n"
+    "- Multi-file or feature work: ALWAYS call `planner` first (even when a SPEC.md or design doc exists — "
+    "treat it as input to `planner`), wait for its JSON contract (`files`, `interfaces`, `steps`, "
+    "`parallel_groups`), then dispatch ONE `code-writer` per file (launch independent writers in parallel "
+    "up to the concurrency limit shown in `invoke_subagent`).\n"
+    "- Delegate recon to `researcher`, test execution to `test-runner`, diff/file reviews to `code-reviewer`, "
+    "and root-cause diagnosis to `debugger` (provide any command/browser logs since `debugger` is read-only).\n"
+    '- Trust returned JSON contracts as ground truth. On `status="needs_clarification"`, answer the subagent\'s '
+    "questions from your context (or ask the user once) and re-invoke with the answers in `context`.\n"
+    '- On `status="concurrency_limit"`, wait for a running subagent to finish (or cancel with `kill_subagent`); '
+    "never bypass the limit by doing bulk edits inline. Skip delegation only for trivial single-file reads or "
+    "one-line fixes."
+)
+
+
 @dataclass
 class SubagentsConfig(ConfigModel):
     """Subagent settings."""
 
     # Maximum concurrent background subagent runs. 0 runs every invocation
     # synchronously; N allows up to N in-flight background runs, extra
-    # invocations fall back to synchronous.
+    # invocations return status="concurrency_limit".
     background: int = 0
     # Timeout in seconds for synchronous invoke_subagent calls (0 = no timeout).
     timeout: float = 300.0
+    # Reasoning effort override for subagents (e.g. "low", "medium", "high", "none";
+    # None inherits llm.reasoning_effort). Defaults to "low" for faster, leaner worker turns.
+    reasoning_effort: str | None = "low"
+    # When True, the main agent acts as an orchestrator (appends orchestrator_prompt to the
+    # active system prompt and enables plan/split soft warnings). Default False = interactive mode.
+    orchestrator_mode: bool = False
+    # System prompt addendum appended when orchestrator_mode is True (configurable).
+    orchestrator_prompt: str = _DEFAULT_ORCHESTRATOR_PROMPT
+
+    def __post_init__(self) -> None:
+        if isinstance(self.reasoning_effort, str):
+            stripped_effort = self.reasoning_effort.strip()
+            self.reasoning_effort = stripped_effort.lower() if stripped_effort else None
+        if isinstance(self.orchestrator_mode, str):
+            self.orchestrator_mode = self.orchestrator_mode.strip().lower() in ("true", "1", "yes", "on")
 
 
 @dataclass
@@ -479,12 +513,29 @@ class DendrophisConfig(ConfigModel):
         "File editing: Prefer the surgical edit tools for modifications, the write tool for new files, "
         "and the append tool for additions.\n"
         "Code execution: Use the Python execution tool for Python and the shell tool for system commands.\n"
-        'Subagents: Delegate focused implementation to code-writer (with context={"files": [...]}), '
-        'research to researcher (with focused queries, context={"patterns": [...], "path": "...", '
-        '"files": [...]}, and checking search_meta), tests to test-runner, and reviews to code-reviewer.\n'
-        "Memory: Use the memory search, recall, and save tools for persistent context.\n"
+        "Subagents: Exact agent capabilities, context keys, concurrency limits, and JSON contracts are defined in "
+        "the invoke_subagent tool description (follow its active mode: interactive by default, or orchestrator-first "
+        "when subagents.orchestrator_mode is enabled). Subagents start in a fresh context—make task self-contained "
+        "and pass structured inputs via context. For multi-file work, run planner first (treat SPEC.md as input to "
+        "planner) and launch one code-writer per file; planner's locked interfaces are auto-injected into "
+        "subsequent code-writer calls. On status='needs_clarification', answer from context or ask the user once "
+        "and re-invoke.\n"
+        "Memory: Use search_memory, recall_memory, and save_memory for persistent context. "
+        "Follow search_memory with recall_memory on relevant hits to read full details before acting.\n"
         "Communication: Be concise, precise, and direct. "
         "Use clean Markdown (no LaTeX math formatting; use unicode arrows like -> or →).\n"
         "Safety: Require explicit approval before running destructive operations or repository mutations.\n"
         "Quality: Ensure tests pass and code is formatted with ruff before completing tasks."
     )
+
+    def effective_system_prompt(self) -> str:
+        """Return the active system prompt, appending orchestrator_prompt when orchestrator_mode is True."""
+        base_prompt = self.system_prompt or ""
+        if not self.subagents.orchestrator_mode:
+            return base_prompt
+        orchestrator_block = (self.subagents.orchestrator_prompt or "").strip()
+        if not orchestrator_block:
+            return base_prompt
+        if not base_prompt:
+            return orchestrator_block
+        return f"{base_prompt}\n\n{orchestrator_block}"

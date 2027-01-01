@@ -102,6 +102,18 @@ tools:
   max_consecutive_failures: 3
   parallel_tools: true
 
+subagents:
+  # Default false = interactive mode (work directly, call subagents on demand).
+  # Set true to run the main agent as an orchestrator (planner -> parallel code-writers).
+  # Tip: pair orchestrator_mode: true with background: 3 and the "Subagent-First" preset in Settings -> Permissions.
+  orchestrator_mode: false
+  # Maximum concurrent background subagents (0 = synchronous, one at a time)
+  background: 0
+  # Timeout in seconds for synchronous invoke_subagent calls (0 = no timeout)
+  timeout: 300.0
+  # Reasoning effort for subagents ("low", "medium", "high", "none", or null to inherit llm.reasoning_effort)
+  reasoning_effort: low
+
 permissions:
   # Tools blocked entirely (empty = none blocked). Deny always wins.
   denied_tools: []

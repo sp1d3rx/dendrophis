@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING, Any
 from ruamel.yaml import YAML
 
 from dendrophis.config.loader import discover_config_files
-from dendrophis.ui.screens.settings.schema import SETTINGS_SCHEMA, FieldSpec, iter_fields
+from dendrophis.permissions.presets import serialize_presets
+from dendrophis.ui.screens.settings.schema import SETTINGS_SCHEMA, FieldSpec, WidgetKind, iter_fields
 from dendrophis.ui.widgets.panels import PanelRegistry
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ def _get_config_value(config_obj: Any, key_path: tuple[str, ...], default: Any =
     return obj
 
 
-def _serialize_field(field: FieldSpec, config_obj: Any) -> dict[str, Any]:
+def _serialize_field(field: FieldSpec, config_obj: Any, *, max_context: int = 131072) -> dict[str, Any]:
     value = _get_config_value(config_obj, field.key_path, default="")
     if value is None:
         value = ""
@@ -51,14 +52,24 @@ def _serialize_field(field: FieldSpec, config_obj: Any) -> dict[str, Any]:
         and any(option_value == "None" for _, option_value in field.options)
     ):
         serialized_value = "None"
-    return {
+    payload: dict[str, Any] = {
         "key_path": list(field.key_path),
         "widget_id": field.widget_id,
         "label": field.label,
         "widget": field.widget.value,
-        "options": [[label, value] for label, value in field.options],
+        "options": [[label, option_val] for label, option_val in field.options],
         "value": serialized_value,
     }
+    if field.widget == WidgetKind.SLIDER:
+        try:
+            numeric_val = int(float(serialized_value)) if serialized_value else 4096
+        except (TypeError, ValueError):
+            numeric_val = 4096
+        payload["min"] = 4096
+        payload["max"] = max(max_context, numeric_val, 4096)
+        payload["step"] = 4096
+        payload["value"] = str(numeric_val)
+    return payload
 
 
 def _tool_permission_rows(session: Session) -> list[dict[str, str]]:
@@ -110,6 +121,13 @@ def build_settings_payload(session: Session) -> dict[str, Any]:
     """Full settings-screen payload: schema + live values + dynamic extras."""
     config_obj = session.config
     loader = session.config_loader
+    active_model = getattr(session, "models_by_id", {}).get(config_obj.llm.model)
+    model_window = int(getattr(active_model, "context_window", 0) or 0) if active_model else 0
+    try:
+        current_limit = int(config_obj.llm.context_limit or 0)
+    except (TypeError, ValueError):
+        current_limit = 0
+    max_context = max(model_window, current_limit, 131072)
     schema_payload = [
         {
             "id": tab.id,
@@ -118,7 +136,7 @@ def build_settings_payload(session: Session) -> dict[str, Any]:
                 {
                     "title": group.title,
                     "columns": group.columns,
-                    "fields": [_serialize_field(field, config_obj) for field in group.fields],
+                    "fields": [_serialize_field(field, config_obj, max_context=max_context) for field in group.fields],
                 }
                 for group in tab.groups
             ],
@@ -137,6 +155,7 @@ def build_settings_payload(session: Session) -> dict[str, Any]:
         "panels": PanelRegistry.ids(),
         "tool_permissions": _tool_permission_rows(session),
         "category_permissions": _category_permission_rows(session),
+        "permission_presets": serialize_presets(),
         "system_prompt": config_obj.system_prompt,
         "system_prompt_source": loader.system_prompt_source,
         "raw_yaml": loader.raw_yaml,
@@ -309,7 +328,14 @@ def apply_settings_changes(session: Session, payload: dict[str, Any]) -> str | N
         widget_id = "_".join(normalized_path)
         spec = field_specs.get(widget_id)
         value = change.get("value")
-        if spec is not None and spec.parse is not None and isinstance(value, str):
+        if spec is not None and spec.widget == WidgetKind.SWITCH and isinstance(value, str):
+            value = value.strip().lower() in ("true", "1", "yes", "on")
+        elif spec is not None and spec.widget == WidgetKind.SLIDER:
+            try:
+                value = int(float(value))
+            except (TypeError, ValueError) as parse_error:
+                return f"Invalid value for {spec.label}: {parse_error}"
+        elif spec is not None and spec.parse is not None and isinstance(value, str):
             try:
                 value = spec.parse(value)
             except Exception as parse_error:
